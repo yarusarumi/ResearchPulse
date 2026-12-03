@@ -259,6 +259,7 @@ def direction_request(configuration, *, as_of, bootstrap):
            'direction_id': configuration['direction_id'], 'as_of': as_of, 'timezone': 'Asia/Shanghai',
            'trigger': trigger,
            'research_questions': configuration['research_questions'], 'queries': configuration['queries'],
-           'constraints': constraints, 'max_recommendations': 5,
+           'constraints': constraints,
+           'max_recommendations': configuration.get('literature_preferences', {}).get('max_recommendations', 5),
            'publication_window': None if bootstrap else {'since': (end-timedelta(days=recent_days)).isoformat(),
                                                        'until': end.isoformat(), 'date_basis': 'published_at'}}

@@ -67,7 +67,7 @@ class RecommendationRequest(Contract):
     queries: list[str]
     constraints: dict
     publication_window: PublicationWindow | None
-    max_recommendations: int = Field(ge=1)
+    max_recommendations: int = Field(ge=1, le=20)
 
     @model_validator(mode="after")
     def rules(self):
@@ -75,8 +75,6 @@ class RecommendationRequest(Contract):
             raise ValueError("progress requires project")
         if self.mode != "progress" and not self.direction_id:
             raise ValueError("direction requires direction id")
-        if self.mode == "direction_bootstrap" and self.max_recommendations != 5:
-            raise ValueError("bootstrap target must be five; fewer results are valid")
         if len({q.id for q in self.research_questions}) != len(self.research_questions):
             raise ValueError("duplicate question id")
         w = self.publication_window
@@ -140,6 +138,7 @@ class Recommendation(Strict):
 
 class SourceRun(Strict):
     source: str
+    source_label: str | None = None
     query: str | dict
     since: str | None = None
     until: str | None = None

@@ -90,7 +90,7 @@ def receive_pending(store, *, user_id, project_id, projects):
 
 
 def dispatch_reviewed(store, request_id, *, user_id, projects, discover, analyze=None, question_ids=None,
-                      should_stop=None, synthesize=None, automatic=False):
+                      should_stop=None, synthesize=None, automatic=False, max_recommendations=None):
     """Explicit content approval; authorization precedes all external callbacks."""
     from .recommendation_events import run_event
 
@@ -99,6 +99,8 @@ def dispatch_reviewed(store, request_id, *, user_id, projects, discover, analyze
     if saved['user_id'] != user_id:
         raise PermissionError('Delivery owner mismatch')
     request = saved['request'] if question_ids is None else select_review_questions(saved['request'], question_ids)
+    if max_recommendations is not None:
+        request = {**request, 'max_recommendations': max_recommendations}
     refs = saved['source_refs']
     if question_ids is not None:
         used = {ref for question in request['research_questions'] for ref in question['source_refs']}

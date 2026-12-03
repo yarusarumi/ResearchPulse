@@ -49,6 +49,13 @@ button.primary:hover:not(:disabled){background:#115852}
 .task-progress[data-state="waiting"] .task-progress-track::before{display:none}
 .task-progress[data-state="waiting"] .task-progress-stage::before{background:#677983;box-shadow:0 0 0 3px #e6edef}
 .task-progress .task-progress-note{margin:0;font-size:12px;line-height:1.5;color:var(--muted);overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.literature-limit{display:flex;align-items:end;flex-wrap:wrap;gap:10px;margin:14px 0}
+.literature-sources-form{display:grid;grid-template-columns:minmax(90px,.65fr) minmax(0,1.4fr) minmax(0,1.5fr) auto;align-items:end;gap:10px;margin:14px 0}
+.literature-limit input{width:105px}
+.literature-source-list{list-style:none;padding:0;margin:12px 0}
+.literature-source-list li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid var(--line)}
+.literature-source-list button{flex:none}
+@media(max-width:750px){.literature-sources-form{grid-template-columns:1fr 1fr}}
 @keyframes task-progress-sweep{from{transform:translateX(-100%)}to{transform:translateX(334%)}}
 @media(prefers-reduced-motion:reduce){
     .task-progress-track::before{transition:none}
@@ -559,6 +566,7 @@ const statuses={processing:'正在处理',skipped:'已跳过',partial:'部分完
 const modes={progress:'今日推荐',direction_bootstrap:'方向首次推荐',direction_daily:'最新进展'};
 const token='__TOKEN__';
 let events=[],me={},capabilities=[],wechatAccounts=[],wechatSearchEnabled=false,directionSettings=[],deliveries=[],jobs=[],worker={},researchProjects=[],selectedProject=null,feishuFoldersEnabled=false,feishuConnection={},historyScope='',historyEvent='',sourceEvent='',historyVisible=6,page='today';
+let literaturePreferences=null, customWechatEnabled=false;
 const feishuReadRequests = new Set(['/api/research-feishu-folder','/api/research-journal-preview','/api/research-project-feishu']);
 const mediaImportRequests = new Set(['/api/media-browser-import','/api/media-collect-article','/api/media-collect']);
 async function api(url, options={}) {
@@ -602,6 +610,8 @@ async function api(url, options={}) {
     }
 }
 function sourceName(source) {
+    const custom = literaturePreferences?.sources.find(row => `custom-${row.kind}:${row.id}`===source);
+    if (custom) return custom.name;
     const volume = /^(neurips|pmlr|official-rss):(\d+)$/.exec(source);
     if (volume) return ({neurips:'NeurIPS',pmlr:'ICML / PMLR 第','official-rss':'RSS 第'})[volume[1]]+' '+volume[2]+(volume[1]==='neurips'?'':' 卷');
     return ({deepseek_search_fetch:'DeepSeek 备用检索', pubmed_exact:'PubMed 精确补查', arxiv:'arXiv', crossref:'Crossref'})[source]
@@ -639,7 +649,7 @@ function sourceIssue(s) {
     if (s.source === 'crossref' && s.error?.startsWith('出版社登记元数据')) return '';
     const requests = s.effective_requests || [];
     const codes = requests.map(request => request.http_status);
-    return !s.error ? '' : codes.includes(403) || /HTTPStatusError:403|HTTP 403/.test(s.error)
+    return !s.error ? '' : s.error === 'wechat_provider_not_configured' ? '未接通 DeepSeek 公开检索' : codes.includes(403) || /HTTPStatusError:403|HTTP 403/.test(s.error)
         ? '来源拒绝访问' : codes.includes(303) || /HTTPStatusError:303|wechat_access_challenge/.test(s.error)
         ? '来源要求访问验证' : /WebBudgetExceeded|budget_insufficient/.test(s.error)
         ? '达到检索额度' : /fetch_failed|original_page_not_retrieved/.test(s.error)
@@ -670,7 +680,7 @@ function sourceRunListHTML(runs) {
         groups.get(key).records.push(run);
     }
     return [...groups.values()].map(({lane,records}) => {
-        const run = records[0], name = sourceName(run.source);
+        const run = records[0], name = run.source_label || sourceName(run.source);
         if (lane) {
             const limit = (lane.truncated ? ' · 按上限取样' : '') + (records.some(row => row.error) ? ' · 读取有缺口' : '');
             const description = records.length > 1 ? '本卷 '+records.length+' 组检索词共用详情读取额度。' : '';
@@ -1544,9 +1554,75 @@ function renderDirections(out) {
 }
 function sourceGroup(source, type='') {
     if (/^wechat:|公众号/.test(source)) return '公众号';
-    if (/^journal:|^pubmed|期刊/.test(source) || /期刊/.test(type)) return '期刊';
-    if (/^(official-rss:|pmlr:|neurips:)|会议/.test(source) || /会议|官方论文集/.test(type)) return '会议';
+    if (/^(journal:|custom-journal:|pubmed)|期刊/.test(source) || /期刊/.test(type)) return '期刊';
+    if (/^(official-rss:|pmlr:|neurips:|custom-conference:)|会议/.test(source) || /会议|官方论文集/.test(type)) return '会议';
     return '其他来源';
+}
+const literatureKinds = {journal:'期刊', conference:'会议', wechat:'公众号'};
+function literatureSettingsHTML() {
+    if (!literaturePreferences) return '';
+    const rows = literaturePreferences.sources.map(row => `<li><span><strong>${escape(row.name)}</strong>
+        <span class="muted"> · ${literatureKinds[row.kind]}${row.identifier && row.kind!=='wechat'?' · '+escape(row.identifier):''}</span></span>
+        <button type="button" data-remove-literature="${escape(row.id)}" aria-label="移除 ${escape(row.name)}">移除</button></li>`).join('');
+    return `<section class="panel" aria-labelledby="literature-settings-title"><h2 id="literature-settings-title">文献推荐设置</h2>
+        <form id="literature-limit-form" class="literature-limit">
+            <label>每次推荐上限 <input name="limit" type="number" min="1" max="20" required value="${literaturePreferences.max_recommendations}"></label>
+            <button type="submit">保存篇数</button>
+        </form>
+        <p class="reading-scope">对新提交的任务生效。实际篇数取决于检索结果，深读还需要可获取的全文。</p>
+        <h3>自定义来源</h3>
+        <form id="literature-source-form" class="literature-sources-form">
+            <label>类型 <select name="kind"><option value="journal">期刊</option><option value="conference">会议</option><option value="wechat">公众号</option></select></label>
+            <label>名称 <input name="name" maxlength="180" required></label>
+            <label><span id="literature-identifier-label">ISSN（选填）</span><input name="identifier" maxlength="600" placeholder="例如 1234-5679"></label>
+            <button type="submit">添加来源</button>
+        </form>
+        <p class="reading-scope">${customWechatEnabled?'公众号通过 DeepSeek 公开检索，按实际可访问的文章寻找论文线索。':'公众号需要可用的 DeepSeek Web 检索。可以先保存来源。'}</p>
+        ${rows?`<ul class="literature-source-list">${rows}</ul>`:''}
+        <p id="literature-settings-status" class="reading-scope" role="status" hidden></p>
+    </section>`;
+}
+function bindLiteratureSettings() {
+    const limits = $('literature-limit-form'), form = $('literature-source-form');
+    if (!limits || !form) return;
+    const fields = form.elements;
+    fields.kind.onchange = () => {
+        const labels = {journal:['ISSN（选填）','例如 1234-5679'],
+            conference:['会议简称（选填）','例如 ICRA'], wechat:['公开文章链接（选填）','https://mp.weixin.qq.com/s/…']};
+        const [label, placeholder] = labels[fields.kind.value];
+        $('literature-identifier-label').textContent = label;
+        fields.identifier.value = '';
+        fields.identifier.placeholder = placeholder;
+    };
+    async function save(action, button, message) {
+        button.disabled = true;
+        const status = $('literature-settings-status');
+        status.hidden = false;
+        status.textContent = '正在保存…';
+        try {
+            literaturePreferences = await api('/api/literature-preferences', {method:'POST',
+                headers:{'Content-Type':'application/json','X-Review-Token':token},body:JSON.stringify(action)});
+            if (page!=='sources') return;
+            renderPreservingReading();
+            const result = $('literature-settings-status');
+            result.hidden = false;
+            result.textContent = message;
+        } catch (error) {
+            status.textContent = error.message;
+        } finally { button.disabled = false; }
+    }
+    limits.onsubmit = event => {
+        event.preventDefault();
+        void save({max_recommendations:limits.elements.limit.valueAsNumber}, event.submitter, '推荐上限已保存。');
+    };
+    form.onsubmit = event => {
+        event.preventDefault();
+        void save({kind:fields.kind.value,name:fields.name.value,identifier:fields.identifier.value},
+            event.submitter, '已添加来源。');
+    };
+    document.querySelectorAll('[data-remove-literature]').forEach(button => {
+        button.onclick = () => save({remove_source_id:button.dataset.removeLiterature}, button, '已移除来源。');
+    });
 }
 function renderSources(out) {
     const groupNames = ['期刊','会议','公众号','其他来源'];
@@ -1560,11 +1636,12 @@ function renderSources(out) {
             `<section class="source-card"><h3>${escape(source.name)}</h3><p>${escape(source.type)} · 发现：${source.discovery?'支持有限检索':'尚未启用'}</p>
                 <p>摘要：${escape(source.abstract)}</p><p>全文：${escape(source.fulltext)}</p></section>`).join('')}</details>`;
     }).join('');
-    out.innerHTML = `<section class="panel"><h2>本次来源覆盖</h2>
+    out.innerHTML = `${literatureSettingsHTML()}<section class="panel"><h2>本次来源覆盖</h2>
         ${options ? `<label>推送记录<select id="source-event">${options}</select></label><div id="source-runs"></div>` :
             '<p>还没有已保存的检索记录。可先查看下方的检索来源。</p>'}</section>
         <section class="panel"><h2>检索来源</h2><p>这里显示各来源支持的能力。每次实际覆盖见该次检索记录。</p>
         ${directory || '<p>暂未读取到检索来源。</p>'}</section>`;
+    bindLiteratureSettings();
     const select = $('source-event');
     if (!select) return;
     select.value = attempts.some(event => event.event_id===sourceEvent) ? sourceEvent : attempts[0].event_id;
@@ -2859,6 +2936,8 @@ async function load({poll=false, checkWorker=false} = {}) {
         events = eventList.events;
         capabilities = sources.sources;
         wechatAccounts = sources.wechat_accounts || [];
+        literaturePreferences = sources.literature_preferences ?? null;
+        customWechatEnabled = sources.custom_wechat_enabled === true;
         wechatSearchEnabled = sources.wechat_direction_search_enabled === true;
         directionSettings = directions.directions;
         deliveries = deliveryList.deliveries;

@@ -189,7 +189,7 @@ def already_recommended(paper, history):
 
 def select_recommendations(request, rows):
     """PaperFlow order remains the tie-breaker; bootstrap first covers evidenced routes."""
-    limit = min(request.max_recommendations, 5) if request.mode == 'direction_bootstrap' else request.max_recommendations
+    limit = request.max_recommendations
     if request.mode != 'direction_bootstrap':
         primary = [row for row in rows if row.get('applicability_review', {}).get('applicability') != 'reference']
         # A transfer from different conditions should not displace a directly
@@ -287,7 +287,9 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
     since = bounds[0].date().isoformat() if bounds else '1900-01-01'
     until = bounds[1].date().isoformat() if bounds else req.as_of.astimezone(TZ).date().isoformat()
     queries = req.queries[:max_queries]
-    total_searches = len(source_names) * len(queries)
+    custom_venues = getattr(sources, 'custom_venues', {})
+    custom_queries = queries[:4]
+    total_searches = sum(len(custom_queries if name in custom_venues else queries) for name in source_names)
     searches_done = 0
     stopped = should_stop or (lambda: False)
     from .discovery_sources import DiscoverySources
@@ -301,7 +303,7 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
     for name in source_names:
         if journal_plan and journal_plan.get('pubmed_exact') and name in journal_plan['source_names']:
             sources.journal_doi_leads = tuple(p.doi for p in raw if p.doi and any(s.startswith('crossref:') for s in p.sources))
-        for query in queries:
+        for query in (custom_queries if name in custom_venues else queries):
             if stopped() and (name, query) not in prefetched:
                 break
             if on_progress:
@@ -337,6 +339,9 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
                          'truncated': run.truncated, 'fetched_at': run.fetched_at,
                          'effective_requests': requests, 'search_lanes': lanes,
                          'coverage_complete': False})
+            if name in custom_venues:
+                runs[-1]['source_label'] = custom_venues[name]['name']
+                runs[-1]['truncated'] |= len(custom_queries) < len(queries)
             exact_recovered = bool(recovery and recovery[0] and recovery[1]['status'] == 'completed')
             if recovery and recovery[1]['status'] != 'skipped':
                 from .discovery_pubmed_exact import MAX_INDEX_PAGE_FETCHES, recover_index_abstract
@@ -557,6 +562,7 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
             'query_pilots': pilots,
             'official_source_plan': getattr(sources, 'official_plan', None),
             'journal_source_plan': journal_plan,
+            'custom_venues': list(custom_venues.values()),
             'web_fallback_runs': web_fallback_runs,
             'review_errors': [*review_stage_errors, *(row['review_error'] for row in ranking_audit if row.get('review_error'))],
             'embedding_runs': getattr(ranker, 'embedding_runs', []),

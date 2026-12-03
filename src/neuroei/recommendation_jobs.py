@@ -313,6 +313,13 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
             identity.append(day)
     else:
         raise ValueError('Unknown recommendation action')
+    if action in ('progress', 'direction_bootstrap', 'direction_daily'):
+        from .literature_preferences import load
+
+        preferences = load(store, account['user_id'], default_limit=snapshot.get('request', {}).get('max_recommendations', 5))
+        snapshot = {**snapshot, 'literature_preferences': preferences}
+        if action == 'progress':
+            snapshot['request'] = {**snapshot['request'], 'max_recommendations': preferences['max_recommendations']}
     if scheduled_project_daily:
         snapshot['scheduled_project_daily'] = True
         if action == 'project_understanding':

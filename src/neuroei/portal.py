@@ -763,6 +763,7 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                     self.reply(200, {'jobs': member_jobs(store, jobs, worker),
                                      'worker': {key: worker[key] for key in capabilities if key in worker}})
                 elif parsed.path == '/api/source-capabilities':
+                    from .literature_preferences import load as literature_preferences
                     from .recommendation_jobs import worker_status
                     from .wechat_accounts import WECHAT_ACCOUNTS
                     worker = worker_status(store)
@@ -803,7 +804,10 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                         {'name': '公众号文章导入', 'type': '用户授权资料', 'discovery': True,
                          'abstract': '仅解析明确论文标识，不把文章当论文摘要',
                          'fulltext': '手动导入可访问的文章正文'}], 'wechat_accounts': WECHAT_ACCOUNTS,
-                        'wechat_direction_search_enabled': fallback_enabled and worker.get('wechat_sources_enabled', False)})
+                        'wechat_direction_search_enabled': fallback_enabled and worker.get('wechat_sources_enabled', False),
+                        'literature_preferences': literature_preferences(store, account['user_id']),
+                        'custom_wechat_enabled': bool(worker.get('wechat_sources_enabled') and
+                            (desktop.model_settings()['deepseek_configured'] if desktop else fallback_enabled))})
                 elif parsed.path == '/api/me':
                     projects = self.project_ids(account)
                     current = {key for key,_ in store.items('research_project')}
@@ -973,7 +977,8 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                                  '/api/research-project-feishu', '/api/research-project-automation', '/api/research-project-brief', '/api/feishu-oauth/start', '/api/feishu-oauth/disconnect',
                                  '/api/admin/account', '/api/admin/password', '/api/admin/status', '/api/admin/access',
                                  '/api/admin/model-backend', '/api/desktop/models', '/api/desktop/models/test',
-                                 '/api/desktop/codex/login', '/api/desktop/mail', '/api/desktop/mail/test'):
+                                 '/api/desktop/codex/login', '/api/desktop/mail', '/api/desktop/mail/test',
+                                 '/api/literature-preferences'):
                 self.reject_post(404, 'Unknown review action')
                 return
             if self.path == '/api/direction-run' and not legacy_execution_enabled:
@@ -995,7 +1000,11 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                 if not isinstance(body, dict):
                     raise TypeError('Object request required')
                 user = account['display_name']
-                if desktop and self.path == '/api/desktop/codex/login':
+                if self.path == '/api/literature-preferences':
+                    from .literature_preferences import update
+
+                    self.reply(200, update(store, account['user_id'], body))
+                elif desktop and self.path == '/api/desktop/codex/login':
                     from .desktop_models import start_codex_login
 
                     if body:
@@ -1196,6 +1205,8 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                     self.reject_post(400, str(exc), code=code)
                 elif isinstance(exc, QueryPlanningError):
                     self.reject_post(400, str(exc), code='query_planning_required')
+                elif self.path == '/api/literature-preferences':
+                    self.reject_post(400, str(exc) if isinstance(exc, ValueError) else '文献设置无效。')
                 elif isinstance(exc, ValueError) and self.path.startswith('/api/admin/'):
                     audit_admin(store, self.audit_action(), account['username'],
                                 self.admin_target(body), 'error', reason='invalid_request')

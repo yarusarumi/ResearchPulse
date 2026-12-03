@@ -96,18 +96,16 @@ def _article(page, account, url, queries, request):
             'scope': 'verified_account_article_link'}
 
 
-def discover_wechat_accounts(request, web, *, should_stop=None):
+def discover_wechat_accounts(request, web, *, accounts=WECHAT_ACCOUNTS, should_stop=None):
     """One job-owned provider client, bounded Search/Fetch, no copied article bodies."""
     from .discovery_web import WebBudgetExceeded
 
-    if request['mode'] not in ('direction_bootstrap', 'direction_daily'):
-        return [], []
     queries = list(dict.fromkeys(q.strip() for q in request['queries'] if q.strip()))[:MAX_QUERIES]
     if not queries:
         return [], []
     runs, articles, seen = [], [], {}
     day = datetime.fromisoformat(request['as_of']).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
-    for account in WECHAT_ACCOUNTS:
+    for account in accounts:
         links, requests, errors, accepted, pending = {}, [], [], [], []
         for query in queries:
             if should_stop and should_stop():
@@ -127,7 +125,7 @@ def discover_wechat_accounts(request, web, *, should_stop=None):
         # Public share links can be readable when the older query-string form returns a verification screen.
         ordered = sorted(links, key=lambda url: (-len(links[url]), '/s?' in url))
         # This is a declared source catalogue link, read afresh and checked against the current questions.
-        known = canonical_wechat_article(account.get('wechat_example_url', ''))
+        known = canonical_wechat_article(account.get('wechat_example_url', '') or account.get('identifier', ''))
         if known and known not in links:
             ordered.insert(0, known)
         for url in ordered[:MAX_FETCHES_PER_ACCOUNT]:

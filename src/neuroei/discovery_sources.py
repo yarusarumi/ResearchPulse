@@ -29,6 +29,12 @@ class DiscoverySources(Sources):
                        'concept_categories': self.concept_categories}
         self.configure_official_plan(official_plan)
         self.configure_journal_plan(journal_plan)
+        self.configure_custom_venues([])
+
+    def configure_custom_venues(self, sources):
+        self.custom_venues = {f'custom-{row["kind"]}:{row["id"]}': dict(row) for row in sources
+                              if row['kind'] in ('journal', 'conference')}
+        self.policy['custom_venues'] = list(self.custom_venues.values())
 
     def configure_journal_plan(self, plan):
         from copy import deepcopy
@@ -109,6 +115,8 @@ class DiscoverySources(Sources):
         self.journal_recovery = None
         if not hasattr(self, 'fulltext_candidates'):
             self.fulltext_candidates = {}
+        if source in self.custom_venues:
+            return self.collect_custom_venue(source, query, since, until)
         if source.startswith('journal:'):
             from .discovery_journals import collect_journal
             return collect_journal(self, source, query, since, until)
@@ -131,6 +139,57 @@ class DiscoverySources(Sources):
         if self.source_errors:
             result.error = ';'.join(self.source_errors)
             result.status = 'partial' if result.papers else 'failed'
+        return result
+
+    def collect_custom_venue(self, source, query, since, until):
+        from .literature_preferences import source_label
+        from .models import SourceResult
+
+        venue = self.custom_venues[source]
+        kind = 'journal-article' if venue['kind'] == 'journal' else 'proceedings-article'
+        identifier = venue['identifier']
+        params = {'query.bibliographic': query, 'rows': self.max_results,
+                  'filter': f'from-pub-date:{since},until-pub-date:{until},type:{kind}'}
+        if kind == 'journal-article' and identifier:
+            params['filter'] += ',issn:' + identifier
+        elif kind == 'journal-article':
+            params['query.container-title'] = venue['name']
+        else:
+            params['query.bibliographic'] += ' ' + (identifier or venue['name'])
+        result = SourceResult(source=source, query=query, since=since, until=until, status='failed')
+        try:
+            response = self.get('https://api.crossref.org/works', params=params)
+            if len(response.content) > 5_000_000:
+                raise ValueError('Metadata size limit')
+            message = response.json()['message']
+            result.truncated = int(message['total-results']) > len(message['items'])
+            name = source_label(venue['name'])
+            for item in message['items']:
+                if item.get('type') != kind:
+                    continue
+                containers = [source_label(title) for title in item.get('container-title', [])]
+                event = item.get('event') or {}
+                if kind == 'journal-article':
+                    matched = identifier in [issn.upper() for issn in item.get('ISSN', [])] if identifier else name in containers
+                else:
+                    labels = [*containers, source_label(event.get('name', ''))]
+                    matched = any(label == name or re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', label)
+                                  for label in labels)
+                    matched |= bool(identifier and source_label(event.get('acronym', '')) == source_label(identifier))
+                if matched:
+                    try:
+                        paper = self.crossref_item(item)
+                        paper.sources.append(source)
+                        result.papers.append(paper)
+                    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                        self.source_errors.append(type(exc).__name__)
+            result.status = ('partial' if result.truncated or self.source_errors else
+                             'ok' if result.papers else 'empty')
+            result.error = ';'.join(self.source_errors) or None
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+            result.error = type(exc).__name__
+            if result.papers:
+                result.status = 'partial'
         return result
 
     def prefetch_independent(self, names, queries, since, until, should_stop):
