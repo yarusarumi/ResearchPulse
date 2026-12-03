@@ -34,6 +34,10 @@ class WrongCurrentPassword(ValueError):
     pass
 
 
+class DeliveryUnconfirmed(smtplib.SMTPException):
+    """The server connection ended before it acknowledged submission."""
+
+
 class SMTPMailer:
     def __init__(self, host, port, sender, origin, username, password, security):
         self.host, self.port, self.sender, self.origin = host, port, sender, origin
@@ -67,12 +71,21 @@ class SMTPMailer:
         context = ssl.create_default_context()
         transport = (smtplib.SMTP_SSL(self.host, self.port, timeout=8, context=context)
                      if self.security == 'ssl' else smtplib.SMTP(self.host, self.port, timeout=8))
-        with transport as smtp:
-            if self.security == 'starttls':
-                smtp.starttls(context=context)
-            if self.username:
-                smtp.login(self.username, self.password)
-            smtp.send_message(message)
+        submitted = False
+        try:
+            with transport as smtp:
+                if self.security == 'starttls':
+                    smtp.starttls(context=context)
+                if self.username:
+                    smtp.login(self.username, self.password)
+                try:
+                    smtp.send_message(message)
+                except (smtplib.SMTPServerDisconnected, TimeoutError, ConnectionError):
+                    raise DeliveryUnconfirmed from None
+                submitted = True
+        except OSError:
+            if not submitted:
+                raise
 
     def __call__(self, email, action, token, username=None):
         label = {'register': '注册 ResearchPulse', 'reset': '重置 ResearchPulse 密码', 'bind': '绑定 ResearchPulse 邮箱'}[action]

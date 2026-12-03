@@ -12,7 +12,7 @@ from pydantic import AwareDatetime, Field, PrivateAttr, model_validator
 from .config import StrictModel, code_revision
 from .execution import project_lock
 from .feishu_image_ocr import is_image_transcript
-from .llm import ModelFailure, ModelUnavailable
+from .llm import ModelFailure, ModelUnavailable, RETRYABLE_MODEL_AVAILABILITY
 from .models import SourceBlock
 
 TZ = ZoneInfo("Asia/Shanghai")
@@ -799,9 +799,13 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
             raise ValueError("Retry requires the original recorded input signature; legacy failures need policy review")
         run = identity(["explicit-retry", scope, retry_of])
     while cached := _get(store, "understanding_run", run):
-        if (cached.get("batch_gaps") or {}).get("stop_reason") != "canceled_by_user":
+        if (cached.get("batch_gaps") or {}).get("stop_reason") == "canceled_by_user":
+            run = identity(["restart-after-cancel", run])
+        elif (imported_at is not None and not retry_of and cached["status"] == "failed"
+              and cached.get("failure_code") in RETRYABLE_MODEL_AVAILABILITY):
+            run = identity(["restart-after-model-unavailable", run])
+        else:
             return {**cached, "dispatch_recommendation": False, "reused": True}
-        run = identity(["restart-after-cancel", run])
     attempt = _get(store, "understanding_attempt", run)
     resumable = imported_at is not None and retry_of is None
     resume = _get(store, "understanding_resume", run) if resumable else None

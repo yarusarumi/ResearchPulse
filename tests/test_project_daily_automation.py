@@ -2,11 +2,12 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
+from smtplib import SMTPAuthenticationError, SMTPServerDisconnected
 from threading import Event
 
 import pytest
 
-from neuroei import accounts, desktop_mail, desktop_models, project_daily_email, project_daily_schedule
+from neuroei import accounts, desktop_daily, desktop_mail, desktop_models, project_daily_email, project_daily_schedule
 from neuroei import recommendation_jobs as jobs
 from neuroei.project_understanding import JournalBatch, identity
 from neuroei.recommendation_handoff import dispatch_reviewed
@@ -208,15 +209,127 @@ def test_local_schedule_selects_all_questions_without_sending_email(workspace, m
     assert not mailbox
 
 
-def test_interrupted_background_job_can_be_requeued(workspace):
+@pytest.mark.parametrize('reason', ['interrupted', 'model_balance_insufficient'])
+def test_interrupted_background_job_can_be_requeued(workspace, reason):
     store, account, pid = workspace
     payload = {'action': 'project_understanding', 'project_id': pid, 'analysis_mode': 'imported'}
     first = jobs.enqueue(store, account, payload, as_of=STAMP)
-    store.put('recommendation_job', first['job_id'], {**first, 'status':'processing'})
-    jobs.reconcile_interrupted(store)
-    assert store.get('recommendation_job', first['job_id'])['reason'] == 'interrupted'
+    if reason == 'interrupted':
+        store.put('recommendation_job', first['job_id'], {**first, 'status':'processing'})
+        jobs.reconcile_interrupted(store)
+    else:
+        first.update(status='failed', reason=reason)
+        jobs.save_job_progress(store, first, 'reading_journal_images', None, done=42, total=227, document='旧日报')
+        jobs.save_job_progress(store, first, 'analyzing_journals', None, done=1, total=3)
+    saved = store.get('recommendation_job', first['job_id'])
+    assert saved['reason'] == reason
+    public = jobs.member_job(saved)
+    assert public['can_continue_import']
+    if reason != 'interrupted':
+        assert public['work_observed']['reading_journal_images']['done'] == 42
+        assert public['work_observed']['analyzing_journals']['done'] == 1
     resumed = jobs.enqueue(store, account, payload, as_of=STAMP)
     assert resumed['status'] == 'queued' and resumed['job_id'] != first['job_id']
+    assert jobs.enqueue(store, account, payload, as_of=STAMP)['job_id'] == resumed['job_id']
+
+
+def test_desktop_status_uses_scheduled_run_and_project_start_date(workspace, tmp_path, monkeypatch):
+    store, account, pid = workspace
+    scheduled = schedule(store, email=False)
+    jobs.enqueue(store, account, {'action': 'project_understanding', 'project_id': pid, 'analysis_mode': 'daily'},
+                 as_of='2026-11-20T08:00:00+08:00')
+    monkeypatch.setattr(desktop_daily, '_windows_task', lambda *args: {
+        'status': 'ready', 'next_run_at': '2026-11-20T05:00:00+08:00'})
+    project = {'project_id': pid, 'initialized': True, 'feishu': True,
+               'automation': {'daily_enabled': True, 'daily_start_date': '2026-11-21'}}
+    desktop_daily.workspace_daily_state(store, account, tmp_path, [project])
+    status = project['desktop_daily']
+    assert status['next_check_at'] == '2026-11-21T05:00:00+08:00'
+    assert status['last_check']['job_id'] == scheduled['job_id']
+    assert status['email'] is None
+
+
+def test_desktop_retries_failed_delivery_using_the_saved_event(workspace, tmp_path, monkeypatch):
+    store, account, pid = workspace
+    monkeypatch.setenv(desktop_models.PROFILE_ENV, str(tmp_path))
+    desktop_mail.save(tmp_path, {'address': 'desktop@example.invalid', 'host': 'smtp.example.invalid',
+                                 'authorization_code': 'smtp-test-fixture', 'port': 465, 'security': 'ssl'})
+    update_project_automation(store, account, {'project_id': pid, 'email_enabled': True})
+    parent = schedule(store, email=None)
+    payload = delivery(store, account, pid)
+    jobs.process_one(store, execute=lambda job, owner: {
+        'event_id': None, 'user_id': owner['user_id'], 'status': 'completed', 'reason': 'awaiting_review',
+        '_auto_review_requests': [payload['request_id']],
+    })
+    def smtp_fail(*args):
+        raise SMTPAuthenticationError(535, b'invalid test code')
+
+    monkeypatch.setattr(desktop_mail.SMTPMailer, 'send_daily_report', smtp_fail)
+
+    def completed(job, owner):
+        event = {**saved_event(store, job, owner), 'status': 'completed', 'reason': 'completed',
+                 'input': {'research_questions': payload['research_questions']}}
+        store.put('recommendation_event', event['event_id'], event)
+        return event
+
+    job = jobs.process_one(store, execute=completed)
+    job_id = job['job_id']
+    failure = store.get('auto_email_delivery', job_id)
+    assert failure['status'] == 'failed'
+    project = {'project_id': pid, 'initialized': True, 'feishu': True,
+               'automation': {'daily_enabled': True, 'email_enabled': True}}
+    monkeypatch.setattr(desktop_daily, '_windows_task', lambda *args: {'status': 'not_configured'})
+    desktop_daily.workspace_daily_state(store, account, tmp_path, [project])
+    status = project['desktop_daily']
+    assert status['last_check']['job_id'] == parent['job_id']
+    assert status['recommendation']['job_id'] == job_id
+    assert status['email']['can_retry'] and 'email' not in status['email']
+
+    retry = project_daily_email.retry_desktop_report
+    with pytest.raises(ValueError):
+        retry(store, {'user_id': 'another'}, job_id, tmp_path)
+
+    def smtp_unconfirmed(*args):
+        raise project_daily_email.account_email.DeliveryUnconfirmed
+
+    monkeypatch.setattr(desktop_mail.SMTPMailer, 'send_daily_report', smtp_unconfirmed)
+    assert retry(store, account, job_id, tmp_path)['status'] == 'unknown'
+    with pytest.raises(ValueError):
+        retry(store, account, job_id, tmp_path)
+
+    messages = []
+    monkeypatch.setattr(desktop_mail.SMTPMailer, 'send_daily_report',
+                        lambda self, to, subject, body: messages.append((to, body)))
+    store.put('auto_email_delivery', job_id, failure)
+    assert retry(store, account, job_id, tmp_path) == {'status': 'sent'}
+    assert retry(store, account, job_id, tmp_path) == {'status': 'sent'}
+    assert len(messages) == 1 and messages[0][0] == 'desktop@example.invalid'
+    assert payload['research_questions'][0]['description'] in messages[0][1]
+    assert store.list('recommendation_job') == sorted([job, store.get('recommendation_job', parent['job_id'])],
+                                                       key=lambda row: row['job_id'])
+
+
+def test_smtp_disconnect_before_acknowledgement_is_distinct_from_disconnect_on_quit(monkeypatch):
+    class Transport:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            if not fail_during_submit:
+                raise SMTPServerDisconnected('test disconnect after acceptance')
+
+        def send_message(self, message):
+            if fail_during_submit:
+                raise SMTPServerDisconnected('test disconnect during submission')
+
+    smtp = project_daily_email.account_email
+    monkeypatch.setattr(smtp.smtplib, 'SMTP_SSL', lambda *args, **kwargs: Transport())
+    mailer = smtp.SMTPMailer('example.invalid', 465, 'source@example.invalid', 'http://localhost', '', '', 'ssl')
+    fail_during_submit = True
+    with pytest.raises(smtp.DeliveryUnconfirmed):
+        mailer.send_daily_report('target@example.invalid', 'report', 'report body')
+    fail_during_submit = False
+    mailer.send_daily_report('target@example.invalid', 'report', 'report body')
 
 
 @pytest.mark.parametrize('mail_pref, outcome', [

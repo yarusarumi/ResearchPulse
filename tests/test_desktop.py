@@ -10,8 +10,27 @@ from neuroei.portal import make_server
 from neuroei.store import Store
 
 
+def test_bge_installation_stages_are_read_only(tmp_path, monkeypatch):
+    desktop = Desktop(tmp_path)
+    monkeypatch.setattr(desktop, 'docling_paths', lambda: (tmp_path / 'packages', tmp_path / 'docling'))
+    bge = tmp_path / 'models' / 'bge-m3'
+    assert desktop.reader_state() == {'docling_installed': True, 'reader_installed': False, 'bge_stage': 'missing'}
+    assert not bge.exists()
+    cache = bge / '.cache' / 'huggingface' / 'download'
+    cache.mkdir(parents=True)
+    (cache / 'fixture.incomplete').touch()
+    assert desktop.reader_state()['bge_stage'] == 'partial'
+    (bge / 'pytorch_model.bin').touch()
+    assert desktop.reader_state()['bge_stage'] == 'finishing'
+    (bge / 'config.json').write_text('{}', encoding='ascii')
+    (bge.parent / '.neuroei-bge-ready').touch()
+    assert desktop.reader_state() == {'docling_installed': True, 'reader_installed': True, 'bge_stage': 'installed'}
+    assert desktop.reader_paths()[1] == bge
+
+
 def test_desktop_bootstrap_and_settings(tmp_path, monkeypatch):
     desktop = Desktop(tmp_path)
+    monkeypatch.setattr(desktop, 'docling_paths', lambda: None)
     store = Store(desktop.store_path)
     desktop.initialize(store)
     server = make_server(store, 0, desktop=desktop, legacy_execution_enabled=False)
@@ -49,6 +68,7 @@ def test_desktop_bootstrap_and_settings(tmp_path, monkeypatch):
         with httpx.Client(base_url=desktop.origin, trust_env=False) as client:
             assert client.get('/desktop/settings').status_code == 303
             assert client.get('/api/desktop/models').status_code == 401
+            assert client.get('/api/desktop/reader-status').status_code == 401
             assert client.get('/desktop/mail').status_code == 303
             assert client.get('/api/desktop/mail').status_code == 401
             assert client.get('/api/desktop/instance', headers={'Host': 'other.test'}).status_code == 403
@@ -70,7 +90,10 @@ def test_desktop_bootstrap_and_settings(tmp_path, monkeypatch):
             assert client.get('/api/me').json()['user']['role'] == 'member'
             assert client.get('/api/admin/accounts').status_code == 403
             page = client.get('/desktop/settings')
-            assert page.status_code == 200
+            assert page.status_code == 200 and '配置检查' in page.text
+            assert client.get('/api/desktop/reader-status').json() == {
+                'docling_installed': False, 'reader_installed': False, 'bge_stage': 'missing',
+                'worker_status': 'unconfigured', 'recommendations_enabled': False}
             csrf = re.search(r'<script nonce="([^"]+)"', page.text)[1]
             key = 'test-local-api-key'
             state = client.post('/api/desktop/models', headers={**origin, 'X-Review-Token': csrf},

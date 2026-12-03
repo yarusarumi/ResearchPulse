@@ -683,8 +683,13 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
 
                     self.reply(200, settings(desktop.profile))
                 elif desktop and parsed.path == '/api/desktop/models':
-                    self.reply(200, {**desktop.model_settings(), 'docling_installed': desktop.docling_paths() is not None,
-                                     'reader_installed': desktop.reader_paths() is not None})
+                    self.reply(200, {**desktop.model_settings(), **desktop.reader_state()})
+                elif desktop and parsed.path == '/api/desktop/reader-status':
+                    from .recommendation_jobs import worker_status
+
+                    worker = worker_status(store)
+                    self.reply(200, {**desktop.reader_state(), 'worker_status': worker['status'],
+                                     'recommendations_enabled': worker.get('recommendations_enabled') is True})
                 elif desktop and parsed.path == '/api/desktop/codex/models':
                     from .desktop_models import codex_catalog
 
@@ -693,7 +698,12 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                     self.reply(200, page, 'text/html; charset=utf-8')
                 elif parsed.path == '/api/research-workspace':
                     from .research_workspace import workspace_state
-                    self.reply(200, workspace_state(store, account))
+                    workspace = workspace_state(store, account)
+                    if desktop:
+                        from .desktop_daily import workspace_daily_state
+
+                        workspace_daily_state(store, account, desktop.profile, workspace['projects'])
+                    self.reply(200, workspace)
                 elif parsed.path == '/api/research-project':
                     from .research_workspace import editable_project, project_for
                     self.reply(200, editable_project(project_for(store, account, query.get('project_id', '')), account))
@@ -755,11 +765,16 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                     )
                     worker = worker_status(store)
                     if desktop:
-                        worker = {**worker, 'desktop': True, 'model_configured': desktop.model_configured()}
+                        settings = desktop.model_settings()
+                        uses_deepseek = settings['backend'] == 'deepseek'
+                        worker = {**worker, 'desktop': True,
+                                  'model_configured': settings['deepseek_configured' if uses_deepseek else 'codex_installed'],
+                                  'analysis_model': 'DeepSeek' if uses_deepseek else
+                                  (settings.get('codex_model') or 'Codex 默认模型')}
                     jobs = jobs_with_progress(store, visible_jobs(store, account), worker_ready=worker['status'] == 'ready')
                     capabilities = ('status', 'paid_model_calls_enabled', 'fulltext_download_enabled', 'understanding_enabled')
                     if desktop:
-                        capabilities += ('desktop', 'model_configured', 'recommendations_enabled')
+                        capabilities += ('desktop', 'model_configured', 'recommendations_enabled', 'analysis_model')
                     self.reply(200, {'jobs': member_jobs(store, jobs, worker),
                                      'worker': {key: worker[key] for key in capabilities if key in worker}})
                 elif parsed.path == '/api/source-capabilities':
@@ -977,7 +992,7 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                                  '/api/research-project-feishu', '/api/research-project-automation', '/api/research-project-brief', '/api/feishu-oauth/start', '/api/feishu-oauth/disconnect',
                                  '/api/admin/account', '/api/admin/password', '/api/admin/status', '/api/admin/access',
                                  '/api/admin/model-backend', '/api/desktop/models', '/api/desktop/models/test',
-                                 '/api/desktop/codex/login', '/api/desktop/mail', '/api/desktop/mail/test',
+                                 '/api/desktop/codex/login', '/api/desktop/mail', '/api/desktop/mail/test', '/api/desktop/mail/retry',
                                  '/api/literature-preferences'):
                 self.reject_post(404, 'Unknown review action')
                 return
@@ -1050,6 +1065,18 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                 elif self.path == '/api/logout':
                     auth.revoke_session(store, self.session_token())
                     self.reply(200, {'signed_out': True}, cookies=[self.session_cookie('', 0)])
+                elif self.path == '/api/desktop/mail/retry':
+                    from .project_daily_email import retry_desktop_report
+
+                    if not desktop:
+                        self.reject_post(404, '邮件补发仅适用于本机版。')
+                        return
+                    try:
+                        result = retry_desktop_report(store, account, body.get('job_id'), desktop.profile)
+                    except ValueError as exc:
+                        self.reject_post(400, str(exc))
+                        return
+                    self.reply(200, result)
                 elif self.path == '/api/daily-scope-model':
                     from .daily_scope_backend import save_preference
                     self.reply(200, save_preference(store, account['user_id'], body))

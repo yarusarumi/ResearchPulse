@@ -3,6 +3,7 @@ from contextlib import closing
 
 import pytest
 
+from neuroei.llm import ModelUnavailable
 from neuroei.project_understanding import JournalBatch, identity, understand
 from neuroei.store import Store
 
@@ -113,3 +114,24 @@ def test_fully_saved_batches_can_finish_after_repeated_interruption(tmp_path):
         result = run(store, Extractor())
         assert result['status'] == 'completed'
         assert result['resumed_batches'] == 3 and result['model_calls'] == 0
+
+
+def test_import_can_restart_when_quota_returns_before_any_batch_finished(tmp_path):
+    class QuotaExhausted(Extractor):
+        def extract(self, payload):
+            raise ModelUnavailable('model_quota_exhausted', 'Fixture quota')
+
+    def run(store, extractor):
+        return understand(store, extractor, journal_batch(FIRST), user_id='owner',
+                          project_id='project', as_of=FIRST, imported_at=FIRST)
+
+    with closing(Store(tmp_path)) as store:
+        first = run(store, QuotaExhausted())
+        assert first['status'] == 'failed' and first['failure_code'] == 'model_quota_exhausted'
+        assert not store.items('understanding_head')
+    with closing(Store(tmp_path)) as reopened:
+        extractor = Extractor()
+        resumed = run(reopened, extractor)
+        assert resumed['status'] == 'completed'
+        assert extractor.calls == ['journal-a', 'journal-b', 'journal-c']
+        assert reopened.get('understanding_run', first['run_id'])['status'] == 'failed'

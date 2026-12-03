@@ -249,16 +249,50 @@ def _body(project, event, job, origin):
     return "\n".join(lines)
 
 
+def desktop_report_eligible(job):
+    snapshot = job.get("snapshot", {})
+    return (snapshot.get("auto_email") and snapshot.get("scheduled_project_daily")
+            and job.get("action") == "progress" and job.get("event_id")
+            and job.get("status") in ("completed", "partial", "skipped")
+            and job.get("reason") not in ("no_update", "no_new_or_updated_journals_in_window"))
+
+
+def retry_desktop_report(store, account, job_id, profile):
+    """Retry one failed SMTP submission using the saved recommendation event."""
+    from .research_workspace import project_for
+
+    if not isinstance(job_id, str) or not job_id:
+        raise ValueError("请选择一次邮件投递失败的自动日报。")
+    try:
+        job = store.get("recommendation_job", job_id)
+        if job["user_id"] != account["user_id"] or not desktop_report_eligible(job):
+            raise PermissionError
+        project = project_for(store, account, job["snapshot"]["project_id"])
+        if project["owner_id"] != account["user_id"]:
+            raise PermissionError
+    except (ValueError, PermissionError):
+        raise ValueError("找不到该项目可补发的日报。") from None
+    try:
+        with project_lock(store.root, "project-daily-email:" + job_id):
+            rows = store.select("auto_email_delivery", ("status",), key=job_id)
+            prior = rows[0]["status"] if rows else None
+            if prior == "sent":
+                return {"status": "sent"}
+            if prior != "failed":
+                raise ValueError("只有确认投递失败的邮件可以补发。")
+            result = _deliver(store, account, job, profile)
+    except WorkflowBusy:
+        return {"status": "sending"}
+    return {key: result[key] for key in ("status", "reason") if key in result}
+
+
 def send_daily_report(store, account, job):
     if not job.get("snapshot", {}).get("auto_email"):
         return {"status": "not_requested"}
     from .desktop_models import active_profile
 
     profile = active_profile()
-    if profile is not None and (not job["snapshot"].get("scheduled_project_daily")
-                                or job.get("action") != "progress"
-                                or job["status"] not in ("completed", "partial", "skipped")
-                                or job.get("reason") in ("no_update", "no_new_or_updated_journals_in_window")):
+    if profile is not None and not desktop_report_eligible(job):
         return {"status": "not_requested"}
     key = job["job_id"]
     try:
@@ -316,6 +350,9 @@ def _deliver(store, account, job, profile):
         mailer.send_daily_report(recipient, subject, body)
         result = {"job_id": key, "status": "sent", "email": recipient, "sent_at": now(),
                   "event_id": job["event_id"]}
+    except account_email.DeliveryUnconfirmed:
+        result = {"job_id": key, "status": "unknown", "reason": "interrupted_delivery", "updated_at": now(),
+                  "event_id": job.get("event_id")}
     except Exception as exc:
         result = {"job_id": key, "status": "failed", "reason": type(exc).__name__, "updated_at": now(),
                   "event_id": job.get("event_id")}

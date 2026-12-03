@@ -11,6 +11,10 @@ from .config import LLMConfig
 from .store import Store
 
 T = TypeVar("T", bound=BaseModel)
+RETRYABLE_MODEL_AVAILABILITY = frozenset({
+    'model_quota_exhausted', 'model_balance_insufficient', 'model_access_denied',
+    'model_service_unavailable', 'model_backend_unavailable', 'model_not_configured',
+})
 
 
 class ModelFailure(RuntimeError):

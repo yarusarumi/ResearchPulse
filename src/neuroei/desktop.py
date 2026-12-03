@@ -119,15 +119,34 @@ class Desktop:
                 return packages, models / 'docling'
         return None
 
-    def reader_paths(self):
+    def bge_path(self):
         models = self.profile / 'models'
         bge = models / 'bge-m3'
-        if ((bge / 'config.json').is_file()
-                and any((models / name).is_file() for name in ('.neuroei-bge-ready', '.neuroei-ready'))
-                and (paths := self.docling_paths())):
+        if (bge / 'config.json').is_file() and any(
+                (models / name).is_file() for name in ('.neuroei-bge-ready', '.neuroei-ready')):
+            return bge
+        return None
+
+    def reader_paths(self):
+        if (bge := self.bge_path()) and (paths := self.docling_paths()):
             packages, docling = paths
             return packages, bge, docling
         return None
+
+    def reader_state(self):
+        docling = self.docling_paths() is not None
+        bge_ready = self.bge_path() is not None
+        bge = self.profile / 'models' / 'bge-m3'
+        if bge_ready:
+            bge_stage = 'installed'
+        elif (bge / 'pytorch_model.bin').is_file():
+            bge_stage = 'finishing'
+        elif any((bge / '.cache' / 'huggingface' / 'download').glob('*.incomplete')):
+            bge_stage = 'partial'
+        else:
+            bge_stage = 'missing'
+        return {'docling_installed': docling, 'reader_installed': docling and bge_ready,
+                'bge_stage': bge_stage}
 
     def worker(self, shutdown):
         from .recommendation_worker import main as worker_main

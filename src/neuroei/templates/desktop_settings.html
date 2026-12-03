@@ -12,11 +12,21 @@ label{display:block;margin:12px 0}input[type=password],select{display:block;widt
 button{font:inherit;border:1px solid #afc1c8;padding:8px 14px;border-radius:6px;background:white;color:inherit;cursor:pointer}
 button.primary{background:var(--accent);color:white;border-color:var(--accent)}button:disabled{opacity:.55;cursor:default}
 #notice{min-height:1.5em}code{overflow-wrap:anywhere}
+.readiness{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px 16px;margin:0;font-size:14px}
+.readiness dt{font-weight:600}.readiness dd{margin:0;color:var(--muted)}
 </style>
 <main>
 <a href="/">← 返回研究台</a>
 <h1>本机模型设置</h1>
 <p>接通一个模型即可。参与分析的必要资料会发给所选模型服务。</p>
+<section aria-labelledby="desktop-readiness-title">
+    <h2 id="desktop-readiness-title">配置检查</h2>
+    <dl class="readiness">
+        <dt><a href="#model-form">分析模型</a></dt><dd id="model-readiness" aria-live="polite">正在检查…</dd>
+        <dt><a href="#reader-title">论文阅读组件</a></dt><dd id="reader-readiness" aria-live="polite">正在检查…</dd>
+        <dt>飞书日报</dt><dd><a href="/">查看当前项目</a>，可在「项目设置」更改日报来源。</dd>
+    </dl>
+</section>
 <form id="model-form" autocomplete="off">
     <h2>分析模型</h2>
     <label>主模型
@@ -64,7 +74,8 @@ button.primary{background:var(--accent);color:white;border-color:var(--accent)}b
 </form>
 <section aria-labelledby="reader-title">
     <h2 id="reader-title">论文阅读组件</h2>
-    <p id="reader-status">正在检查…</p>
+    <p id="reader-status" aria-live="polite">正在检查…</p>
+    <button id="refresh-readers" type="button">刷新阅读组件状态</button>
 </section>
 </main>
 <script nonce="__TOKEN__">
@@ -84,6 +95,10 @@ let settings;
 let catalog;
 let readingCatalog = false;
 let awaitingLogin = false;
+let modelProbe;
+let unsaved = false;
+let readers;
+let readingStatus = false;
 async function request(path, data) {
     const options = data ? {method:'POST', headers:{'Content-Type':'application/json', 'X-Review-Token':'__TOKEN__'},
         body:JSON.stringify(data)} : {};
@@ -108,11 +123,55 @@ function render(state) {
         ? '已使用 Windows 用户凭据保护保存密钥。输入新密钥可替换。'
         : '使用 DeepSeek 时，请输入你的 API Key。';
     remove.hidden = !settings.deepseek_configured;
-    node('reader-status').textContent = settings.reader_installed
-        ? 'Docling 和 BGE-M3 均已安装。安装后重新启动研究台即可使用论文推荐与深读。'
-        : settings.docling_installed
-            ? '已内置 Docling。要使用论文推荐和深读，请双击「安装 BGE-M3」并在安装后重启研究台。'
-            : '未找到内置的 Docling，请完整解压研究台安装包。';
+    renderModelReadiness();
+}
+function displayStatus(id, text) {
+    const target = node(id);
+    if (target.textContent !== text) target.textContent = text;
+}
+function renderModelReadiness() {
+    if (!settings) return;
+    const codex = settings.backend === 'sol-high';
+    const model = codex ? 'Codex' : 'DeepSeek';
+    const status = unsaved ? '有未保存的设置。保存后可测试连接。' :
+        modelProbe ? modelProbe.message :
+        codex ? (!settings.codex_installed && !catalog?.installed ? '请安装 Codex CLI，或改用 DeepSeek。' :
+            !catalog ? '正在检查 Codex 登录…' :
+            catalog.signed_in ? '已登录 Codex。可测试已保存的模型配置。' : '已安装 Codex CLI，请先登录。') :
+            settings.deepseek_configured ? '已保存 DeepSeek Key，可测试连接。' : '请先保存 DeepSeek API Key。';
+    displayStatus('model-readiness', model + ' · ' + status);
+}
+function renderReaders(state) {
+    const restart = state.worker_status === 'ready' && !state.recommendations_enabled;
+    const summary = !state.docling_installed ? '未找到 Docling' :
+        state.reader_installed ? (restart ? '组件已安装，待重启研究台' : 'Docling 和 BGE-M3 已安装') :
+        'Docling 已安装 · BGE-M3 待安装';
+    const bge = {
+        missing: '待下载',
+        partial: '检测到下载缓存',
+        finishing: '已检测到主权重，安装尚未结束'
+    }[state.bge_stage] || '待安装';
+    const detail = !state.docling_installed ? '未找到内置的 Docling，请检查安装目录是否完整。' :
+        state.reader_installed ? (restart ? 'Docling 和 BGE-M3 均已安装。重启研究台后即可使用论文推荐与深读。' :
+            'Docling 和 BGE-M3 均已安装。') :
+        'BGE-M3（约 2.3 GB）' + bge + '。在解压目录双击「安装 BGE-M3.cmd」，可在安装窗口查看实时进度。完成后重启研究台。';
+    displayStatus('reader-readiness', summary);
+    displayStatus('reader-status', detail);
+}
+async function refreshReaders() {
+    if (readingStatus) return;
+    readingStatus = true;
+    const refresh = node('refresh-readers');
+    refresh.disabled = true;
+    try {
+        readers = await request('/api/desktop/reader-status');
+        renderReaders(readers);
+    } catch (error) {
+        displayStatus('reader-status', error.message);
+    } finally {
+        readingStatus = false;
+        refresh.disabled = false;
+    }
 }
 function chooseCodexOptions(effort, fast) {
     const model = catalog?.models.find(item => codexModel.value
@@ -145,6 +204,7 @@ async function loadCatalog() {
     codexLogin.disabled = true;
     codexStatus.textContent = '正在读取 Codex 模型列表…';
     node('codex-account').hidden = true;
+    if (settings?.backend === 'sol-high') modelProbe = null;
     try {
         const beforeModel = codexModel.options.length ? codexModel.value : settings?.codex_model;
         const beforeEffort = codexEffort.options.length ? codexEffort.value : settings?.codex_effort;
@@ -182,6 +242,7 @@ async function loadCatalog() {
         readingCatalog = false;
         refreshCodex.disabled = false;
         codexLogin.disabled = !(catalog?.installed ?? settings?.codex_installed);
+        renderModelReadiness();
     }
 }
 codexModel.addEventListener('change', () => chooseCodexOptions('', false));
@@ -192,6 +253,11 @@ codexLogin.onclick = async () => {
         const result = await request('/api/desktop/codex/login', {});
         awaitingLogin = result.started;
         codexStatus.textContent = result.message;
+        if (settings?.backend === 'sol-high') {
+            modelProbe = null;
+            if (awaitingLogin) catalog = null;
+            renderModelReadiness();
+        }
     } catch (error) {
         codexStatus.textContent = error.message;
     } finally {
@@ -209,8 +275,14 @@ async function busy(action) {
 async function save(changes) {
     const state = await request('/api/desktop/models', changes);
     secret.value = '';
+    unsaved = false;
+    modelProbe = null;
     render(state);
 }
+form.addEventListener('input', () => {
+    unsaved = true;
+    renderModelReadiness();
+});
 form.onsubmit = event => {
     event.preventDefault();
     busy(async () => {
@@ -230,17 +302,26 @@ form.onsubmit = event => {
 };
 node('check-model').onclick = () => busy(async () => {
     if (secret.value.trim()) { notice.textContent = '请先保存新密钥，再测试连接。'; return; }
+    if (unsaved) { notice.textContent = '请先保存设置，再测试连接。'; return; }
     notice.textContent = '正在测试连接…';
-    const result = await request('/api/desktop/models/test', {backend:node('backend').value});
-    notice.textContent = result.message;
+    modelProbe = await request('/api/desktop/models/test', {backend:settings.backend});
+    notice.textContent = modelProbe.message;
+    renderModelReadiness();
 });
 remove.onclick = () => busy(async () => {
     await save({remove_deepseek:true});
     notice.textContent = '已移除 DeepSeek Key。';
 });
 busy(async () => {
-    render(await request('/api/desktop/models'));
+    const initial = await request('/api/desktop/models');
+    render(initial);
+    renderReaders(readers || initial);
     notice.textContent = '';
 }).then(loadCatalog);
+node('refresh-readers').onclick = refreshReaders;
+void refreshReaders();
+setInterval(() => {
+    if (!document.hidden && readers?.docling_installed && !readers.reader_installed) void refreshReaders();
+}, 8000);
 </script>
 </html>

@@ -6,9 +6,13 @@ from math import ceil
 from zoneinfo import ZoneInfo
 
 from . import accounts
+from .llm import RETRYABLE_MODEL_AVAILABILITY
 from .models import now
 from .recommendation_events import authorize, has_resolvable_versions
 from .recommendation_pipeline import saved_direction_configuration
+
+
+IMPORT_RESTART_REASONS = RETRYABLE_MODEL_AVAILABILITY | {'interrupted', 'worker_failed'}
 
 
 def understanding_model_config(max_calls=1):
@@ -75,8 +79,23 @@ def member_job(job):
     private = {'understanding_model_config', 'understanding_policy', 'retry_call_limit', 'feishu_daily_policy',
                'feishu_grant_id', 'scheduled_project_daily'}
     internal = {'checkpoint', 'understanding_run_id', 'understanding_phase', 'automatic_followup'}
-    return {**{key: value for key, value in job.items() if key not in internal},
-            'snapshot': {key: value for key, value in job['snapshot'].items() if key not in private}}
+    public = {**{key: value for key, value in job.items() if key not in internal},
+              'snapshot': {key: value for key, value in job['snapshot'].items() if key not in private}}
+    snapshot = job['snapshot']
+    if job['action'].startswith('project_understanding') and snapshot.get('analysis_mode') == 'imported':
+        public['can_continue_import'] = (
+            job['status'] == 'canceled' and bool(job.get('ended_at'))
+            or job['status'] == 'failed' and job['reason'] in (IMPORT_RESTART_REASONS | {'source_failed'})
+            or job['status'] == 'partial' and (
+                bool(snapshot.get('batch_gaps') or snapshot.get('image_analysis_pending'))
+                or job['reason'] in ('feishu_attachments_pending', 'feishu_documents_unavailable'))
+        )
+        if checkpoint := job.get('checkpoint'):
+            if not public.get('work_observed') and checkpoint.get('total') and checkpoint['stage'] in (
+                    'reading_journal_images', 'analyzing_journals'):
+                public['work_observed'] = {checkpoint['stage']: {
+                    key: checkpoint[key] for key in ('done', 'total', 'document') if key in checkpoint}}
+    return public
 
 
 def member_jobs(store, jobs, worker):
@@ -343,7 +362,7 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
                     key = sha256((key+':continue-feishu-attachments').encode()).hexdigest()[:32]
                 elif prior['status'] == 'canceled':
                     key = sha256((key+':restart-stopped-analysis').encode()).hexdigest()[:32]
-                elif (prior['status'] == 'failed' and prior['reason'] == 'interrupted'
+                elif (prior['status'] == 'failed' and prior['reason'] in IMPORT_RESTART_REASONS
                       and snapshot['analysis_mode'] == 'imported'):
                     key = sha256((key+':resume-interrupted-import').encode()).hexdigest()[:32]
                 elif prior['status'] == 'partial' and prior['snapshot'].get('image_analysis_pending'):
@@ -417,6 +436,9 @@ def persist_job(store, job):
 
 def save_job_progress(store, job, stage, percent, **counts):
     job['checkpoint'] = {'stage': stage, 'percent': percent, 'updated_at': now(), **counts}
+    if stage in ('reading_journal_images', 'analyzing_journals') and counts.get('total'):
+        job.setdefault('work_observed', {})[stage] = {
+            key: counts[key] for key in ('done', 'total', 'document') if key in counts}
     persist_job(store, job)
 
 
