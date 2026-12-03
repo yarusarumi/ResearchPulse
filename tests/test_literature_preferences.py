@@ -7,6 +7,7 @@ from neuroei import accounts, literature_preferences as preferences
 from neuroei.contracts import DiscoveryResult as EventDiscoveryResult, RecommendationRequest
 from neuroei.discovery import discover, select_recommendations
 from neuroei.discovery_sources import DiscoverySources
+from neuroei.literature_source_verification import verify_source
 from neuroei.recommendation_jobs import enqueue, process_one
 from neuroei.recommendation_pipeline import direction_request
 from neuroei.recommendation_worker import execution
@@ -78,7 +79,8 @@ def test_custom_crossref_sources_verify_registered_metadata(tmp_path):
         if journal:
             assert 'issn:1234-5679' in req.url.params['filter']
         else:
-            assert req.url.params['query.bibliographic'].endswith(' RSC')
+            assert req.url.params['query.container-title'] == 'Robot Science Conference'
+            assert req.url.params['query.bibliographic'] == 'robot control'
         base = {'DOI': '10.1234/relevant', 'title': ['Robot control'], 'type': kind,
                 'published': {'date-parts': [[2026, 11, 15]]}}
         matched = {'ISSN': ['1234-5679']} if journal else {'event': {'name': '2026 Robot Science Conference'}}
@@ -121,3 +123,30 @@ def test_custom_wechat_checks_publisher_and_passes_paper_leads(tmp_path):
 
     runs, articles = discover_wechat_accounts(wire, Web(), accounts=custom)
     assert runs[0]['source'] == 'wechat:Fixture Lab' and articles[0]['identifiers']
+
+
+def test_add_requires_a_live_sample_and_existing_sources_can_be_rechecked(tmp_path, monkeypatch):
+    public = {'DOI': '10.1234/example', 'title': ['Verified source sample'], 'type': 'journal-article',
+              'container-title': ['Verified Journal'], 'ISSN': ['1234-5679'], 'author': [{'family': 'Example'}]}
+    matches = False
+
+    def crossref(req):
+        assert req.url.host == 'api.crossref.org' and 'query.bibliographic' not in req.url.params
+        items = [public] if matches else [{**public, 'ISSN': ['1111-1111']}]
+        return httpx.Response(200, json={'message': {'items': items, 'total-results': len(items)}})
+
+    monkeypatch.setattr('neuroei.literature_source_verification.DiscoverySources',
+                        lambda **options: DiscoverySources(transport=httpx.MockTransport(crossref), **options))
+    payload = {'kind': 'journal', 'name': 'Verified Journal', 'identifier': '1234-5679'}
+    with closing(Store(tmp_path)) as store:
+        with pytest.raises(ValueError, match='没有返回匹配论文'):
+            preferences.update(store, 'owner', payload, verify=verify_source)
+        assert preferences.load(store, 'owner')['sources'] == []
+        matches = True
+        source, = preferences.update(store, 'owner', payload)['sources']
+        assert 'verification' not in source
+        checked, = preferences.update(store, 'owner', {'verify_source_id': source['id']}, verify=verify_source)['sources']
+        assert checked['verification']['url'] == 'https://doi.org/10.1234/example'
+        preferences.update(store, 'owner', {'remove_source_id': source['id']})
+        saved, = preferences.update(store, 'owner', payload, verify=verify_source)['sources']
+        assert saved['verification']['title'] == 'Verified source sample'

@@ -1001,9 +1001,15 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                     raise TypeError('Object request required')
                 user = account['display_name']
                 if self.path == '/api/literature-preferences':
+                    from . import ai_backend
                     from .literature_preferences import update
+                    from .literature_source_verification import verify_source
 
-                    self.reply(200, update(store, account['user_id'], body))
+                    def verify_literature_source(source):
+                        key = ai_backend.deepseek_key() if source['kind'] == 'wechat' else None
+                        return verify_source(source, wechat_key=key)
+
+                    self.reply(200, update(store, account['user_id'], body, verify=verify_literature_source))
                 elif desktop and self.path == '/api/desktop/codex/login':
                     from .desktop_models import start_codex_login
 

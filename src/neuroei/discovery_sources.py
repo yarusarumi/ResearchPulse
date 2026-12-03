@@ -148,14 +148,13 @@ class DiscoverySources(Sources):
         venue = self.custom_venues[source]
         kind = 'journal-article' if venue['kind'] == 'journal' else 'proceedings-article'
         identifier = venue['identifier']
-        params = {'query.bibliographic': query, 'rows': self.max_results,
-                  'filter': f'from-pub-date:{since},until-pub-date:{until},type:{kind}'}
+        params = {'rows': self.max_results, 'filter': f'from-pub-date:{since},until-pub-date:{until},type:{kind}'}
+        if query.strip():
+            params['query.bibliographic'] = query.strip()
         if kind == 'journal-article' and identifier:
             params['filter'] += ',issn:' + identifier
-        elif kind == 'journal-article':
-            params['query.container-title'] = venue['name']
         else:
-            params['query.bibliographic'] += ' ' + (identifier or venue['name'])
+            params['query.container-title'] = venue['name']
         result = SourceResult(source=source, query=query, since=since, until=until, status='failed')
         try:
             response = self.get('https://api.crossref.org/works', params=params)
@@ -172,10 +171,10 @@ class DiscoverySources(Sources):
                 if kind == 'journal-article':
                     matched = identifier in [issn.upper() for issn in item.get('ISSN', [])] if identifier else name in containers
                 else:
-                    labels = [*containers, source_label(event.get('name', ''))]
+                    labels = [*containers, source_label(event.get('name') or ''), source_label(event.get('acronym') or '')]
                     matched = any(label == name or re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', label)
                                   for label in labels)
-                    matched |= bool(identifier and source_label(event.get('acronym', '')) == source_label(identifier))
+                    matched |= bool(identifier and source_label(event.get('acronym') or '') == source_label(identifier))
                 if matched:
                     try:
                         paper = self.crossref_item(item)
@@ -187,7 +186,8 @@ class DiscoverySources(Sources):
                              'ok' if result.papers else 'empty')
             result.error = ';'.join(self.source_errors) or None
         except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-            result.error = type(exc).__name__
+            result.error = (f'HTTP {exc.status_code}' if isinstance(exc, PublicSourceUnavailable)
+                            else type(exc).__name__)
             if result.papers:
                 result.status = 'partial'
         return result

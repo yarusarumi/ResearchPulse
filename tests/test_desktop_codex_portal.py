@@ -16,6 +16,13 @@ from neuroei.store import Store
 
 @pytest.fixture
 def codex_portal(tmp_path, monkeypatch):
+    def verify_literature(source, **_):
+        if source['name'] != 'Robotics Fixture':
+            raise ValueError('Crossref 没有返回匹配论文。')
+        return {'title': 'Verified robotics sample', 'url': 'https://doi.org/10.1234/demo',
+                'checked_at': '2026-12-03T00:00:00Z'}
+
+    monkeypatch.setattr('neuroei.literature_source_verification.verify_source', verify_literature)
     desktop = Desktop(tmp_path)
     store = Store(desktop.store_path)
     desktop.initialize(store)

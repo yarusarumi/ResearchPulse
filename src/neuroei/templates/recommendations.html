@@ -55,6 +55,7 @@ button.primary:hover:not(:disabled){background:#115852}
 .literature-source-list{list-style:none;padding:0;margin:12px 0}
 .literature-source-list li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid var(--line)}
 .literature-source-list button{flex:none}
+.literature-source-actions{display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:end}
 @media(max-width:750px){.literature-sources-form{grid-template-columns:1fr 1fr}}
 @keyframes task-progress-sweep{from{transform:translateX(-100%)}to{transform:translateX(334%)}}
 @media(prefers-reduced-motion:reduce){
@@ -582,6 +583,9 @@ async function api(url, options={}) {
     } else if (path === '/api/recommendation-job') {
         timeoutMs = 150000;
         timeoutMessage = '任务提交还未返回，请先到任务列表确认是否已提交。';
+    } else if (path === '/api/literature-preferences') {
+        timeoutMs = 60000;
+        timeoutMessage = '来源验证尚未返回，请刷新来源列表后再试。';
     } else if (path === '/api/direction-suggestions') {
         timeoutMs = 150000;
         timeoutMessage = '生成方向建议等待超时，请稍后重试或手动填写。';
@@ -1561,9 +1565,18 @@ function sourceGroup(source, type='') {
 const literatureKinds = {journal:'期刊', conference:'会议', wechat:'公众号'};
 function literatureSettingsHTML() {
     if (!literaturePreferences) return '';
-    const rows = literaturePreferences.sources.map(row => `<li><span><strong>${escape(row.name)}</strong>
-        <span class="muted"> · ${literatureKinds[row.kind]}${row.identifier && row.kind!=='wechat'?' · '+escape(row.identifier):''}</span></span>
-        <button type="button" data-remove-literature="${escape(row.id)}" aria-label="移除 ${escape(row.name)}">移除</button></li>`).join('');
+    const rows = literaturePreferences.sources.map(row => {
+        const sample = row.verification;
+        const evidence = sample ? `已验证${sample.venue?' · '+escape(sample.venue):''} · <a href="${escape(safeURL(sample.url))}" target="_blank" rel="noreferrer">${escape(sample.title)}</a>`
+            : '尚未验证';
+        return `<li><span><strong>${escape(row.name)}</strong>
+            <span class="muted"> · ${literatureKinds[row.kind]}${row.identifier && row.kind!=='wechat'?' · '+escape(row.identifier):''}</span>
+            <br><small class="muted">${evidence}</small></span>
+            <span class="literature-source-actions">
+                <button type="button" data-verify-literature="${escape(row.id)}" aria-label="验证 ${escape(row.name)}">验证</button>
+                <button type="button" data-remove-literature="${escape(row.id)}" aria-label="移除 ${escape(row.name)}">移除</button>
+            </span></li>`;
+    }).join('');
     return `<section class="panel" aria-labelledby="literature-settings-title"><h2 id="literature-settings-title">文献推荐设置</h2>
         <form id="literature-limit-form" class="literature-limit">
             <label>每次推荐上限 <input name="limit" type="number" min="1" max="20" required value="${literaturePreferences.max_recommendations}"></label>
@@ -1575,9 +1588,9 @@ function literatureSettingsHTML() {
             <label>类型 <select name="kind"><option value="journal">期刊</option><option value="conference">会议</option><option value="wechat">公众号</option></select></label>
             <label>名称 <input name="name" maxlength="180" required></label>
             <label><span id="literature-identifier-label">ISSN（选填）</span><input name="identifier" maxlength="600" placeholder="例如 1234-5679"></label>
-            <button type="submit">添加来源</button>
+            <button type="submit">验证并添加</button>
         </form>
-        <p class="reading-scope">${customWechatEnabled?'公众号通过 DeepSeek 公开检索，按实际可访问的文章寻找论文线索。':'公众号需要可用的 DeepSeek Web 检索。可以先保存来源。'}</p>
+        <p class="reading-scope">读取到匹配样本后才添加来源。${customWechatEnabled?'公众号使用 DeepSeek 公开检索。':'公众号需要可用的 DeepSeek 公开检索。'}</p>
         ${rows?`<ul class="literature-source-list">${rows}</ul>`:''}
         <p id="literature-settings-status" class="reading-scope" role="status" hidden></p>
     </section>`;
@@ -1598,7 +1611,7 @@ function bindLiteratureSettings() {
         button.disabled = true;
         const status = $('literature-settings-status');
         status.hidden = false;
-        status.textContent = '正在保存…';
+        status.textContent = action.kind || action.verify_source_id ? '正在读取来源样本…' : '正在保存…';
         try {
             literaturePreferences = await api('/api/literature-preferences', {method:'POST',
                 headers:{'Content-Type':'application/json','X-Review-Token':token},body:JSON.stringify(action)});
@@ -1618,8 +1631,11 @@ function bindLiteratureSettings() {
     form.onsubmit = event => {
         event.preventDefault();
         void save({kind:fields.kind.value,name:fields.name.value,identifier:fields.identifier.value},
-            event.submitter, '已添加来源。');
+            event.submitter, '验证通过，已添加来源。');
     };
+    document.querySelectorAll('[data-verify-literature]').forEach(button => {
+        button.onclick = () => save({verify_source_id:button.dataset.verifyLiterature}, button, '已重新验证来源。');
+    });
     document.querySelectorAll('[data-remove-literature]').forEach(button => {
         button.onclick = () => save({remove_source_id:button.dataset.removeLiterature}, button, '已移除来源。');
     });

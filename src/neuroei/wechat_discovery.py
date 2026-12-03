@@ -64,13 +64,18 @@ def _page_metadata(text):
     return heading, author
 
 
+def matches_account(page, name):
+    title = page['title'].strip()
+    heading, author = _page_metadata(page['content'])
+    return bool(title and heading and author and _plain(heading[1]) == _plain(title)
+                and _plain(author[1]) == _plain(name))
+
+
 def _article(page, account, url, queries, request):
     text = page['content']
     title = page['title'].strip()
     head = text[:1500]
-    heading, author = _page_metadata(text)
-    if (not author or _plain(author[1]) != _plain(account['name']) or not heading or not title
-            or _plain(heading[1]) != _plain(title) or _NON_RESEARCH.match(title)):
+    if not matches_account(page, account['name']) or _NON_RESEARCH.match(title):
         return None
     matched = _relevance(title+'\n'+text, queries)
     exclusions = request.get('constraints', {}).get('exclusions', [])

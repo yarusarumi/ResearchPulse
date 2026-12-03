@@ -21,9 +21,10 @@ def load(store, user_id, *, default_limit=DEFAULT_LIMIT):
         return {'max_recommendations': default_limit, 'sources': []}
 
 
-def update(store, user_id, payload):
+def update(store, user_id, payload, *, verify=None):
     keys = set(payload)
     addition = keys in ({'kind', 'name'}, {'kind', 'name', 'identifier'})
+    recheck = keys == {'verify_source_id'}
     if addition:
         from .wechat_discovery import canonical_wechat_article
 
@@ -46,12 +47,22 @@ def update(store, user_id, payload):
             if not identifier:
                 raise ValueError('请提供 mp.weixin.qq.com 的公开文章链接。')
         key = blake2s(f'{kind}:{source_label(name)}'.encode(), digest_size=8).hexdigest()
+        source = {'id': key, 'kind': kind, 'name': name, 'identifier': identifier}
+        if any(row['id'] == key for row in load(store, user_id)['sources']):
+            raise ValueError('该来源已添加。')
+    elif recheck:
+        source = next((row for row in load(store, user_id)['sources'] if row['id'] == payload['verify_source_id']), None)
+        if source is None or verify is None:
+            raise ValueError('请选择要验证的来源。')
     elif keys == {'max_recommendations'}:
         limit = payload['max_recommendations']
         if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
             raise ValueError(f'推荐上限请选择 1–{MAX_LIMIT} 篇。')
     elif keys != {'remove_source_id'} or not isinstance(payload['remove_source_id'], str):
         raise ValueError('请选择要保存的文献设置。')
+
+    if verify and (addition or recheck):
+        source = {**source, 'verification': verify(source)}
 
     with store.transaction() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -63,7 +74,11 @@ def update(store, user_id, payload):
             size = sum((row['kind'] == 'wechat') == (kind == 'wechat') for row in rows)
             if size >= (MAX_WECHAT if kind == 'wechat' else MAX_VENUES):
                 raise ValueError(f'最多添加 {MAX_VENUES} 个期刊或会议和 {MAX_WECHAT} 个公众号。')
-            rows.append({'id': key, 'kind': kind, 'name': name, 'identifier': identifier})
+            rows.append(source)
+        elif recheck:
+            if not any(row['id'] == source['id'] for row in rows):
+                raise ValueError('该来源已移除。')
+            preferences['sources'] = [source if row['id'] == source['id'] else row for row in rows]
         elif keys == {'max_recommendations'}:
             preferences['max_recommendations'] = limit
         else:
