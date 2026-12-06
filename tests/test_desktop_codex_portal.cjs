@@ -135,7 +135,7 @@ async function checkQuestionOverview(page) {
     const eventsPath = '**/api/recommendation-events';
     const readingPath = '**/api/recommendation-reading?**';
     const project = {project_id:'question-overview', title:'实验建议验收', initialized:true, summary:[], journals:[]};
-    const paper = {paper_id:'arxiv:2611.01234', paper_version:'v1', title:'Paired hidden-state controls', authors:[],
+    const paper = {paper_id:'arxiv:2611.01234', paper_version:'v1', versions:['v1'], title:'Paired hidden-state controls', authors:[],
         fulltext_links:['https://arxiv.org/pdf/2611.01234v1']};
     const abstractOnly = {paper_id:'arxiv:2611.01235', paper_version:'v1', title:'Scoring delayed commands', authors:[]};
     const recommendation = {paper_id:paper.paper_id, question_ids:['state'], basis:'fulltext', reason:'按配对场景测试'},
@@ -202,11 +202,41 @@ async function checkQuestionOverview(page) {
         const previous = page.locator('#project-work').getByRole('button',{name:/上次推荐与深读.*2026-10-30/});
         await previous.click();
         await dialog.getByRole('heading',{name:'上次推荐与深读',exact:true}).waitFor();
+        await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+        event.status = 'failed';
+        event.reason = 'interrupted';
+        event.analyses = [];
+        event.errors = [];
+        await page.reload();
+        await page.locator('#project').selectOption(project.project_id);
+        await previous.click();
+        await dialog.getByRole('button',{name:'补读未完成论文',exact:true}).waitFor();
     } finally {
         await page.setViewportSize(originalSize);
         await page.unroute(workspacePath);
         await page.unroute(eventsPath);
         await page.unroute(readingPath);
+    }
+}
+
+async function checkWorkbenchBrand(page) {
+    const original = page.viewportSize();
+    try {
+        const brand = page.locator('.brand strong');
+        for (const width of [390,701,768,881,1024,1080,1280,1440]) {
+            await page.setViewportSize({width,height:820});
+            assert.equal(await brand.evaluate(el=>{
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                return range.getClientRects().length;
+            }), 1, 'brand wraps at '+width+'px');
+            const fits = await brand.evaluate(el=>el.getBoundingClientRect().right <=
+                el.closest('.sidebar').getBoundingClientRect().right+1);
+            assert(fits, 'brand clips at '+width+'px');
+        }
+        await page.getByText('从下方入口分析日报、核对研究问题和深读论文',{exact:true}).waitFor({state:'detached'});
+    } finally {
+        await page.setViewportSize(original);
     }
 }
 
@@ -302,6 +332,7 @@ async function run() {
             json: {installed:true, signed_in:false, models:[]}
         }), {times:1});
         await checkWorkerStartup(page, process.argv[2]);
+        await checkWorkbenchBrand(page);
         await checkProgressUpdates(page);
         await checkQuestionOverview(page);
         await checkScopedSourceSettings(page);

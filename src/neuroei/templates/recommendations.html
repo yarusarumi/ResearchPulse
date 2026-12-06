@@ -300,14 +300,20 @@ article.event>h2{font-size:21px}
 body{background:var(--bg);color:var(--ink);font-size:14px;line-height:1.7}
 .workspace{grid-template-columns:192px minmax(0,1fr)}
 .sidebar{padding:24px 14px;gap:28px}
-.brand{padding:0 8px}.brand-mark{background:var(--accent);border-radius:8px}.brand strong{font-weight:600}.brand small{color:var(--muted)}
+.brand{padding:0;gap:8px}.brand-mark{width:28px;flex:none;background:var(--accent);border-radius:8px}
+.brand strong{font-size:20px;font-weight:600;white-space:nowrap}.brand small{color:var(--muted)}
+@media (701px <= width <= 1080px){.brand strong{font-size:18px}}
 .sidebar nav button{min-height:44px;border-radius:8px;color:#526873;transition:background .15s,color .15s}
 .sidebar nav button:hover{background:#f3f8f6;color:var(--accent-strong)}
 .sidebar nav button[aria-current=true]{background:#e1f5ee;color:var(--accent-strong);font-weight:600}.sidebar nav button[data-page="feedback"]{display:none}
-.topbar{height:56px;padding:0 28px;background:#fff}.account{min-width:0}.avatar{border-color:#c9ded7;background:#e1f5ee;color:var(--accent-strong)}
+.topbar{height:56px;padding:0 28px;justify-content:flex-end;background:#fff}.account{min-width:0}.avatar{border-color:#c9ded7;background:#e1f5ee;color:var(--accent-strong)}
+#account{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+body[data-view="today"] #local-date{display:none}
+@media(max-width:480px){.topbar #account{display:none}.topbar .account{justify-content:flex-end}}
 main{max-width:1280px;padding:28px 32px 56px}
 .page-heading{min-height:auto;margin-bottom:20px;align-items:flex-start}.page-heading h1{margin-bottom:5px}.research-art{display:none}
 h1{font-size:28px;line-height:1.35;font-weight:600;color:#20333b}h2{line-height:1.45}.page-description{max-width:62ch;color:var(--muted)}
+.page-description:empty{display:none}
 button,input,select,textarea{border-color:#cfdcde}button{border-radius:7px;min-height:40px}button.primary{background:var(--accent);border-color:var(--accent)}button.primary:hover:not(:disabled){background:var(--accent-strong);border-color:var(--accent-strong)}
 input,select,textarea{background:#fff}input:focus,select:focus,textarea:focus{border-color:var(--accent)}:focus-visible{outline-color:#146d67}
 .panel,article{border-color:var(--line);border-radius:12px;box-shadow:none;padding:20px}.panel{margin-bottom:16px}
@@ -385,7 +391,7 @@ body[data-view="today"] main>*{flex:none}
 }
 </style>
 <a href="#main" class="skip-link" style="position:absolute;left:-9999px">跳至主要内容</a>
-<div class="workspace"><aside class="sidebar"><div class="brand"><span class="brand-mark">R</span><div><strong>ResearchPulse</strong><small>文献研究台</small></div></div><div><p class="nav-label">文献研究</p><nav aria-label="主页面"><button data-page="today"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17h18M6 13a6 6 0 0 1 12 0M12 2v2M4 6l2 2M20 6l-2 2M3 21h18"/></svg>今日推荐</button><button data-page="directions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M16 8l-3 5-5 3 3-5z"/></svg>关注方向</button><button data-page="history"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2 7M3 4v7h7M12 7v5l3 2"/></svg>历史推送</button><button data-page="sources"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6c0-4 16-4 16 0s-16 4-16 0M4 6v12c0 4 16 4 16 0V6M4 12c0 4 16 4 16 0"/></svg>消息来源</button><button data-page="guide"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9.5 9a2.5 2.5 0 1 1 3.6 2.25c-.8.4-1.1 1-1.1 1.75M12 16h.01"/></svg>使用指南</button></nav></div></aside><div class="workspace-body"><header class="topbar"><span>研究工作台 <span style="margin:0 10px;color:#c2cdd1">/</span> 文献研究</span><div class="account"><span id="local-date"></span><span class="avatar" aria-hidden="true" id="avatar">研</span><span id="account"></span><button id="refresh" type="button">刷新</button><button id="sign-out" type="button">退出登录</button></div></header><main id="main" tabindex="-1"><div class="page-heading"><div><h1 id="title" tabindex="-1">今日推荐</h1><p class="page-description" id="page-description"></p></div><svg class="research-art" viewBox="0 0 220 115" fill="none" aria-hidden="true"><path class="grid" d="M10 25h200M10 55h200M10 85h200M40 10v95M80 10v95M120 10v95M160 10v95M200 10v95" stroke-width=".5"/><ellipse class="orbit" cx="120" cy="58" rx="69" ry="35" transform="rotate(-18 120 58)"/><ellipse class="orbit" cx="120" cy="58" rx="34" ry="49" transform="rotate(-38 120 58)"/><path d="M55 78l37-40 36 22 47-32M92 38l13 50 58-9-35-19" stroke="currentColor" stroke-width="1.1"/><circle class="node" cx="55" cy="78" r="4"/><circle class="node" cx="92" cy="38" r="5"/><circle class="core" cx="128" cy="60" r="6"/><circle class="node" cx="175" cy="28" r="4"/><circle class="node" cx="105" cy="88" r="4"/><circle class="node" cx="163" cy="79" r="4"/></svg></div><p id="notice" role="status">正在读取…</p><button id="retry" hidden>重新读取</button><div id="activity" role="status"></div><div id="content"></div></main></div></div>
+<div class="workspace"><aside class="sidebar"><div class="brand"><span class="brand-mark">R</span><div><strong>ResearchPulse</strong><small>文献研究台</small></div></div><div><nav aria-label="主页面"><button data-page="today"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 17h18M6 13a6 6 0 0 1 12 0M12 2v2M4 6l2 2M20 6l-2 2M3 21h18"/></svg>今日推荐</button><button data-page="directions"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18M16 8l-3 5-5 3 3-5z"/></svg>关注方向</button><button data-page="history"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 11a9 9 0 1 1 2 7M3 4v7h7M12 7v5l3 2"/></svg>历史推送</button><button data-page="sources"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6c0-4 16-4 16 0s-16 4-16 0M4 6v12c0 4 16 4 16 0V6M4 12c0 4 16 4 16 0"/></svg>消息来源</button><button data-page="guide"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9.5 9a2.5 2.5 0 1 1 3.6 2.25c-.8.4-1.1 1-1.1 1.75M12 16h.01"/></svg>使用指南</button></nav></div></aside><div class="workspace-body"><header class="topbar"><div class="account"><span id="local-date"></span><span class="avatar" aria-hidden="true" id="avatar">研</span><span id="account"></span><button id="refresh" type="button">刷新</button><button id="sign-out" type="button">退出登录</button></div></header><main id="main" tabindex="-1"><div class="page-heading"><div><h1 id="title" tabindex="-1">今日推荐</h1><p class="page-description" id="page-description"></p></div><svg class="research-art" viewBox="0 0 220 115" fill="none" aria-hidden="true"><path class="grid" d="M10 25h200M10 55h200M10 85h200M40 10v95M80 10v95M120 10v95M160 10v95M200 10v95" stroke-width=".5"/><ellipse class="orbit" cx="120" cy="58" rx="69" ry="35" transform="rotate(-18 120 58)"/><ellipse class="orbit" cx="120" cy="58" rx="34" ry="49" transform="rotate(-38 120 58)"/><path d="M55 78l37-40 36 22 47-32M92 38l13 50 58-9-35-19" stroke="currentColor" stroke-width="1.1"/><circle class="node" cx="55" cy="78" r="4"/><circle class="node" cx="92" cy="38" r="5"/><circle class="core" cx="128" cy="60" r="6"/><circle class="node" cx="175" cy="28" r="4"/><circle class="node" cx="105" cy="88" r="4"/><circle class="node" cx="163" cy="79" r="4"/></svg></div><p id="notice" role="status">正在读取…</p><button id="retry" hidden>重新读取</button><div id="activity" role="status"></div><div id="content"></div></main></div></div>
 <div id="onboarding-highlight" class="onboarding-highlight" aria-hidden="true" hidden></div>
 <section id="onboarding-card" class="onboarding-card" aria-labelledby="onboarding-title" hidden>
     <div role="status"><h2 id="onboarding-title"></h2><p id="onboarding-description"></p></div>
@@ -549,11 +555,12 @@ body[data-view="today"] main>*{flex:none}
 </section>
 <section class="panel guide-section" aria-labelledby="guide-daily">
     <h2 id="guide-daily" tabindex="-1">日常使用：更新日报与推荐</h2>
-    <p>每天把进展写入已绑定的飞书文档。用明确的日期标题分隔当天记录。当前由你手动发起任务。</p>
+    <p>每天把进展写入已绑定的飞书文档，用日期标题分隔记录。</p>
     <ul>
         <li>点「分析昨日日报」处理北京时间昨天新增或改动的正文。飞书文档有旧版本时会比对正文。当天继续编辑同一份文档时，分析会按明确的日期标题定位昨天的段落。</li>
         <li>要补处理更早的日报或今天刚添加的资料，展开「项目资料与背景」后点「更新项目背景」。这一步会按项目当前保存的日报范围分析。</li>
         <li>研究问题经你确认后，系统会继续检索、筛选和阅读。运行中可以离开页面，回来查看进度和结果。</li>
+        <li>开启每日自动检测后，系统默认全选研究问题。在本机版，错过 5:00 后，下次启动会补检；开启邮件同步可接收报告。</li>
     </ul>
 </section>
 <section class="panel guide-section" aria-labelledby="guide-directions">
@@ -567,7 +574,7 @@ body[data-view="today"] main>*{flex:none}
 <section class="panel guide-section" aria-labelledby="guide-results">
     <h2 id="guide-results" tabindex="-1">读论文与查看历史</h2>
     <p>先看每篇论文的发表渠道、推荐理由和对应问题，再展开「论文分析与证据」核对方法、实验条件及引文。研究建议需要结合你自己的数据和实验条件判断。</p>
-    <p><a href="#history">历史推送</a>保存每次推荐及其日报依据和检索记录。当前推荐由你发起，结果在工作台查看。想了解参与检索的期刊、会议或公众号，去<a href="#sources">消息来源</a>。</p>
+    <p><a href="#history">历史推送</a>保存推荐结果、日报依据和检索记录。参与检索的期刊、会议和公众号见<a href="#sources">消息来源</a>。</p>
 </section>
 <section class="panel guide-section" aria-labelledby="guide-troubleshooting">
     <h2 id="guide-troubleshooting" tabindex="-1">遇到问题时</h2>
@@ -972,7 +979,11 @@ function recoveryHTML(event) {
     const versionRetry = event.version_resolution_available && worker.fulltext_download_enabled;
     const discoveryRetry = !versionRetry && !event.analyses.length &&
         (!selected.length || unresolvedOnly) && event.discovery.status !== 'completed' && event.discovery.source_runs.length;
-    const readingRetry = (versionRetry || (event.errors || []).some(e => e.reason !== 'paper_version_unresolved') || (event.analyses || []).some(a =>
+    const unreadVersion = selected.some(row => {
+        const paper = papers.find(p => p.paper_id === row.paper_id);
+        return paper?.versions?.includes(paper.paper_version) && !event.analyses.some(a => a.paper_id === row.paper_id);
+    });
+    const readingRetry = (versionRetry || unreadVersion || (event.errors || []).some(e => e.reason !== 'paper_version_unresolved') || (event.analyses || []).some(a =>
         ['failed','unavailable'].includes(a.status) || (a.status === 'partial' && !a.claims.length)));
     if (!discoveryRetry && !readingRetry) return '';
     const action = discoveryRetry ? 'discovery_recovery' : 'reading_recovery';
@@ -1583,7 +1594,7 @@ function readingClick(event){
     return false;
 }
 
-function render(){document.body.dataset.view=page;document.title=titles[page]+' · ResearchPulse';$('title').textContent=titles[page];document.querySelectorAll('[data-page]').forEach(b=>b.setAttribute('aria-current',b.dataset.page===page?'page':'false'));$('activity').innerHTML=page==='directions'?jobsHTML():'';$('page-description').textContent=({today:'从下方入口分析日报、核对研究问题和深读论文',directions:'维护长期研究范围，让检索持续围绕项目目标',history:'查找过去的推荐、证据状态与阅读记录',feedback:'记录阅读中的发现与疑问',sources:'确认资料范围、来源可用性与检索缺口',guide:'按任务查找操作方法和状态含义'})[page];const out=$('content');if(out.dataset.page!==page&&out.animate&&!window.matchMedia('(prefers-reduced-motion: reduce)').matches){out.getAnimations().forEach(a=>a.cancel());out.animate([{opacity:.5,transform:'translateY(5px)'},{opacity:1,transform:'translateY(0)'}],{duration:180,easing:'cubic-bezier(.2,.7,.2,1)'});}out.dataset.page=page;
+function render(){document.body.dataset.view=page;document.title=titles[page]+' · ResearchPulse';$('title').textContent=titles[page];document.querySelectorAll('[data-page]').forEach(b=>b.setAttribute('aria-current',b.dataset.page===page?'page':'false'));$('activity').innerHTML=page==='directions'?jobsHTML():'';$('page-description').textContent='';const out=$('content');if(out.dataset.page!==page&&out.animate&&!window.matchMedia('(prefers-reduced-motion: reduce)').matches){out.getAnimations().forEach(a=>a.cancel());out.animate([{opacity:.5,transform:'translateY(5px)'},{opacity:1,transform:'translateY(0)'}],{duration:180,easing:'cubic-bezier(.2,.7,.2,1)'});}out.dataset.page=page;
 if(page==='reading'){renderReading(out);return;}
 
 if(page==='guide'){
@@ -2070,7 +2081,7 @@ function projectTimelineHTML(items, projectId) {
             ? `<time datetime="${date}">${date}</time>` : '未注明日期的记录'}</summary>${body || '<p class="reading-scope">这一天没有可展示的记录。</p>'}</details>`;
     }).join('');
     return `<details open><summary>查看研究目标与进展</summary><div class="project-memory">
-        <div class="project-memory-head"><h3>研究进展 · 最近在前</h3><span>${dates.size} 天 · ${items.length - ocrCount} 条记录${ocrCount?` · 图示 ${ocrCount}`:''}${newCount?` · 上次查看后新增 ${newCount}`:''} · 框内滚动</span></div>
+        <div class="project-memory-head"><h3>研究进展</h3><span>${dates.size} 天 · ${items.length - ocrCount} 条记录${ocrCount?` · 图示 ${ocrCount}`:''}${newCount?` · 新增 ${newCount}`:''}</span></div>
         <div class="project-timeline-scroll" tabindex="0" role="region" aria-label="项目记忆时间线">
         ${goals.length?`<h3>研究目标</h3>${itemsHTML(goals)}`:''}
         ${timeline}
@@ -2139,7 +2150,7 @@ function renderToday(out) {
                 '查看历史推送', '#history'));
         $('todayRows').parentElement.hidden = Boolean(project) || (Boolean(review || previous) && rows.length === 0);
         $('previousProjectPapers').hidden = Boolean(project) || !previous;
-        $('previousProjectPapers').innerHTML = previous ? detail(previous,true,'','上次推荐与深读') : '';
+        $('previousProjectPapers').innerHTML = previous ? detail(previous,false,'','上次推荐与深读') : '';
         if (project) $('project-work').innerHTML = projectWorkHTML(project, today, rows, previous, review, $('todayRows').innerHTML, $('previousProjectPapers').innerHTML);
         flowCardPayload = project ? {review, paperTitle:paperFlowTitle(rows, previous),
             papers: $('todayRows').innerHTML + $('previousProjectPapers').innerHTML} : {review:'',papers:''};
@@ -2179,7 +2190,7 @@ function desktopSetupHTML(project) {
     const sourceReady = project ? Boolean(project.feishu ? feishuConnection.connected : project.journals?.length) : false;
     const source = !project ? '新建项目后可在项目中选择飞书文件夹。' :
         project.feishu ? (feishuConnection.connected ? '已设置飞书文件夹' :
-            '已保留文件夹 · <button type="button" data-research-action="feishu">检查飞书授权</button>') :
+            `${feishuConnection.expired ? '飞书授权已过期' : '已保留文件夹'} · <button type="button" data-research-action="feishu">检查飞书授权</button>`) :
         project.journals?.length ? `已导入本地日报 ${escape(project.journals.length)} 份` :
         feishuFoldersEnabled ? '<button type="button" data-research-action="feishu">选择飞书文件夹</button>' : '尚未设置日报来源';
     const ready = readerReady && sourceReady;
@@ -2291,7 +2302,8 @@ function projectWorkHTML(project, today, todayEvents, previous, reviewMarkup="",
     const reviewTime = earlierReview && new Intl.DateTimeFormat('zh-CN',
         {timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'short',hour12:false}).format(new Date(pendingReview.received_at));
     const hasJournals = project.journals.length > 0 || Boolean(project.feishu);
-    const setupStatus = project.feishu ? '飞书已连接' : project.journals.length ?
+    const setupStatus = project.feishu ? (feishuConnection.expired ? '飞书授权已过期' :
+        feishuConnection.connected ? '飞书已连接' : '飞书待授权') : project.journals.length ?
         `本地日报 ${project.journals.length} 份` : '背景已生成';
     const ready = worker.status === 'ready' && worker.understanding_enabled && (!worker.desktop || worker.model_configured);
     const retry = understandingRetryHTML(id);
@@ -2312,20 +2324,21 @@ function projectWorkHTML(project, today, todayEvents, previous, reviewMarkup="",
         reviewedToday && reviewJob?.status==='failed' ? '本次日报分析失败，尚未开始检索。' :
         reviewedToday && reviewJob?.status==='skipped' ? '本次检查未启动论文检索。' :
         reviewedToday && reviewJob?.reason==='updated_without_actionable_need' && !pendingReview ? '本次分析未生成研究问题，尚未开始检索。' :
-        '确认研究问题后，系统会检索论文并尝试深读。';
+        '';
     const jobLine = job => job ? `<p class="job-status">${escape(jobStatus(job))}${jobStopHTML(job)}</p>${taskProgressHTML(job.progress, job.job_id)}` : '';
     const inlineReviewMarkup = reviewMarkup || deliveryHTML(id);
     const inlineTodayMarkup = todayMarkup || todayEvents.map(event => detail(event,false,'','',event.date)).join('');
-    const inlinePreviousMarkup = previousMarkup || (previous ? detail(previous,true,'','上次推荐与深读') : '');
-    const reviewCard = inlineReviewMarkup ? `<button type="button" class="flow-operation-card" data-flow-card="review"><strong>研究问题确认</strong><small>查看日报分析提出的问题，选择需要检索的内容</small></button>` : '';
-    const papersCard = (inlineTodayMarkup || inlinePreviousMarkup) ? `<button type="button" class="flow-operation-card" data-flow-card="papers"><strong>${paperFlowTitle(todayEvents, previous)}</strong><small>${previous
-        ? '上次推荐 · ' + escape(previous.date) : '查看推荐论文、原文依据和深读内容'}</small></button>` : '';
+    const inlinePreviousMarkup = previousMarkup || (previous ? detail(previous,false,'','上次推荐与深读') : '');
+    const reviewCard = inlineReviewMarkup ? `<button type="button" class="flow-operation-card" data-flow-card="review"><strong>研究问题确认</strong></button>` : '';
+    const papersCard = (inlineTodayMarkup || inlinePreviousMarkup) ? `<button type="button" class="flow-operation-card" data-flow-card="papers"><strong>${paperFlowTitle(todayEvents, previous)}</strong>${previous
+        ? `<small>${escape(previous.date)}</small>` : ''}</button>` : '';
     const automation = project.automation || {daily_enabled:false, daily_hour:5, timezone:'Asia/Shanghai'};
     const firstCheck = automation.daily_enabled && automation.daily_start_date > today
-        ? `首次检查为 ${escape(automation.daily_start_date)} 05:00。 `
+        ? `首次检查 ${escape(automation.daily_start_date)} 05:00。`
         : (automation.daily_enabled ? '' : '开启后从次日开始。');
-    const automationControl = `<label class="automation-setting"><input type="checkbox" data-auto-daily data-project="${escape(id)}" ${automation.daily_enabled?'checked':''}><span><strong>每天 5:00 自动检测</strong><small>${firstCheck}${worker.desktop?'默认全选研究问题，结果保存在这台电脑。生效后错过 5:00 时，下次启动会补检。':'默认全选日报生成的研究问题，完成推荐和深读后发送到注册邮箱。'}</small></span></label>`;
-    const emailControl = worker.desktop ? `<label class="automation-setting"><input type="checkbox" data-auto-email data-project="${escape(id)}" ${automation.email_enabled?'checked':''}><span><strong>完成后发送邮件</strong><small>自动检测完成推荐与深读后，发送完整报告到已配置的本机邮箱。</small></span></label>` : '';
+    const automationHint = firstCheck || (worker.desktop ? '错过后，下次启动补检。' : '完成后发到注册邮箱。');
+    const automationControl = `<label class="automation-setting"><input type="checkbox" data-auto-daily data-project="${escape(id)}" ${automation.daily_enabled?'checked':''}><span><strong>每天 5:00 自动检测</strong><small>${automationHint}</small></span></label>`;
+    const emailControl = worker.desktop ? `<label class="automation-setting"><input type="checkbox" data-auto-email data-project="${escape(id)}" ${automation.email_enabled?'checked':''}><strong>自动检测完成后发送邮件</strong></label>` : '';
 
 
 
@@ -2352,6 +2365,7 @@ function projectWorkHTML(project, today, todayEvents, previous, reviewMarkup="",
         ${setupResolved ? '' : projectJobNextAction(setup, project, ready)}
         ${hasJournals && desktopWorkerStarting() ? '<p class="reading-scope" role="status">正在准备分析服务，就绪后可开始分析。</p>' : ''}
         ${setup?.snapshot.project_brief_status && !['current','updated','no_evidence','canceled'].includes(setup.snapshot.project_brief_status) ? '<p>日报分析已保留，背景综合未完成。可以再次更新项目背景。</p>' : ''}
+        ${project.feishu && feishuConnection.expired ? '<p><button type="button" data-research-action="feishu">重新授权飞书</button></p>' : ''}
         ${!hasJournals ? `<p>${feishuFoldersEnabled ? '连接飞书日报后，就可以生成项目背景。' : '研究台尚未配置飞书日报接入。'}</p>` : ''}
         <div class="job-actions">
             ${feishuFoldersEnabled && !project.feishu ? '<button data-research-action="feishu">连接飞书日报</button>' : ''}
@@ -2371,14 +2385,15 @@ function projectWorkHTML(project, today, todayEvents, previous, reviewMarkup="",
         <section class="flow-stage ${dailyCurrent || reviewCurrent?'flow-current':''}" ${dailyCurrent || reviewCurrent?'aria-current="step"':''}>
             <h3>2. 分析日报与确认研究问题</h3>
             ${reviewJob ? `<p class="flow-run-meta">${escape(dailyRunMetadata(reviewJob))}</p>` : ''}
-            ${jobLine(reviewJob)}
+            ${reviewJob?.reason === 'awaiting_review' && reviewCard ? '' : jobLine(reviewJob)}
             ${projectJobNextAction(reviewJob, project, ready)}
-            ${project.initialized ? automationControl + emailControl + desktopDailyHTML(project) : ''}
+            ${project.initialized ? automationControl + emailControl +
+                (automation.daily_enabled || automation.email_enabled ? desktopDailyHTML(project) : '') : ''}
             ${!project.initialized ? '<p class="muted">先完成第 1 步生成项目背景，才能分析昨日日报。</p>' :
                 `<div class="job-actions"><button ${dailyCurrent?'class="primary" ':''}data-action="project_understanding" data-analysis-mode="daily"
                     data-project="${escape(id)}" aria-describedby="daily-analysis-scope" ${ready&&!pendingAnalysis?'':'disabled'}>分析昨日日报</button>
                     ${feishuFoldersEnabled && project.feishu ? `<button type="button" data-manual-journal data-project="${escape(id)}" ${ready?'':'disabled'}>手动选择段落</button>` : ''}</div>
-                    <p class="muted" id="daily-analysis-scope">整理北京时间昨天新增或更新的日报，生成待确认的研究问题。${project.feishu?'首次分析已纳入项目背景的日报时，请用「手动选择段落」选中对应日期的内容。':''}没有待分析的更新时跳过。</p>`}
+                    <p class="muted" id="daily-analysis-scope">${project.feishu?'首次分析已纳入项目背景的日报时，请用「手动选择段落」。':'按北京时间检查昨日更新。'}</p>`}
             ${analysis===reviewJob ? retry + files : ''}
             ${earlierReview ? `<p class="workbench-message">下方待确认的问题来自 ${escape(reviewTime)} 的分析。</p>` : ''}
             ${reviewCard}
@@ -2688,15 +2703,17 @@ function takeFeishuDraft(kind) {
 }
 function updateFeishuConnectionUI() {
     const connected = feishuConnection.connected === true;
+    const expired = feishuConnection.expired === true;
     const configured = feishuConnection.configured === true;
     const appConfigured = feishuConnection.app_configured === true;
     const connect = $('research-feishu-connect');
-    connect.textContent = connected ? '重新授权飞书' : appConfigured ? '连接飞书' : '配置自己的飞书应用';
+    connect.textContent = appConfigured && (connected || expired) ? '重新授权飞书' : appConfigured ? '连接飞书' : '配置自己的飞书应用';
     connect.disabled = !configured;
     $('research-feishu-replace').hidden = !configured || !appConfigured;
-    $('research-feishu-disconnect').hidden = !connected;
+    $('research-feishu-disconnect').hidden = !(connected || expired);
     $('research-feishu-connection').textContent = connected
-        ? `已连接${feishuConnection.display_name ? ' '+feishuConnection.display_name : ''}。只以你的飞书身份读取你有权访问的文档。`
+        ? `已连接${feishuConnection.display_name ? ' '+feishuConnection.display_name : ''}`
+        : expired ? '飞书授权已过期。重新授权后可以继续读取资料。'
         : configured ? '用有权查看日报的飞书账号授予读取权限。' : '研究台尚未配置飞书授权，请联系部署管理员。';
     $('research-feishu-browse').disabled = !connected;
 }

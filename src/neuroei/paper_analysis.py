@@ -593,7 +593,8 @@ def check_reading(reading, records, question_ids):
 
 
 def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path=None,
-            max_characters=120000, embedding_model_path=None, visual_reviewer=None, followup_mode=None):
+            max_characters=120000, embedding_model_path=None, visual_reviewer=None, followup_mode=None,
+            cache_attempt=None):
     """A client is explicit authorization supplied by integrator; default is parse-only.
 
     FlashClient must use request_attempts=1/schema_repair_attempts=0. Each input is
@@ -644,8 +645,10 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
         config["visual_review"] = visual_policy
     elif visual_reviewer is not None:
         config["visual_review"] = visual_reviewer.policy
-    key = digest([paper, request, config,
-                  hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None])
+    identity = [paper, request, config, hashlib.sha256(Path(path).read_bytes()).hexdigest() if path else None]
+    if cache_attempt is not None:
+        identity.append(cache_attempt)
+    key = digest(identity)
     saved = directory / (key + ".json")
     if saved.exists():
         result = json.loads(saved.read_text(encoding="utf-8"))

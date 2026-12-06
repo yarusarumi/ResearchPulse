@@ -118,7 +118,16 @@ def connection_state(store, account):
         redirect_uri = _redirect_uri()
     except FeishuOAuthError:
         redirect_uri = None
-    return {'configured': redirect_uri is not None, 'connected': grant is not None,
+    connected = expired = False
+    if grant:
+        try:
+            payload = _decrypt(grant)
+            clock = time.time()
+            expired = (payload['access_expires_at'] <= clock + 60 and payload['refresh_expires_at'] <= clock)
+            connected = not expired
+        except (FeishuOAuthError, KeyError, TypeError):
+            pass
+    return {'configured': redirect_uri is not None, 'connected': connected, 'expired': expired,
             'app_configured': bool(store.select('feishu_user_app', ('user_id',), key=account['user_id'])),
             'redirect_uri': redirect_uri,
             'display_name': grant.get('feishu_display_name') if grant else None,

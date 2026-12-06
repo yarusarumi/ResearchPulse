@@ -55,11 +55,9 @@ class ConfiguredReader:
                 self.store.audit(request['request_id'], {'event': 'fulltext_acquisition_failed',
                     'paper_id': paper['paper_id'], 'paper_version': paper['paper_version'],
                     'error_type': type(exc).__name__})
-        cache_dir = self.store.root / 'analysis-cache'
-        if attempt := self.job.get('reading_recovery_attempt'):
-            # A claimed retry can replace a failed result without rewriting the original cache.
-            cache_dir = cache_dir / 'reading-recovery' / sha256(attempt.encode()).hexdigest()
-        result = analyze(paper, request, path=path, cache_dir=cache_dir,
+        # Include the retry in the cache key so a new attempt fits under the same directory.
+        result = analyze(paper, request, path=path, cache_dir=self.store.root / 'analysis-cache',
+                       cache_attempt=self.job.get('reading_recovery_attempt'),
                        client=self.client, artifacts_path=self.artifacts_path,
                        embedding_model_path=self.embedding_model_path)
         if acquisition:

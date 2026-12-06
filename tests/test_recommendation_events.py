@@ -24,6 +24,23 @@ def empty(req):
             'user_id': req['user_id'], 'decisions': [], 'audit': {}}
 
 
+def test_reading_recovery_keeps_a_short_cache_path_and_separate_attempt(tmp_path):
+    from neuroei.recommendation_reader import ConfiguredReader
+
+    fixture = json.loads(Path('tests/fixtures/paper_analysis_input.json').read_text(encoding='utf-8'))
+    paper, req = fixture['paper'], fixture['request']
+    store = Store(tmp_path / 'portable-profile' / 'workspace')
+    try:
+        job = {'job_id': 'reader', 'user_id': req['user_id']}
+        first = ConfiguredReader(store, job, {})(paper, req)
+        retry = ConfiguredReader(store, {**job, 'reading_recovery_attempt': 'saved-event:1'}, {})(paper, req)
+        cached = ConfiguredReader(store, {**job, 'reading_recovery_attempt': 'saved-event:1'}, {})(paper, req)
+        assert not first['cache']['reused'] and not retry['cache']['reused'] and cached['cache']['reused']
+        assert len(list((store.root / 'analysis-cache').glob('*.json'))) == 2
+    finally:
+        store.close()
+
+
 def test_duplicate_and_snapshot(tmp_path):
     store = Store(tmp_path)
     calls = []

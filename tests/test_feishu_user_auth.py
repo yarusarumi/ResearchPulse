@@ -53,6 +53,25 @@ def member(store, login='alice'):
     return accounts.create(store, login, login.title(), PASSWORD, 'member')
 
 
+def test_connection_status_distinguishes_refreshable_and_expired_grants(oauth_env, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    stamp = 1795000000
+    clock = SimpleNamespace(time=lambda: stamp)
+    monkeypatch.setattr(feishu_user_auth, 'time', clock)
+    with closing(Store(tmp_path)) as store:
+        account = member(store)
+        grant_id = save_grant(store, account, tokens(), identity(), app=PERSONAL_APP)
+        assert connection_state(store, account)['connected'] is True
+        clock.time = lambda: stamp + 2 * 3600 + 1
+        assert connection_state(store, account)['connected'] is True
+        assert connection_state(store, account)['expired'] is False
+        clock.time = lambda: stamp + 7 * 86400 + 1
+        state = connection_state(store, account)
+        assert state['connected'] is False and state['expired'] is True and state['app_configured'] is True
+        assert store.get('feishu_user_grant', account['user_id'])['grant_id'] == grant_id
+
+
 @pytest.mark.parametrize('desktop', [False, True])
 def test_oauth_uses_pkce_and_stores_only_encrypted_user_tokens(oauth_env, monkeypatch, tmp_path, desktop):
     origin = 'https://research.example.test'
