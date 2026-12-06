@@ -29,12 +29,17 @@ async function checkWorkerStartup(page, url) {
         daily_text_blocks:3},
         status:'failed', reason:'worker_failed', created_at:failureStamp, started_at:failureStamp, ended_at:failureStamp};
     await page.route(jobsPath, route => route.fulfill({json:{jobs:dailyFailed?[failed,canceled]:[canceled], worker:{
-        desktop:true, model_configured:true, status:ready?'ready':'starting', understanding_enabled:ready, analysis_model:'Fixture model',
+        desktop:true, model_configured:true, status:ready?'ready':'starting', understanding_enabled:ready,
+        recommendations_enabled:ready, analysis_model:'Fixture model',
     }}}));
     await page.route(deliveryPath, route => route.fulfill({json:{deliveries:dailyFailed?[{
         project_id:project.project_id, status:'awaiting_review', request_id:'imported-delivery',
         received_at:stamp, trigger_details:{selection:'explicit_import'},
-    }]:[]}}));
+    }]:[{
+        project_id:project.project_id, status:'awaiting_review', request_id:'daily-delivery', received_at:failureStamp,
+        trigger_details:{}, source_refs:{}, request:{research_questions:[
+            {id:'q1',description:'是否排除视觉线索？'},{id:'q2',description:'如何评价动作？'}],queries:[],constraints:{}},
+    }]}}));
     try {
         await page.goto(url);
         const generate = page.getByRole('button', {name:'继续上次任务', exact:true});
@@ -46,7 +51,16 @@ async function checkWorkerStartup(page, url) {
         assert.equal(await page.getByText('项目分析暂不可用，请稍后刷新。', {exact:true}).count(), 0);
         await page.waitForResponse(response => new URL(response.url()).pathname === '/api/recommendation-jobs');
         assert.equal(workspaceReads, 1);
+        await page.locator('#project-work').getByRole('button',{name:/研究问题确认/}).click();
+        const review = page.locator('#flow-card-dialog');
+        const submit = review.getByRole('button',{name:'确认问题并检索',exact:true});
+        assert.equal(await submit.isDisabled(),true);
+        const unchecked = review.locator('#daily-delivery-q2');
+        await unchecked.uncheck();
         ready = true;
+        await page.waitForFunction(()=>!document.querySelector('#flow-card-dialog [data-action="progress"]')?.disabled);
+        assert.equal(await unchecked.isChecked(),false);
+        await review.getByRole('button',{name:'关闭',exact:true}).click();
         await page.waitForFunction(() => {
             const button = document.querySelector('button[data-action="project_understanding"][data-analysis-mode="imported"]');
             return button && !button.disabled;

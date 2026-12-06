@@ -2960,6 +2960,12 @@ function deliveryHTML(project='') {
 function selectedReviewQuestions(card) {
     return [...card.querySelectorAll('[data-review-question]:checked')].map(input=>input.value);
 }
+function updateReviewSubmit(card) {
+    const requestId = card.dataset.reviewRequest;
+    const awaiting = deliveries.some(row=>row.request_id===requestId && visiblePendingReview(row));
+    card.querySelector('[data-action="progress"]').disabled = !awaiting || pendingJob('progress',requestId)
+        || !recommendationWorkerReady() || !selectedReviewQuestions(card).length;
+}
 document.addEventListener('change',event=>{
     if (!event.target.matches('[data-review-question]')) return;
     const card = event.target.closest('[data-review-request]');
@@ -2969,7 +2975,7 @@ document.addEventListener('change',event=>{
     reviewDraft(requestId,selected);
     card.querySelector('[data-review-count]').textContent = selected.length+' / '+delivery.request.research_questions.length+' 条纳入本次检索';
     card.querySelector('[data-review-plan]').innerHTML = queryPlanHTML(delivery.request,new Set(selected));
-    card.querySelector('[data-action="progress"]').disabled = !selected.length || !recommendationWorkerReady();
+    updateReviewSubmit(card);
 });
 function resolvedUnderstandingFailure(job) {
     const input = snapshot => JSON.stringify([
@@ -3197,6 +3203,7 @@ async function load({poll=false, checkWorker=false} = {}) {
             worker.desktop && worker.status === 'ready' && !worker.recommendations_enabled ? '日报分析已可使用。推荐与深读请先安装 BGE-M3 并重启研究台。' : '';
         if(page==='reading')await fetchReadingData(false);
         renderPreservingReading();
+        $('flow-card-dialog').querySelectorAll('[data-review-request]').forEach(updateReviewSubmit);
         const returned = new URLSearchParams(location.search).get('feishu');
         if (returned === 'connected' || returned === 'incomplete') {
             history.replaceState(null,'',location.pathname+location.hash);
