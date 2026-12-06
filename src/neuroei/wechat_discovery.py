@@ -130,7 +130,8 @@ def discover_wechat_accounts(request, web, *, accounts=WECHAT_ACCOUNTS, should_s
         # Public share links can be readable when the older query-string form returns a verification screen.
         ordered = sorted(links, key=lambda url: (-len(links[url]), '/s?' in url))
         # This is a declared source catalogue link, read afresh and checked against the current questions.
-        known = canonical_wechat_article(account.get('wechat_example_url', '') or account.get('identifier', ''))
+        known = canonical_wechat_article(account.get('wechat_example_url', '') or account.get('identifier', '')
+                                         or (account.get('verification') or {}).get('url', ''))
         if known and known not in links:
             ordered.insert(0, known)
         for url in ordered[:MAX_FETCHES_PER_ACCOUNT]:

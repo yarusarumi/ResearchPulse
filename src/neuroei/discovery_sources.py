@@ -40,9 +40,10 @@ class DiscoverySources(Sources):
         from copy import deepcopy
 
         from .discovery_journals import JOURNALS
+        feeds = {name: value[0] for name, value in JOURNALS.items()}
         if plan is not None and (plan.get('schema_version') != '1'
-                or plan['feeds'] != {name: value[0] for name, value in JOURNALS.items()}
-                or plan['source_names'] != ['journal:'+name for name in JOURNALS]
+                or any(feeds.get(name) != url for name, url in plan['feeds'].items())
+                or plan['source_names'] != ['journal:'+name for name in JOURNALS if name in plan['feeds']]
                 or not 1 <= plan['detail_limit_per_journal'] <= 6 or len(plan['queries']) > 24
                 or plan['max_http_attempts'] != 21
                 or plan.get('max_pubmed_http_attempts', 0) != (6 if plan.get('pubmed_exact') else 0)):

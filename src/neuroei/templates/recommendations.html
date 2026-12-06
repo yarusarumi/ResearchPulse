@@ -56,6 +56,15 @@ button.primary:hover:not(:disabled){background:#115852}
 .literature-source-list li{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 0;border-bottom:1px solid var(--line)}
 .literature-source-list button{flex:none}
 .literature-source-actions{display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:end}
+#scoped-literature-dialog{width:min(820px,calc(100% - 24px));padding:0}
+.scoped-literature-body{padding:16px 18px}
+.scoped-literature-body h3{margin:16px 0 8px;font-size:16px}
+.scoped-source-toggle{display:inline-flex;align-items:center;gap:8px;overflow-wrap:anywhere}
+.scoped-source-toggle input{flex:none}
+.scoped-literature-body .literature-source-list li{flex-wrap:wrap}
+.scoped-source-filter{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.scoped-source-filter input{flex:1;min-width:min(100%,180px)}
+@media(max-width:420px){.scoped-literature-body .literature-sources-form{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:750px){.literature-sources-form{grid-template-columns:1fr 1fr}}
 @keyframes task-progress-sweep{from{transform:translateX(-100%)}to{transform:translateX(334%)}}
 @media(prefers-reduced-motion:reduce){
@@ -405,6 +414,14 @@ body[data-view="today"] main>*{flex:none}
 <dialog id="flow-card-dialog" aria-labelledby="flow-card-title">
     <header class="flow-card-header"><h2 id="flow-card-title"></h2><button type="button" id="flow-card-close">关闭</button></header>
     <div id="flow-card-body"></div>
+</dialog>
+<dialog id="scoped-literature-dialog" aria-labelledby="scoped-literature-title">
+    <header class="flow-card-header"><h2 id="scoped-literature-title">文献来源</h2><button type="button" id="scoped-literature-close">关闭</button></header>
+    <div class="scoped-literature-body">
+        <p id="scoped-literature-status" role="status" class="reading-scope"></p>
+        <button type="button" id="scoped-literature-retry" hidden>重新读取来源</button>
+        <div id="scoped-literature-content" hidden></div>
+    </div>
 </dialog>
 <dialog id="research-editor" aria-labelledby="research-editor-title"><form id="research-form">
 <h2 id="research-editor-title">新建研究项目</h2>
@@ -1670,6 +1687,7 @@ function renderDirections(out) {
                     <p>研究问题 · ${escape((config.questions||[]).join('；')||'尚未设置')}</p>
                     <p>排除条件 · ${escape((config.exclusions||[]).join('；')||'无')}</p>
                     ${needsSetup ? '' : `<button data-edit-direction="${escape(config.direction_id)}">编辑方向</button>`}
+                    <button type="button" data-literature-scope="direction" data-scope-id="${escape(config.direction_id)}">管理文献来源</button>
                     <button class="delete-action" data-delete-kind="direction" data-delete-id="${escape(config.direction_id)}">删除方向</button>
                 </details></article>`;
         }).join('') : emptyState('还没有关注方向','新建方向后，可以运行首次推荐。'));
@@ -1681,15 +1699,36 @@ function sourceGroup(source, type='') {
     return '其他来源';
 }
 const literatureKinds = {journal:'期刊', conference:'会议', wechat:'公众号'};
+function literatureSampleHTML(sample) {
+    return sample ? `已验证${sample.venue?' · '+escape(sample.venue):''} · <a href="${escape(safeURL(sample.url))}" target="_blank" rel="noreferrer">${escape(sample.title)}</a>`
+        : '尚未验证';
+}
+function literatureSourceFormHTML(id) {
+    return `<form id="${id}" class="literature-sources-form">
+        <label>类型 <select name="kind"><option value="journal">期刊</option><option value="conference">会议</option><option value="wechat">公众号</option></select></label>
+        <label>名称 <input name="name" maxlength="180" required></label>
+        <label><span data-literature-identifier>ISSN（选填）</span><input name="identifier" maxlength="600" placeholder="例如 1234-5679"></label>
+        <button type="submit">验证并添加</button>
+    </form>`;
+}
+function bindLiteratureSourceFields(form) {
+    const fields = form.elements;
+    fields.kind.onchange = () => {
+        const labels = {journal:['ISSN（选填）','例如 1234-5679'],
+            conference:['会议简称（选填）','例如 ICRA'], wechat:['公开文章链接（选填）','https://mp.weixin.qq.com/s/…']};
+        const [label, placeholder] = labels[fields.kind.value];
+        form.querySelector('[data-literature-identifier]').textContent = label;
+        fields.identifier.value = '';
+        fields.identifier.placeholder = placeholder;
+    };
+    return fields;
+}
 function literatureSettingsHTML() {
     if (!literaturePreferences) return '';
     const rows = literaturePreferences.sources.map(row => {
-        const sample = row.verification;
-        const evidence = sample ? `已验证${sample.venue?' · '+escape(sample.venue):''} · <a href="${escape(safeURL(sample.url))}" target="_blank" rel="noreferrer">${escape(sample.title)}</a>`
-            : '尚未验证';
         return `<li><span><strong>${escape(row.name)}</strong>
             <span class="muted"> · ${literatureKinds[row.kind]}${row.identifier && row.kind!=='wechat'?' · '+escape(row.identifier):''}</span>
-            <br><small class="muted">${evidence}</small></span>
+            <br><small class="muted">${literatureSampleHTML(row.verification)}</small></span>
             <span class="literature-source-actions">
                 <button type="button" data-verify-literature="${escape(row.id)}" aria-label="验证 ${escape(row.name)}">验证</button>
                 <button type="button" data-remove-literature="${escape(row.id)}" aria-label="移除 ${escape(row.name)}">移除</button>
@@ -1701,13 +1740,8 @@ function literatureSettingsHTML() {
             <button type="submit">保存篇数</button>
         </form>
         <p class="reading-scope">对新提交的任务生效。实际篇数取决于检索结果，深读还需要可获取的全文。</p>
-        <h3>自定义来源</h3>
-        <form id="literature-source-form" class="literature-sources-form">
-            <label>类型 <select name="kind"><option value="journal">期刊</option><option value="conference">会议</option><option value="wechat">公众号</option></select></label>
-            <label>名称 <input name="name" maxlength="180" required></label>
-            <label><span id="literature-identifier-label">ISSN（选填）</span><input name="identifier" maxlength="600" placeholder="例如 1234-5679"></label>
-            <button type="submit">验证并添加</button>
-        </form>
+        <h3>全局自定义来源</h3>
+        ${literatureSourceFormHTML('literature-source-form')}
         <p class="reading-scope">读取到匹配样本后才添加来源。${customWechatEnabled?'公众号使用 DeepSeek 公开检索。':'公众号需要可用的 DeepSeek 公开检索。'}</p>
         ${rows?`<ul class="literature-source-list">${rows}</ul>`:''}
         <p id="literature-settings-status" class="reading-scope" role="status" hidden></p>
@@ -1716,15 +1750,7 @@ function literatureSettingsHTML() {
 function bindLiteratureSettings() {
     const limits = $('literature-limit-form'), form = $('literature-source-form');
     if (!limits || !form) return;
-    const fields = form.elements;
-    fields.kind.onchange = () => {
-        const labels = {journal:['ISSN（选填）','例如 1234-5679'],
-            conference:['会议简称（选填）','例如 ICRA'], wechat:['公开文章链接（选填）','https://mp.weixin.qq.com/s/…']};
-        const [label, placeholder] = labels[fields.kind.value];
-        $('literature-identifier-label').textContent = label;
-        fields.identifier.value = '';
-        fields.identifier.placeholder = placeholder;
-    };
+    const fields = bindLiteratureSourceFields(form);
     async function save(action, button, message) {
         button.disabled = true;
         const status = $('literature-settings-status');
@@ -1758,6 +1784,114 @@ function bindLiteratureSettings() {
         button.onclick = () => save({remove_source_id:button.dataset.removeLiterature}, button, '已移除来源。');
     });
 }
+let scopedLiterature = null;
+function fillScopedLiteratureRows(data) {
+    const list = (rows, builtin) => rows.map(row => `<li>
+        <span>
+            <label class="scoped-source-toggle"><input type="checkbox" data-source-switch="${escape(row.id)}" ${row.enabled?'checked':''}><strong>${escape(row.name)}</strong></label>
+            ${builtin ? '' : `<br><small class="muted">${literatureKinds[row.kind]}${row.inherited?' · 全局来源':''} · ${literatureSampleHTML(row.verification)}</small>`}
+        </span>
+        ${builtin || row.inherited ? '' : `<span class="literature-source-actions">
+            <button type="button" data-scoped-verify="${escape(row.id)}" aria-label="验证 ${escape(row.name)}">验证</button>
+            <button type="button" data-scoped-remove="${escape(row.id)}" aria-label="移除 ${escape(row.name)}">移除</button>
+        </span>`}
+    </li>`).join('');
+    const filter = $('scoped-literature-filter').value.trim().toLocaleLowerCase();
+    const matches = row => !filter || [row.name, literatureKinds[row.kind] || '', row.identifier || '']
+        .some(text => text.toLocaleLowerCase().includes(filter));
+    $('scoped-literature-builtins').innerHTML = list(data.builtins.filter(matches), true)
+        || '<li>没有匹配的内置来源。</li>';
+    $('scoped-literature-custom').innerHTML = list(data.sources.filter(matches), false)
+        || (filter?'<li>没有匹配的自定义来源。</li>':'<li>尚未添加自定义来源。</li>');
+}
+async function openScopedLiterature(scopeType, scopeId) {
+    const scope = scopeType === 'project' ? researchProjects.find(row=>row.project_id===scopeId)
+        : directionSettings.find(row=>row.direction_id===scopeId);
+    if (!scope) return;
+    const state = {scope_type:scopeType, scope_id:scopeId};
+    scopedLiterature = state;
+    const dialog = $('scoped-literature-dialog'), content = $('scoped-literature-content');
+    const status = $('scoped-literature-status'), retry = $('scoped-literature-retry');
+    $('scoped-literature-title').textContent = scope.title + ' · 文献来源';
+    content.hidden = true;
+    retry.hidden = true;
+    status.textContent = '正在读取来源…';
+    if (!dialog.open) dialog.showModal();
+    try {
+        const endpoint = '/api/literature-preferences';
+        let data = await api(endpoint + '?' + new URLSearchParams(state));
+        if (scopedLiterature !== state) return;
+        content.innerHTML = `<p class="field-note">勾选要用于此${scopeType==='project'?'项目':'方向'}的来源。更改对新提交的检索生效。</p>
+            <h3>添加来源</h3>
+            ${literatureSourceFormHTML('scoped-literature-source-form')}
+            <p class="field-note">添加时会验证可读取的样本。公众号可提供一篇公开文章链接，需要可用的 DeepSeek 公开检索。</p>
+            <label class="scoped-source-filter">筛选来源 <input type="search" id="scoped-literature-filter" placeholder="输入名称或类型"></label>
+            <div id="scoped-literature-lists">
+                <h3>内置来源</h3><ul class="literature-source-list" id="scoped-literature-builtins"></ul>
+                <h3>自定义来源</h3><ul class="literature-source-list" id="scoped-literature-custom"></ul>
+            </div>`;
+        const form = $('scoped-literature-source-form'), fields = bindLiteratureSourceFields(form);
+        const lists = $('scoped-literature-lists'), filter = $('scoped-literature-filter');
+        let saving = false;
+        content.hidden = false;
+        status.textContent = '';
+        fillScopedLiteratureRows(data);
+        filter.oninput = () => { if (!saving) fillScopedLiteratureRows(data); };
+        async function save(action, control, confirmation) {
+            if (saving) return false;
+            saving = true;
+            const busyControls = content.querySelectorAll('button, input, select');
+            busyControls.forEach(node=>{node.disabled = true;});
+            status.textContent = action.kind || action.verify_source_id ? '正在读取来源样本…' : '正在保存…';
+            try {
+                const next = await api(endpoint, {method:'POST',headers:{'Content-Type':'application/json',
+                    'X-Review-Token':token},body:JSON.stringify({...state,...action})});
+                if (scopedLiterature !== state) return false;
+                data = next;
+                fillScopedLiteratureRows(data);
+                status.textContent = confirmation;
+                if (control.dataset.sourceSwitch) {
+                    lists.querySelector(`[data-source-switch="${CSS.escape(control.dataset.sourceSwitch)}"]`)?.focus({preventScroll:true});
+                }
+                return true;
+            } catch (error) {
+                if (scopedLiterature === state) {
+                    status.textContent = error.message;
+                    if ('enabled' in action) control.checked = !action.enabled;
+                }
+                return false;
+            } finally {
+                saving = false;
+                busyControls.forEach(node=>{node.disabled = false;});
+            }
+        }
+        form.onsubmit = async event => {
+            event.preventDefault();
+            if (await save({kind:fields.kind.value,name:fields.name.value,identifier:fields.identifier.value},
+                event.submitter, '验证通过，已添加来源。')) {
+                fields.name.value = '';
+                fields.identifier.value = '';
+                fields.name.focus();
+            }
+        };
+        lists.onchange = event => {
+            const input = event.target;
+            if (input.matches('[data-source-switch]')) void save({source_id:input.dataset.sourceSwitch,enabled:input.checked},input,'已保存来源选择。');
+        };
+        lists.onclick = event => {
+            const verify = event.target.closest('[data-scoped-verify]'), remove = event.target.closest('[data-scoped-remove]');
+            if (verify) void save({verify_source_id:verify.dataset.scopedVerify},verify,'已重新验证来源。');
+            if (remove) void save({remove_source_id:remove.dataset.scopedRemove},remove,'已移除来源。');
+        };
+    } catch (error) {
+        if (scopedLiterature !== state) return;
+        status.textContent = error.message;
+        retry.hidden = false;
+        retry.onclick = () => openScopedLiterature(scopeType,scopeId);
+    }
+}
+$('scoped-literature-close').onclick = () => $('scoped-literature-dialog').close();
+$('scoped-literature-dialog').addEventListener('close', () => { scopedLiterature = null; });
 function renderSources(out) {
     const groupNames = ['期刊','会议','公众号','其他来源'];
     const attempts = events.filter(event => event.discovery);
@@ -2072,6 +2206,7 @@ function projectBackgroundHTML(project) {
             <div class="job-actions">
                 <button data-research-action="edit">编辑项目名称与背景</button>
                 ${feishuFoldersEnabled ? '<button data-research-action="feishu">编辑飞书日报来源</button>' : ''}
+                <button type="button" data-literature-scope="project" data-scope-id="${id}">管理文献来源</button>
                 <button class="delete-action" data-delete-kind="project" data-delete-id="${id}">删除项目</button>
             </div>
         </details>
@@ -3286,6 +3421,8 @@ const paidJobDetails = {
     discovery_recovery: '将重试未完成的论文检索，并继续分析找到的论文。'
 };
 async function workbenchClick(event) {
+    const literature = event.target.closest('[data-literature-scope]');
+    if (literature) { void openScopedLiterature(literature.dataset.literatureScope,literature.dataset.scopeId); return; }
     const flowCard=event.target.closest('[data-flow-card]');
     if(flowCard){openFlowCard(flowCard.dataset.flowCard);return;}
     if(event.target.closest('[data-edit-project-brief]')){openBriefEditor();return;}

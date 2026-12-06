@@ -333,9 +333,15 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
     else:
         raise ValueError('Unknown recommendation action')
     if action in ('progress', 'direction_bootstrap', 'direction_daily'):
-        from .literature_preferences import load
+        from .literature_preferences import load, scoped_preferences
 
-        preferences = load(store, account['user_id'], default_limit=snapshot.get('request', {}).get('max_recommendations', 5))
+        default_limit = snapshot.get('request', {}).get('max_recommendations', 5)
+        project_id = snapshot.get('project_id')
+        if action != 'progress' or project_id:
+            scope = ('project', project_id) if action == 'progress' else ('direction', snapshot['direction_id'])
+            preferences = scoped_preferences(store, account['user_id'], *scope, default_limit=default_limit)
+        else:
+            preferences = load(store, account['user_id'], default_limit=default_limit)
         snapshot = {**snapshot, 'literature_preferences': preferences}
         if action == 'progress':
             snapshot['request'] = {**snapshot['request'], 'max_recommendations': preferences['max_recommendations']}

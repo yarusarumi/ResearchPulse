@@ -24,6 +24,88 @@ def test_invalid_recommendation_limit(tmp_path, invalid):
             preferences.update(store, 'owner', {'max_recommendations': invalid})
 
 
+def test_scoped_sources_apply_only_to_their_own_frozen_jobs(tmp_path, monkeypatch):
+    from functools import partial
+
+    from neuroei.directions import save_direction
+    from neuroei.discovery_journals import plan_journal_sources
+    from neuroei.discovery_official_plan import plan_official_sources
+
+    with closing(Store(tmp_path)) as store:
+        owner = accounts.create(store, 'owner', 'Owner', 'testing-fixture-password')
+        stranger = accounts.create(store, 'stranger', 'Stranger', 'testing-fixture-password')
+        user = owner['user_id']
+        pid = create_project(store, owner, {'title': 'Project', 'background': 'robotics'})['project_id']
+        other = create_project(store, owner, {'title': 'Other project'})['project_id']
+        did = save_direction(store, {'user_id': 'Owner', 'title': 'Direction', 'project_id': pid,
+                                     'questions': ['How to test robot control?'],
+                                     'public_queries': ['robot control']}, allow_research_project=True)['direction_id']
+        project = preferences.authorize_scope(store, owner, 'project', pid)
+        direction = preferences.authorize_scope(store, owner, 'direction', did)
+        with pytest.raises((ValueError, PermissionError)):
+            preferences.authorize_scope(store, stranger, 'project', pid)
+        with pytest.raises((ValueError, PermissionError)):
+            preferences.authorize_scope(store, stranger, 'direction', did)
+
+        global_rows = preferences.update(store, user, {'kind': 'journal', 'name': 'Global Journal'})['sources']
+        global_id = global_rows[0]['id']
+        for source_id in ('arxiv', 'crossref', 'official-rss', 'journal:Cell', 'pubmed', 'web-fallback', global_id):
+            preferences.update(store, user, {'source_id': source_id, 'enabled': False}, scope=project)
+        added = preferences.update(store, user, {'kind': 'wechat', 'name': 'Robotics Fixture',
+                                    'identifier': 'https://mp.weixin.qq.com/s/Fixture012345'}, scope=project,
+                                   verify=lambda _: {'title': 'Verified report'})['sources']
+        local, = [row for row in added if not row['inherited']]
+        assert local['enabled'] and local['verification']['title'] == 'Verified report'
+        preferences.update(store, user, {'kind': 'conference', 'name': 'Local Conference'}, scope=direction)
+        assert [r['name'] for r in preferences.scoped_preferences(store,user,'project',other)['sources']] == ['Global Journal']
+        assert [r['name'] for r in preferences.scoped_preferences(store,user,*direction)['sources']] == [
+            'Global Journal', 'Local Conference']
+
+        wire = {**request(), 'user_id': user, 'project_id': pid}
+        store.put('recommendation_delivery', wire['request_id'], {'user_id': user, 'project_id': pid,
+                  'request_id': wire['request_id'], 'request': wire, 'source_refs': {}, 'trigger_details': {}})
+        enqueue(store, owner, {'action': 'progress', 'request_id': wire['request_id']})
+        enqueue(store, owner, {'action': 'direction_bootstrap', 'direction_id': did}, as_of='2026-12-06T15:00:00+08:00')
+        preferences.update(store, user, {'remove_source_id': local['id']}, scope=project)
+        assert preferences.scoped_preferences(store,user,*project)['sources'][0]['enabled'] is False
+        assert preferences.load(store, user)['sources'] == global_rows
+
+        observed, accounts_seen = {}, []
+
+        def discover_request(req, sources, *, source_names, wechat_lookup=None, **kwargs):
+            observed[req['mode']] = (source_names, tuple(sources.journal_plan['feeds']),
+                                     sources.journal_plan['pubmed_exact'], kwargs['web_fallback'])
+            if wechat_lookup:
+                wechat_lookup(req)
+            return empty(req)
+
+        def wechat_lookup(req, provider, *, accounts, **kwargs):
+            accounts_seen.extend(row['name'] for row in accounts)
+            return [], []
+
+        from types import SimpleNamespace
+        provider = SimpleNamespace(close=lambda: None)
+        monkeypatch.setattr('neuroei.recommendation_worker.discover_direction', discover_request)
+        monkeypatch.setattr('neuroei.recommendation_pipeline.discover_direction', discover_request)
+        monkeypatch.setattr('neuroei.recommendation_worker.discover_wechat_accounts', wechat_lookup)
+        with closing(DiscoverySources()) as sources:
+            execute = execution(store, sources=sources, ranker_factory=lambda *_: None,
+                                source_planner=plan_official_sources,
+                                journal_planner=partial(plan_journal_sources, pubmed_exact=True),
+                                web_factory=lambda *_: provider)
+            assert process_one(store, execute=execute)['status'] != 'failed'
+            assert process_one(store, execute=execute)['status'] != 'failed'
+        lanes, feeds, pubmed, web = observed['progress']
+        assert set(lanes).isdisjoint({'arxiv','crossref','journal:Cell',f'custom-journal:{global_id}'})
+        assert 'Nature' in feeds and 'Cell' not in feeds and not pubmed and web is None
+        assert not any(lane.startswith('official-rss:') for lane in lanes)
+        direction_lanes, direction_feeds, direction_pubmed, direction_web = observed['direction_bootstrap']
+        assert 'arxiv' in direction_lanes and f'custom-journal:{global_id}' in direction_lanes
+        assert any(lane.startswith('custom-conference:') for lane in direction_lanes)
+        assert 'Cell' in direction_feeds and direction_pubmed and direction_web is provider
+        assert accounts_seen == ['Robotics Fixture']
+
+
 def test_preferences_are_frozen_per_job_and_apply_to_reviewed_event(tmp_path, monkeypatch):
     with closing(Store(tmp_path)) as store:
         owner = accounts.create(store, 'owner', 'Owner', 'testing-fixture-password')

@@ -104,6 +104,38 @@ def test_codex_login_requires_local_session_and_csrf(codex_portal):
         assert saves == [params]
 
 
+def test_scoped_literature_settings_use_auth_and_saved_scope(codex_portal):
+    origin, browser_url, _, _, store = codex_portal
+    from neuroei import accounts
+    from neuroei.directions import save_direction
+    from neuroei.research_workspace import create_project
+
+    owner = accounts.by_login(store, 'local-researcher')
+    pid = create_project(store, owner, {'title': 'Source project'})['project_id']
+    did = save_direction(store, {'user_id':owner['display_name'], 'title':'Paused direction',
+                                 'enabled': False})['direction_id']
+    endpoint = '/api/literature-preferences'
+    project = {'scope_type':'project', 'scope_id':pid}
+    direction = {'scope_type':'direction', 'scope_id':did}
+    with httpx.Client(base_url=origin, trust_env=False) as client:
+        assert client.get(endpoint, params=project).status_code == 401
+        header = {'Origin':origin}
+        assert client.post('/api/desktop/open', headers=header, json={'token':browser_url.split('#')[1]}).status_code == 200
+        header['X-Review-Token'] = re.search(r'<script nonce="([^"]+)"', client.get('/desktop/settings').text)[1]
+        result = client.post(endpoint, headers=header,
+                             json={**project, 'kind':'journal', 'name':'Robotics Fixture'})
+        assert result.status_code == 200, result.text
+        source, = result.json()['sources']
+        assert source['verification']['title'] == 'Verified robotics sample'
+        assert client.get(endpoint, params=direction).json()['sources'] == []
+        toggle = client.post(endpoint, headers=header, json={**direction, 'source_id':'arxiv', 'enabled':False})
+        assert toggle.status_code == 200
+        assert next(x for x in toggle.json()['builtins'] if x['id']=='arxiv')['enabled'] is False
+        project_state = client.get(endpoint, params=project).json()
+        assert next(x for x in project_state['builtins'] if x['id']=='arxiv')['enabled'] is True
+        assert project_state['sources'] == [source]
+
+
 @pytest.mark.skipif(os.environ.get('NEUROEI_BROWSER_TESTS') != '1', reason='opt-in desktop browser test')
 def test_codex_login_and_model_picker_in_edge(codex_portal):
     _, browser_url, calls, saves, _ = codex_portal

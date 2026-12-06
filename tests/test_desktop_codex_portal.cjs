@@ -210,6 +210,90 @@ async function checkQuestionOverview(page) {
     }
 }
 
+async function checkScopedSourceSettings(page) {
+    const workspacePath = '**/api/research-workspace';
+    const directionsPath = '**/api/directions';
+    const scopesPath = '**/api/literature-preferences*';
+    const project = {project_id:'source-scope-project', title:'来源验收项目', initialized:true, summary:[], journals:[]};
+    const direction = {direction_id:'source-scope-direction', title:'来源验收方向', project_id:project.project_id,
+        enabled:true, questions:['如何评估？'], public_queries:['evaluation']};
+    const settings = () => ({builtins:[{id:'arxiv',name:'arXiv',enabled:true}], sources:[
+        {id:'global-id',kind:'journal',name:'共享期刊',enabled:true,inherited:true},
+    ]});
+    const configured = {project:settings(),direction:settings()};
+    const ids = {project:project.project_id,direction:direction.direction_id};
+    await page.route(workspacePath, route => route.fulfill({json:{projects:[project]}}));
+    await page.route(directionsPath, route => route.fulfill({json:{directions:[direction]}}));
+    await page.route(scopesPath, route => {
+        const request=route.request();
+        const body=request.method()==='POST'
+            ?request.postDataJSON():Object.fromEntries(new URL(request.url()).searchParams);
+        assert.equal(body.scope_id,ids[body.scope_type]);
+        const data=configured[body.scope_type];
+        if (body.source_id) {
+            [...data.builtins,...data.sources].find(row=>row.id===body.source_id).enabled=body.enabled;
+        } else if (body.kind) {
+            assert.equal(body.kind,'wechat');
+            assert.equal(body.identifier,'https://mp.weixin.qq.com/s/browsefixture');
+            data.sources.push({id:'added-wechat',kind:'wechat',name:body.name,enabled:true,inherited:false,
+                verification:{title:'公开样本',url:body.identifier}});
+        } else if (body.remove_source_id) {
+            data.sources=data.sources.filter(row=>row.id!==body.remove_source_id);
+        } else if (body.verify_source_id) {
+            assert.equal(body.verify_source_id,'added-wechat');
+        }
+        return route.fulfill({json:data});
+    });
+    const dialog=page.getByRole('dialog',{name:/文献来源/});
+    const close=()=>dialog.getByRole('button',{name:'关闭',exact:true}).click();
+    try {
+        await page.goto(new URL('/?acceptance=scope-sources#today',page.url()).href);
+        await page.locator('#project').selectOption(project.project_id);
+        await page.getByText('项目设置',{exact:true}).click();
+        await page.getByRole('button',{name:'管理文献来源',exact:true}).click();
+        const arxiv=dialog.getByRole('checkbox',{name:'arXiv',exact:true});
+        await arxiv.uncheck();
+        await dialog.getByText('已保存来源选择。',{exact:true}).waitFor();
+        assert.equal(await arxiv.isChecked(),false);
+        assert.equal(await dialog.getByRole('button',{name:'移除 共享期刊'}).count(),0);
+        await dialog.getByRole('checkbox',{name:'共享期刊',exact:true}).uncheck();
+        await dialog.getByText('已保存来源选择。',{exact:true}).waitFor();
+        const form=dialog.locator('#scoped-literature-source-form');
+        await form.getByLabel('类型').selectOption('wechat');
+        await form.getByLabel('名称',{exact:true}).fill('验收公众号');
+        await form.getByLabel('公开文章链接（选填）').fill('https://mp.weixin.qq.com/s/browsefixture');
+        await form.getByRole('button',{name:'验证并添加'}).click();
+        await dialog.getByRole('link',{name:'公开样本'}).waitFor();
+        await dialog.getByRole('button',{name:'验证 验收公众号'}).click();
+        await dialog.getByText('已重新验证来源。',{exact:true}).waitFor();
+        const filter=dialog.getByRole('searchbox',{name:'筛选来源'});
+        await filter.fill('公众号');
+        assert.equal(await arxiv.count(),0);
+        await dialog.getByRole('checkbox',{name:'验收公众号'}).waitFor();
+        await close();
+        await page.getByRole('button',{name:'关注方向',exact:true}).click();
+        await page.getByText('方向设置',{exact:true}).click();
+        await page.getByRole('button',{name:'管理文献来源',exact:true}).click();
+        await arxiv.waitFor();
+        assert.equal(await arxiv.isChecked(),true);
+        assert.equal(await dialog.getByRole('checkbox',{name:'验收公众号'}).count(),0);
+        await close();
+        await page.getByRole('button',{name:'今日推荐',exact:true}).click();
+        const manage=page.getByRole('button',{name:'管理文献来源',exact:true});
+        if (!await manage.isVisible()) await page.getByText('项目设置',{exact:true}).click();
+        await manage.click();
+        assert.equal(await arxiv.isChecked(),false);
+        await dialog.getByRole('button',{name:'移除 验收公众号'}).click();
+        await dialog.getByText('已移除来源。',{exact:true}).waitFor();
+        assert.equal(await dialog.getByRole('checkbox',{name:'验收公众号'}).count(),0);
+        await close();
+    } finally {
+        await page.unroute(workspacePath);
+        await page.unroute(directionsPath);
+        await page.unroute(scopesPath);
+    }
+}
+
 async function run() {
     const browser = await chromium.launch({channel:process.env.NEUROEI_BROWSER_CHANNEL || 'msedge'});
     try {
@@ -220,6 +304,7 @@ async function run() {
         await checkWorkerStartup(page, process.argv[2]);
         await checkProgressUpdates(page);
         await checkQuestionOverview(page);
+        await checkScopedSourceSettings(page);
         await page.goto(new URL('/#sources', page.url()).href);
         await page.getByRole('heading', {name:'文献推荐设置'}).waitFor();
         const limit = page.getByRole('spinbutton', {name:'每次推荐上限'});

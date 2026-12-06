@@ -1,4 +1,4 @@
-"""Account-scoped recommendation limits and public discovery sources."""
+"""Account defaults and per-project or per-direction discovery sources."""
 import json
 import re
 from hashlib import blake2s
@@ -8,6 +8,66 @@ DEFAULT_LIMIT = 5
 MAX_LIMIT = 20
 MAX_VENUES = 12
 MAX_WECHAT = 5
+BUILTINS = {
+    'arxiv': 'arXiv', 'crossref': 'Crossref',
+    'official-rss': 'RSS 机器人会议', 'pmlr': 'PMLR／ICML', 'neurips': 'NeurIPS',
+    'journal:Nature': 'Nature', 'journal:Science Robotics': 'Science Robotics', 'journal:Cell': 'Cell',
+    'pubmed': 'PubMed 期刊摘要补查', 'web-fallback': 'DeepSeek 备用检索',
+}
+
+
+def builtin_sources():
+    from .wechat_accounts import WECHAT_ACCOUNTS
+
+    return {**BUILTINS, **{'wechat:'+row['name']: row['name'] for row in WECHAT_ACCOUNTS}}
+
+
+def builtin_kind(source_id):
+    if source_id in ('official-rss', 'pmlr', 'neurips'):
+        return 'conference'
+    if source_id == 'pubmed' or source_id.startswith('journal:'):
+        return 'journal'
+    return 'wechat' if source_id.startswith('wechat:') else 'builtin'
+
+
+def authorize_scope(store, account, scope_type, scope_id):
+    if scope_type not in ('project', 'direction') or not isinstance(scope_id, str) or not scope_id:
+        raise ValueError('请选择项目或关注方向。')
+    if scope_type == 'project':
+        from .research_workspace import project_for
+
+        if project_for(store, account, scope_id)['owner_id'] != account['user_id']:
+            raise PermissionError('只有项目所有者可以设置来源。')
+    else:
+        from .directions import load_direction
+
+        scope_id = load_direction(store, account['display_name'], scope_id)['direction_id']
+    return scope_type, scope_id
+
+
+def scoped_preferences(store, user_id, scope_type, scope_id, *, default_limit=DEFAULT_LIMIT, default_wechat=False):
+    global_preferences = load(store, user_id, default_limit=default_limit)
+    key = f'{user_id}:{scope_type}:{scope_id}'
+    policy = local_preferences(store, key)
+    overrides = policy['overrides']
+    inherited = {row['id']: row for row in global_preferences['sources']}
+    own = {row['id']: row for row in policy['sources']}
+    rows = [{**row, 'enabled': overrides.get(sid, True), 'inherited': sid not in own}
+            for sid, row in {**inherited, **own}.items()]
+    return {'max_recommendations': global_preferences['max_recommendations'], 'sources': rows,
+            'builtins': [{'id': sid, 'name': name,
+                          'kind': builtin_kind(sid),
+                          'enabled': overrides.get(sid, not sid.startswith('wechat:') or
+                                                   (scope_type == 'direction' and default_wechat))}
+                         for sid, name in builtin_sources().items()],
+            'overrides': overrides}
+
+
+def local_preferences(store, key):
+    try:
+        return store.get('literature_scope_preferences', key)
+    except ValueError:
+        return {'sources': [], 'overrides': {}}
 
 
 def source_label(value):
@@ -21,10 +81,14 @@ def load(store, user_id, *, default_limit=DEFAULT_LIMIT):
         return {'max_recommendations': default_limit, 'sources': []}
 
 
-def update(store, user_id, payload, *, verify=None):
+def update(store, user_id, payload, *, verify=None, scope=None, default_wechat=False):
     keys = set(payload)
+    storage = 'literature_scope_preferences' if scope else 'literature_preferences'
+    key_id = f'{user_id}:{scope[0]}:{scope[1]}' if scope else user_id
+    read = (lambda: local_preferences(store, key_id)) if scope else (lambda: load(store, user_id))
     addition = keys in ({'kind', 'name'}, {'kind', 'name', 'identifier'})
     recheck = keys == {'verify_source_id'}
+    toggle = keys == {'source_id', 'enabled'} and scope is not None
     if addition:
         from .wechat_discovery import canonical_wechat_article
 
@@ -48,13 +112,16 @@ def update(store, user_id, payload, *, verify=None):
                 raise ValueError('请提供 mp.weixin.qq.com 的公开文章链接。')
         key = blake2s(f'{kind}:{source_label(name)}'.encode(), digest_size=8).hexdigest()
         source = {'id': key, 'kind': kind, 'name': name, 'identifier': identifier}
-        if any(row['id'] == key for row in load(store, user_id)['sources']):
+        if any(row['id'] == key for row in read()['sources']):
             raise ValueError('该来源已添加。')
     elif recheck:
-        source = next((row for row in load(store, user_id)['sources'] if row['id'] == payload['verify_source_id']), None)
+        source = next((row for row in read()['sources'] if row['id'] == payload['verify_source_id']), None)
         if source is None or verify is None:
             raise ValueError('请选择要验证的来源。')
-    elif keys == {'max_recommendations'}:
+    elif toggle:
+        if not isinstance(payload['source_id'], str) or type(payload['enabled']) is not bool:
+            raise ValueError('请选择要启用或停用的来源。')
+    elif not scope and keys == {'max_recommendations'}:
         limit = payload['max_recommendations']
         if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
             raise ValueError(f'推荐上限请选择 1–{MAX_LIMIT} 篇。')
@@ -66,7 +133,11 @@ def update(store, user_id, payload, *, verify=None):
 
     with store.transaction() as db:
         db.execute('BEGIN IMMEDIATE')
-        preferences = load(store, user_id)
+        if scope:
+            from .scope_deletion import require_active
+
+            require_active(store, db=db, **{scope[0]+'_id': scope[1]})
+        preferences = read()
         rows = preferences['sources']
         if addition:
             if any(row['id'] == key for row in rows):
@@ -75,14 +146,25 @@ def update(store, user_id, payload, *, verify=None):
             if size >= (MAX_WECHAT if kind == 'wechat' else MAX_VENUES):
                 raise ValueError(f'最多添加 {MAX_VENUES} 个期刊或会议和 {MAX_WECHAT} 个公众号。')
             rows.append(source)
+            if scope:
+                preferences['overrides'].pop(source['id'], None)
         elif recheck:
             if not any(row['id'] == source['id'] for row in rows):
                 raise ValueError('该来源已移除。')
-            preferences['sources'] = [source if row['id'] == source['id'] else row for row in rows]
+            preferences['sources'] = [{**row, 'verification': source['verification']} if row['id'] == source['id'] else row
+                                      for row in rows]
+        elif toggle:
+            sid = payload['source_id']
+            valid_ids = {row['id'] for row in (*rows, *load(store, user_id)['sources'])}
+            if sid not in valid_ids and sid not in builtin_sources():
+                raise ValueError('找不到这个来源。')
+            preferences['overrides'][sid] = payload['enabled']
         elif keys == {'max_recommendations'}:
             preferences['max_recommendations'] = limit
         else:
             preferences['sources'] = [row for row in rows if row['id'] != payload['remove_source_id']]
+            if scope:
+                preferences['overrides'].pop(payload['remove_source_id'], None)
         db.execute('INSERT OR REPLACE INTO objects VALUES (?,?,?)',
-                   ('literature_preferences', user_id, json.dumps(preferences, ensure_ascii=False)))
-    return preferences
+                   (storage, key_id, json.dumps(preferences, ensure_ascii=False)))
+    return scoped_preferences(store, user_id, *scope, default_wechat=default_wechat) if scope else preferences

@@ -443,6 +443,15 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
             if allowed is not None and project not in allowed:
                 raise PermissionError('No access to this project')
 
+        def default_wechat_sources(self):
+            from .recommendation_jobs import worker_status
+
+            status = worker_status(store)
+            if desktop:
+                settings = desktop.model_settings()
+                return settings['backend'] == 'deepseek' and settings['deepseek_configured']
+            return bool(status.get('wechat_sources_enabled') and status.get('web_fallback_enabled'))
+
         def reject_post(self, status, message, code=None):
             # Consume a bounded rejected body before closing the socket. On Windows an
             # unread request body can reset the connection before the client sees 403.
@@ -777,6 +786,12 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                         capabilities += ('desktop', 'model_configured', 'recommendations_enabled', 'analysis_model')
                     self.reply(200, {'jobs': member_jobs(store, jobs, worker),
                                      'worker': {key: worker[key] for key in capabilities if key in worker}})
+                elif parsed.path == '/api/literature-preferences':
+                    from .literature_preferences import authorize_scope, scoped_preferences
+
+                    scope = authorize_scope(store, account, query.get('scope_type'), query.get('scope_id'))
+                    self.reply(200, scoped_preferences(store, account['user_id'], *scope,
+                                                      default_wechat=self.default_wechat_sources()))
                 elif parsed.path == '/api/source-capabilities':
                     from .literature_preferences import load as literature_preferences
                     from .recommendation_jobs import worker_status
@@ -1017,14 +1032,18 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                 user = account['display_name']
                 if self.path == '/api/literature-preferences':
                     from . import ai_backend
-                    from .literature_preferences import update
+                    from .literature_preferences import authorize_scope, update
                     from .literature_source_verification import verify_source
 
                     def verify_literature_source(source):
                         key = ai_backend.deepseek_key() if source['kind'] == 'wechat' else None
                         return verify_source(source, wechat_key=key)
 
-                    self.reply(200, update(store, account['user_id'], body, verify=verify_literature_source))
+                    scope = None
+                    if 'scope_type' in body or 'scope_id' in body:
+                        scope = authorize_scope(store, account, body.pop('scope_type', None), body.pop('scope_id', None))
+                    self.reply(200, update(store, account['user_id'], body, verify=verify_literature_source, scope=scope,
+                                           default_wechat=self.default_wechat_sources() if scope else False))
                 elif desktop and self.path == '/api/desktop/codex/login':
                     from .desktop_models import start_codex_login
 
