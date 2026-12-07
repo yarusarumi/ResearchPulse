@@ -6,20 +6,23 @@ from unicodedata import normalize
 
 DEFAULT_LIMIT = 5
 MAX_LIMIT = 20
+DEFAULT_WECHAT_ARTICLE_LIMIT = 5
+MAX_WECHAT_ARTICLE_LIMIT = 20
 MAX_VENUES = 12
 MAX_WECHAT = 5
 BUILTINS = {
     'arxiv': 'arXiv', 'crossref': 'Crossref',
     'official-rss': 'RSS 机器人会议', 'pmlr': 'PMLR／ICML', 'neurips': 'NeurIPS',
     'journal:Nature': 'Nature', 'journal:Science Robotics': 'Science Robotics', 'journal:Cell': 'Cell',
-    'pubmed': 'PubMed 期刊摘要补查', 'web-fallback': 'DeepSeek 备用检索',
+    'pubmed': 'PubMed 期刊摘要补查', 'web-fallback': 'AI 联网补查',
 }
 
 
 def builtin_sources():
-    from .wechat_accounts import WECHAT_ACCOUNTS
+    from .wechat_accounts import WECHAT_ACCOUNTS, WECHAT_FEEDS
 
-    return {**BUILTINS, **{'wechat:'+row['name']: row['name'] for row in WECHAT_ACCOUNTS}}
+    names = [*(row['name'] for row in WECHAT_ACCOUNTS), *WECHAT_FEEDS]
+    return {**BUILTINS, **{'wechat:'+name: name for name in names}}
 
 
 def builtin_kind(source_id):
@@ -46,6 +49,8 @@ def authorize_scope(store, account, scope_type, scope_id):
 
 
 def scoped_preferences(store, user_id, scope_type, scope_id, *, default_limit=DEFAULT_LIMIT, default_wechat=False):
+    from .wechat_accounts import WECHAT_FEEDS
+
     global_preferences = load(store, user_id, default_limit=default_limit)
     key = f'{user_id}:{scope_type}:{scope_id}'
     policy = local_preferences(store, key)
@@ -54,11 +59,13 @@ def scoped_preferences(store, user_id, scope_type, scope_id, *, default_limit=DE
     own = {row['id']: row for row in policy['sources']}
     rows = [{**row, 'enabled': overrides.get(sid, True), 'inherited': sid not in own}
             for sid, row in {**inherited, **own}.items()]
-    return {'max_recommendations': global_preferences['max_recommendations'], 'sources': rows,
+    return {'max_recommendations': global_preferences['max_recommendations'],
+            'wechat_article_limit': global_preferences['wechat_article_limit'], 'sources': rows,
             'builtins': [{'id': sid, 'name': name,
                           'kind': builtin_kind(sid),
+                          **({'fulltext_feed': True} if name in WECHAT_FEEDS else {}),
                           'enabled': overrides.get(sid, not sid.startswith('wechat:') or
-                                                   (scope_type == 'direction' and default_wechat))}
+                                                   (scope_type == 'direction' and default_wechat and name not in WECHAT_FEEDS))}
                          for sid, name in builtin_sources().items()],
             'overrides': overrides}
 
@@ -76,9 +83,9 @@ def source_label(value):
 
 def load(store, user_id, *, default_limit=DEFAULT_LIMIT):
     try:
-        return store.get('literature_preferences', user_id)
+        return {'wechat_article_limit': DEFAULT_WECHAT_ARTICLE_LIMIT, **store.get('literature_preferences', user_id)}
     except ValueError:
-        return {'max_recommendations': default_limit, 'sources': []}
+        return {'max_recommendations': default_limit, 'wechat_article_limit': DEFAULT_WECHAT_ARTICLE_LIMIT, 'sources': []}
 
 
 def update(store, user_id, payload, *, verify=None, scope=None, default_wechat=False):
@@ -125,6 +132,10 @@ def update(store, user_id, payload, *, verify=None, scope=None, default_wechat=F
         limit = payload['max_recommendations']
         if type(limit) is not int or not 1 <= limit <= MAX_LIMIT:
             raise ValueError(f'推荐上限请选择 1–{MAX_LIMIT} 篇。')
+    elif not scope and keys == {'wechat_article_limit'}:
+        limit = payload['wechat_article_limit']
+        if type(limit) is not int or not 1 <= limit <= MAX_WECHAT_ARTICLE_LIMIT:
+            raise ValueError(f'每个公众号的读取上限请选择 1–{MAX_WECHAT_ARTICLE_LIMIT} 篇。')
     elif keys != {'remove_source_id'} or not isinstance(payload['remove_source_id'], str):
         raise ValueError('请选择要保存的文献设置。')
 
@@ -161,6 +172,8 @@ def update(store, user_id, payload, *, verify=None, scope=None, default_wechat=F
             preferences['overrides'][sid] = payload['enabled']
         elif keys == {'max_recommendations'}:
             preferences['max_recommendations'] = limit
+        elif keys == {'wechat_article_limit'}:
+            preferences['wechat_article_limit'] = limit
         else:
             preferences['sources'] = [row for row in rows if row['id'] != payload['remove_source_id']]
             if scope:

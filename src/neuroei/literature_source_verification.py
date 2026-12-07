@@ -7,15 +7,17 @@ import httpx
 from .discovery_sources import DiscoverySources
 from .discovery_web import DeepSeekWeb, WebBudgetExceeded
 from .models import now
-from .wechat_discovery import canonical_wechat_article, matches_account
+from .wechat_discovery import canonical_wechat_article, direct_wechat_page, matches_account
 
 
 def verify_source(source, *, wechat_key=None):
     if source['kind'] == 'wechat':
+        if (link := source['identifier']) and (page := direct_wechat_page(link)) and matches_account(page, source['name']):
+            return {'checked_at': now(), 'title': page['title'][:300], 'url': link}
         if not wechat_key:
-            raise ValueError('请先接通 DeepSeek 公开检索，再验证公众号。')
+            raise ValueError('未能直接验证公众号原文。请填写可公开读取的文章链接，或接通 DeepSeek 公开检索。')
         with closing(DeepSeekWeb(wechat_key, enabled=True, search_limit=1, fetch_limit=3)) as web:
-            web.http.timeout = httpx.Timeout(9, connect=5)
+            web.http.timeout = httpx.Timeout(25, connect=5)
             if link := source['identifier']:
                 urls = [link]
             else:

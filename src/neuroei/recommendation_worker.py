@@ -132,7 +132,8 @@ def configured_web_fallback(store, job, request, api_key, *, search_limit=32, fe
 def saved_source_plan(discovery):
     runs = (discovery or {}).get('source_runs', [])
     names = tuple(dict.fromkeys(r['source'] for r in runs
-                               if r['source'] not in ('deepseek_search_fetch', 'pubmed_exact', 'media_identifier')
+                               if r['source'] not in ('deepseek_search_fetch', 'codex_web_recovery',
+                                                      'pubmed_exact', 'media_identifier')
                                and not r['source'].startswith('wechat:')))
     articles = (discovery or {}).get('audit', {}).get('wechat_account_articles', [])
     return names, ([r for r in runs if r['source'].startswith('wechat:')], articles)
@@ -140,7 +141,7 @@ def saved_source_plan(discovery):
 
 def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=None, understanding_calls=0,
               source_planner=None, web_factory=None, journal_planner=None, wechat_sources=False, adaptive_search=False,
-              custom_wechat_factory=None):
+              custom_wechat_factory=None, source_recovery_factory=None):
     def execute(job, account):
         snapshot = job['snapshot']
 
@@ -149,7 +150,7 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
                 return (store.get('recommendation_job', job['job_id']) or {}).get('status') == 'canceled'
             except ValueError:
                 return False
-        def report_discovery(stage, **counts):
+        def report_progress(stage, **counts):
             save_job_progress(store, job, stage, None, **counts)
 
         if job['action'] in ('project_understanding', 'project_understanding_retry'):
@@ -173,11 +174,14 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
                     if hasattr(sources, 'configure_custom_venues'):
                         sources.configure_custom_venues(audit.get('custom_venues', []))
                     return discover_direction(request, sources, source_names=names, ranker=ranker,
-                                              store=store, web_fallback=web, saved_wechat=wechat, on_progress=report_discovery,
-                                              source_overrides=audit.get('source_overrides'))
+                                              store=store, web_fallback=web, saved_wechat=wechat, on_progress=report_progress,
+                                              source_overrides=audit.get('source_overrides'),
+                                              source_recovery=codex_recovery, should_stop=stop_requested)
             previous_selection = previous['discovery'].get('audit', {}).get('source_overrides', {}) if retry_discovery else {}
             web = (web_factory(job, previous['input'])
                    if web_factory and retry_discovery and previous_selection.get('web-fallback', True) else None)
+            codex_recovery = (source_recovery_factory(job) if source_recovery_factory and retry_discovery
+                              and previous_selection.get('web-fallback', True) else None)
             def report_reading(done, total):
                 save_job_progress(store, job, 'reading' if done < total else 'finalizing',
                                   15 + 80 * done // total, done=done, total=total)
@@ -187,6 +191,8 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
             finally:
                 if web:
                     web.close()
+                if codex_recovery:
+                    codex_recovery.close()
         from .recommendation_events import reviewed_event_id
 
         request = (snapshot['request'] if job['action'] == 'progress' else
@@ -200,11 +206,14 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
         reader = reader_factory(job) if reader_factory else analyze
         web = None
         custom_wechat_web = None
+        codex_recovery = None
         try:
             preferences = snapshot.get('literature_preferences', {})
             overrides = preferences.get('overrides', {})
             web = web_factory(job, request) if web_factory else None
             fallback_web = web if overrides.get('web-fallback', True) else None
+            if source_recovery_factory and overrides.get('web-fallback', True):
+                codex_recovery = source_recovery_factory(job)
             from .discovery_web import DeepSeekWeb
 
             if isinstance(web, DeepSeekWeb):
@@ -231,14 +240,14 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
                             lane.configure_custom_venues(custom_sources)
                         return discover(patched, lane, source_names=supplemental_names, ranker=ranker,
                                         max_queries=limit, store=store, previously_recommended=history,
-                                        should_stop=stop_requested, on_progress=report_discovery).model_dump(mode='json')
+                                        should_stop=stop_requested, on_progress=report_progress).model_dump(mode='json')
                     finally:
                         lane.close()
 
                 strategy = os.environ.get('NEUROEI_DISCOVERY_FOLLOWUP', 'per_question')
                 planner = FlashQueryPlanner(store, 'adaptive-query:'+job['job_id'], should_stop=stop_requested)
                 return expand_empty_discovery(req, first, plan=planner,
-                                              run=supplemental, should_stop=stop_requested, on_progress=report_discovery,
+                                              run=supplemental, should_stop=stop_requested, on_progress=report_progress,
                                               strategy=strategy)
 
             def synthesize(req, analyses):
@@ -254,24 +263,25 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
             if hasattr(sources, 'configure_custom_venues'):
                 sources.configure_custom_venues(custom_sources)
                 names += tuple(sources.custom_venues)
-            from .wechat_accounts import WECHAT_ACCOUNTS
+            from .literature_preferences import DEFAULT_WECHAT_ARTICLE_LIMIT
+            from .wechat_accounts import WECHAT_ACCOUNTS, WECHAT_FEEDS
 
             built_in = tuple(row for row in WECHAT_ACCOUNTS if overrides.get(
                 'wechat:'+row['name'], bool(wechat_sources and web and not progress_job)))
+            builtin_feeds = tuple({'name': name} for name in WECHAT_FEEDS if overrides.get('wechat:'+name, False))
             if (custom_wechat or built_in) and not web and custom_wechat_factory:
                 custom_wechat_web = custom_wechat_factory(job, request)
                 if custom_wechat_web:
                     custom_wechat_web.should_stop = stop_requested
             names_seen = {row['name'] for row in custom_wechat}
-            wechat_accounts = (*custom_wechat, *(row for row in built_in if row['name'] not in names_seen))
+            wechat_accounts = (*custom_wechat, *(row for row in (*built_in, *builtin_feeds) if row['name'] not in names_seen))
 
             def wechat_lookup(wire):
-                if provider := web or custom_wechat_web:
-                    return discover_wechat_accounts(wire, provider, accounts=wechat_accounts, should_stop=stop_requested)
-                return ([{'source': 'wechat:'+row['name'], 'status': 'failed', 'count': 0,
-                          'query': {'terms': []}, 'error': 'wechat_provider_not_configured',
-                          'fetched_at': now(), 'truncated': False, 'coverage_complete': False}
-                         for row in wechat_accounts], [])
+                from .wechat_discovery import direct_wechat_page
+
+                return discover_wechat_accounts(wire, web or custom_wechat_web, accounts=wechat_accounts,
+                    should_stop=stop_requested, direct_fetch=direct_wechat_page,
+                    article_limit=preferences.get('wechat_article_limit', DEFAULT_WECHAT_ARTICLE_LIMIT))
 
             if source_planner is not None:
                 plan = source_planner(request)
@@ -312,10 +322,12 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
                     if wechat_accounts:
                         result = discover_direction(request, sources, source_names=names, ranker=ranker,
                             store=store, web_fallback=fallback_web, wechat_lookup=wechat_lookup,
-                            on_progress=report_discovery, should_stop=stop_requested, adaptive=adaptive)
+                            on_progress=report_progress, should_stop=stop_requested, adaptive=adaptive,
+                            source_recovery=codex_recovery)
                     else:
                         found = discover(request, sources, source_names=names, ranker=ranker, max_queries=24,
-                            store=store, web_fallback=fallback_web, on_progress=report_discovery, should_stop=stop_requested)
+                            store=store, web_fallback=fallback_web, on_progress=report_progress, should_stop=stop_requested,
+                            source_recovery=codex_recovery)
                         result = adaptive(request, found.model_dump(mode='json'))
                     if overrides:
                         result['audit']['source_overrides'] = overrides
@@ -324,7 +336,8 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
                 return dispatch_reviewed(store, req['request_id'], user_id=account['user_id'], projects=projects,
                     discover=discover_progress,
                     analyze=reader, question_ids=snapshot.get('review_question_ids'), should_stop=stop_requested,
-                    synthesize=synthesize, automatic=automatic, max_recommendations=req['max_recommendations'])
+                    synthesize=synthesize, automatic=automatic, max_recommendations=req['max_recommendations'],
+                    on_progress=report_progress, resume_event_id=job.get('resume_event_id'))
             # Ranker aliases are configured by stable question ID, preserving explicit provenance.
             ranker = ranker_factory(snapshot, job['job_id'])
             if isinstance(ranker, RequestRanker):
@@ -334,13 +347,16 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
                              bootstrap=job['action'] == 'direction_bootstrap', sources=sources,
                              ranker=ranker, analyze=reader, source_names=names, web_fallback=fallback_web,
                              wechat_lookup=wechat_lookup if wechat_accounts else None,
-                             on_progress=report_discovery, should_stop=stop_requested,
-                             adaptive=adaptive, synthesize=synthesize, source_overrides=overrides)
+                             on_progress=report_progress, should_stop=stop_requested,
+                             adaptive=adaptive, synthesize=synthesize, source_overrides=overrides,
+                             source_recovery=codex_recovery)
         finally:
             if web:
                 web.close()
             if custom_wechat_web:
                 custom_wechat_web.close()
+            if codex_recovery:
+                codex_recovery.close()
             if reader_factory:
                 reader.close()
     return execute
@@ -602,8 +618,14 @@ def recover_readings(store, event_id, user_id, *, reader_factory, discover=None,
     reader = reader_factory(reader_job)
     try:
         if discover is None:
+            from .recommendation_synthesis import synthesize_recommendations
+
+            def synthesize(request, analyses):
+                return synthesize_recommendations(request, analyses, reader.client)
+
             recovered = recover_analysis(store, event_id, user_id=user_id, projects=projects,
-                                         directions=directions, analyze=reader, report=report)
+                                         directions=directions, analyze=reader, report=report,
+                                         synthesize=synthesize if getattr(reader, 'client', None) else None)
         else:
             recovered = recover_discovery(store, event_id, user_id=user_id, projects=projects,
                                           directions=directions, discover=discover, analyze=reader)
@@ -628,7 +650,7 @@ def main(argv=None, *, shutdown=None):
     parser.add_argument('--model-revision')
     parser.add_argument('--aliases', type=Path, help='Optional operator override; default uses explicit request queries')
     parser.add_argument('--fetch-fulltexts', action='store_true', help='Fetch exact versioned official arXiv PDFs, one attempt; no paid calls')
-    parser.add_argument('--open-access-fulltexts', action='store_true', help='Allow verified PMC published open-access PDFs for DOI papers')
+    parser.add_argument('--open-access-fulltexts', action='store_true', help='Allow verified public copies of DOI papers')
     parser.add_argument('--journal-sources', action='store_true', help='Enable the bounded official journal source plan')
     parser.add_argument('--wechat-sources', action='store_true', help='Search curated public WeChat accounts for directions')
     parser.add_argument('--fulltext-manifest', type=Path, help='User and paper keyed authorized local documents')
@@ -706,6 +728,15 @@ def main(argv=None, *, shutdown=None):
         key = ai_backend.deepseek_key()
         return (configured_web_fallback(store, job, request, key, search_limit=15, fetch_limit=25)
                 if key else None)
+    def source_recovery_factory(job):
+        from .desktop_models import active_profile, runtime
+        from .discovery_codex import CodexSourceRecovery
+
+        provider = ai_backend.selected()
+        if provider != 'deepseek' and (profile := active_profile()) and (runner := ai_backend.runner()):
+            desktop_settings = runtime(profile)
+            return CodexSourceRecovery(store, job['job_id'], backend=provider, runner=runner,
+                                       choice=desktop_settings.codex_choice())
     if not allow_web_fallback:
         web_factory = None
     if recovery_key:
@@ -747,7 +778,8 @@ def main(argv=None, *, shutdown=None):
                         understanding_calls=args.max_understanding_calls, source_planner=plan_official_sources,
                         web_factory=web_factory, journal_planner=journal_planner, wechat_sources=args.wechat_sources,
                         adaptive_search=bool(args.max_discovery_review_calls),
-                        custom_wechat_factory=custom_wechat_factory if desktop and args.wechat_sources else None)
+                        custom_wechat_factory=custom_wechat_factory if desktop and args.wechat_sources else None,
+                        source_recovery_factory=source_recovery_factory if desktop and args.web_fallback else None)
     run_loop(store, sources, execute, once=args.once, paid_model_calls_enabled=bool(args.max_model_calls),
              fetch_fulltexts=args.fetch_fulltexts, understanding_enabled=bool(args.max_understanding_calls),
              understanding_call_limit=args.max_understanding_calls,

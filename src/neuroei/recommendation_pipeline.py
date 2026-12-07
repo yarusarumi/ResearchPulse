@@ -203,7 +203,7 @@ def direction_recommendation_history(store, request):
 
 def discover_direction(request, sources, *, source_names, ranker, store, web_fallback=None,
                        wechat_lookup=None, saved_wechat=None, on_progress=None, should_stop=None,
-                       adaptive=None, source_overrides=None):
+                       adaptive=None, source_overrides=None, source_recovery=None):
     if on_progress and wechat_lookup and not saved_wechat:
         on_progress('searching_wechat')
     runs, articles = saved_wechat or (wechat_lookup(request) if wechat_lookup and
@@ -211,16 +211,19 @@ def discover_direction(request, sources, *, source_names, ranker, store, web_fal
     leads = [{'source_ref': article['url'], 'identifiers': article['identifiers']}
              for article in articles if article['identifiers']]
     history = direction_recommendation_history(store, request)
+    media_gaps = [run for run in runs if run.get('blocked_articles') or (run.get('error') and not run['count'])]
     wire = discover(request, sources, source_names=source_names, ranker=ranker, max_queries=24,
                     store=store, web_fallback=web_fallback, media_leads=leads, on_progress=on_progress,
-                    previously_recommended=history, should_stop=should_stop).model_dump(mode='json')
+                    previously_recommended=history, should_stop=should_stop, source_recovery=source_recovery,
+                    media_gaps=media_gaps if source_recovery else ()).model_dump(mode='json')
     if adaptive:
         wire = adaptive(request, wire, history)
     if source_overrides:
         wire['audit']['source_overrides'] = source_overrides
     if runs:
         wire['source_runs'].extend(runs)
-        wire['audit']['wechat_account_articles'] = articles
+        wire['audit']['wechat_account_articles'] = list({article['url']: article for article in
+            [*articles, *wire['audit'].get('codex_wechat_articles', [])]}.values())
         if any(run['status'] in ('partial', 'failed') for run in runs):
             wire['warnings'].append('wechat_account_source_incomplete')
             if wire['status'] == 'completed':
@@ -230,15 +233,17 @@ def discover_direction(request, sources, *, source_names, ranker, store, web_fal
 
 def direction(store, configuration, *, user_id, directions, projects, as_of, bootstrap,
               sources, ranker=None, analyze=None, source_names=('arxiv',), web_fallback=None, wechat_lookup=None,
-              on_progress=None, should_stop=None, adaptive=None, synthesize=None, source_overrides=None):
+              on_progress=None, should_stop=None, adaptive=None, synthesize=None, source_overrides=None,
+              source_recovery=None):
     if configuration['user_id'] != user_id:
         raise PermissionError('Direction owner mismatch')
     req = direction_request(configuration, as_of=as_of, bootstrap=bootstrap)
     return run_event(store, req, user_id=user_id, projects=projects, directions=directions,
                      discover=lambda r: discover_direction(r, sources, source_names=source_names, ranker=ranker,
                          store=store, web_fallback=web_fallback, wechat_lookup=wechat_lookup, on_progress=on_progress,
-                         should_stop=should_stop, adaptive=adaptive, source_overrides=source_overrides),
-                     analyze=analyze, should_stop=should_stop, synthesize=synthesize,
+                         should_stop=should_stop, adaptive=adaptive, source_overrides=source_overrides,
+                         source_recovery=source_recovery),
+                     analyze=analyze, should_stop=should_stop, synthesize=synthesize, on_progress=on_progress,
                      basis={'direction_configuration': configuration})
 
 

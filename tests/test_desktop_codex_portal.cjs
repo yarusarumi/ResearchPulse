@@ -38,7 +38,9 @@ async function checkWorkerStartup(page, url) {
     }]:[{
         project_id:project.project_id, status:'awaiting_review', request_id:'daily-delivery', received_at:failureStamp,
         trigger_details:{}, source_refs:{}, request:{research_questions:[
-            {id:'q1',description:'是否排除视觉线索？'},{id:'q2',description:'如何评价动作？'}],queries:[],constraints:{}},
+            {id:'q1',description:'研究问题：是否排除视觉线索？；所需方法：'+
+                '使用配对试验分别记录观察条件和选格结果。'.repeat(14)+'；下一步决策（建议）：先运行一组校准试次。'},
+            {id:'q2',description:'如何评价动作？'}],queries:[],constraints:{}},
     }]}}));
     try {
         await page.goto(url);
@@ -55,8 +57,19 @@ async function checkWorkerStartup(page, url) {
         const review = page.locator('#flow-card-dialog');
         const submit = review.getByRole('button',{name:'确认问题并检索',exact:true});
         assert.equal(await submit.isDisabled(),true);
+        assert.equal(await review.getByRole('heading',{name:'研究问题确认',exact:true}).count(),1);
+        for (const size of [{width:1360,height:900},{width:390,height:580}]) {
+            await page.setViewportSize(size);
+            const panel = await review.boundingBox(), button = await submit.boundingBox();
+            assert(button.y + button.height <= panel.y + panel.height, 'Confirm button hidden below the dialog');
+            if (process.env.NEUROEI_QA_SCREENSHOTS) {
+                await page.screenshot({path:require('node:path').join(process.env.NEUROEI_QA_SCREENSHOTS,`research-questions-${size.width}.png`)});
+            }
+        }
+        await page.setViewportSize({width:1280,height:720});
         const unchecked = review.locator('#daily-delivery-q2');
         await unchecked.uncheck();
+        await review.getByText('1 / 2 条纳入本次检索',{exact:true}).waitFor();
         ready = true;
         await page.waitForFunction(()=>!document.querySelector('#flow-card-dialog [data-action="progress"]')?.disabled);
         assert.equal(await unchecked.isChecked(),false);
@@ -140,14 +153,16 @@ async function checkQuestionOverview(page) {
     const abstractOnly = {paper_id:'arxiv:2611.01235', paper_version:'v1', title:'Scoring delayed commands', authors:[]};
     const recommendation = {paper_id:paper.paper_id, question_ids:['state'], basis:'fulltext', reason:'按配对场景测试'},
         scoreRecommendation = {paper_id:abstractOnly.paper_id, question_ids:['scoring'], basis:'abstract',
-            reason:'摘要提及单独记录选格正确率', matched_evidence:[{scope:'abstract',text:'We score the first selection.'}]};
+            reason:'基于原摘要；可单独记录选格正确率；未读全文。',
+            matched_evidence:[{scope:'abstract',text:'We score the first selection.'}]};
     const input = {research_questions:[
         {id:'state', description:'怎样排除当前画面泄露放置位置？'},
         {id:'scoring', description:'怎样分别评价选格与动作完成？'},
         {id:'unmatched', description:'多长的等待时间最合适？'}
     ]};
-    const analysis = {paper_id:paper.paper_id, status:'completed', methods:['c1'], findings:[], limitations:['c2'],
-        relevance_to_questions:{state:['c1','c2']}, reading_scope:{}, warnings:[],
+    const analysis = {paper_id:paper.paper_id, status:'partial', methods:['c1'], findings:[], limitations:['c2'],
+        relevance_to_questions:{state:['c1','c2']}, reading_scope:{fulltext_acquisition:'available'}, warnings:[],
+        rejected_claims:[{claim_id:'excluded'}],
         claims:[
             {claim_id:'c1', text:'论文匹配了动作前的观测。', supports:[{evidence_id:'e1',quote:'We match the pre-action observation.'}]},
             {claim_id:'c2', text:'实验只覆盖两种放置位置。', supports:[{evidence_id:'e2',quote:'Only two placements were evaluated.'}]}
@@ -161,8 +176,13 @@ async function checkQuestionOverview(page) {
     const stamp = new Date();
     const today = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',dateStyle:'short'}).format(stamp);
     const event = {event_id:'overview-event', project_id:project.project_id, mode:'progress', date:today,
-        created_at:stamp.toISOString(), status:'completed', input,
-        discovery:{recommendations:[recommendation,scoreRecommendation], candidates:[paper,abstractOnly]}, analyses:[analysis]};
+        created_at:stamp.toISOString(), status:'partial', input, errors:[],
+        discovery:{recommendations:[recommendation,scoreRecommendation], candidates:[paper,abstractOnly]},
+        synthesis:{status:'partial',insights:[{category:'experiment_proposal',text:'先做配对观察对照。',
+            conditions_and_limits:'仅适用于当前观察范围。',references:[{paper_id:paper.paper_id,paper_version:'v1',
+                evidence:[{quote:'We match the pre-action observation.',pages:[3]}]}]}]},
+        analyses:[analysis,{...analysis,paper_id:abstractOnly.paper_id,status:'unavailable',claims:[],evidence:[],
+            methods:[],limitations:[],research_suggestions:[],rejected_claims:[],reading_scope:{fulltext_acquisition:'unsupported'}}]};
     await page.route(workspacePath, route => route.fulfill({json:{projects:[project], feishu_folders_enabled:true}}));
     await page.route(eventsPath, route => route.fulfill({json:{events:[event]}}));
     await page.route(readingPath, route => route.fulfill({json:{paper, recommendation, analysis, input, feedback:[],
@@ -175,6 +195,20 @@ async function checkQuestionOverview(page) {
         await page.locator('#project-work').getByRole('button',{name:/今日推荐与深读/}).click();
         const dialog = page.locator('#flow-card-dialog');
         const overview = dialog.locator('.question-overview');
+        await dialog.getByText('推荐 2 篇 · 1 篇有深读结果',{exact:true}).waitFor();
+        await dialog.getByText('1 篇未取得可核实的全文',{exact:true}).waitFor();
+        await dialog.getByText('有 1 条综合结果可查论文依据。',{exact:true}).waitFor();
+        assert.equal(await dialog.getByText('跨论文综合未完成',{exact:false}).count(),0);
+        const carousel = dialog.getByRole('region',{name:'推荐论文',exact:true});
+        assert.equal(await carousel.getByText(paper.title,{exact:false}).filter({visible:true}).count(),1);
+        await carousel.getByRole('button',{name:'下一篇',exact:true}).click();
+        await carousel.getByRole('heading',{name:abstractOnly.title,exact:true}).waitFor();
+        await carousel.getByText('为什么值得读 · 可单独记录选格正确率',{exact:true}).waitFor();
+        await carousel.getByText('第 2 / 2 篇',{exact:true}).waitFor();
+        await carousel.getByRole('button',{name:'上一篇',exact:true}).click();
+        await carousel.getByRole('heading',{name:paper.title,exact:true}).waitFor();
+        await carousel.getByText('查看研究问题与建议',{exact:true}).first().click();
+        await carousel.getByText('匹配关门后的画面，再交换方块放置位置。',{exact:true}).waitFor();
         const state = overview.locator('[data-decision-question="state"]');
         const scoring = overview.locator('[data-decision-question="scoring"]');
         await overview.getByRole('heading',{name:'按研究问题看推荐'}).waitFor();
@@ -191,6 +225,16 @@ async function checkQuestionOverview(page) {
         assert.equal(await dialog.evaluate(el=>el.scrollWidth <= el.clientWidth),true);
         await state.getByRole('link',{name:'打开论文深读'}).click();
         await page.getByRole('heading',{name:'与本项目有关的结论与建议'}).waitFor();
+        const reading = page.locator('.deep-reading-body');
+        const result = reading.getByText('已取得全文 · 有 2 条结论可查原文',{exact:true});
+        await result.waitFor();
+        const excluded = reading.getByText('1 条候选结论未通过原文或实验条件核对，未纳入结果。',{exact:true});
+        assert.equal(await excluded.isVisible(),false);
+        await reading.getByText('查看核对记录',{exact:true}).click();
+        await excluded.waitFor();
+        if (process.env.NEUROEI_QA_SCREENSHOTS) {
+            await page.screenshot({path:require('node:path').join(process.env.NEUROEI_QA_SCREENSHOTS,'reading-with-verified-results.png')});
+        }
         await page.getByRole('button',{name:'← 返回来源页面'}).click();
         await overview.getByRole('heading',{name:'按研究问题看推荐'}).waitFor();
         await original.waitFor();
@@ -223,7 +267,7 @@ async function checkWorkbenchBrand(page) {
     const original = page.viewportSize();
     try {
         const brand = page.locator('.brand strong');
-        for (const width of [390,701,768,881,1024,1080,1280,1440]) {
+        for (const width of [320,390,701,768,881,1024,1080,1280,1440]) {
             await page.setViewportSize({width,height:820});
             assert.equal(await brand.evaluate(el=>{
                 const range = document.createRange();
@@ -233,6 +277,21 @@ async function checkWorkbenchBrand(page) {
             const fits = await brand.evaluate(el=>el.getBoundingClientRect().right <=
                 el.closest('.sidebar').getBoundingClientRect().right+1);
             assert(fits, 'brand clips at '+width+'px');
+        }
+        await page.setViewportSize({width:320,height:820});
+        for (const action of [page.getByRole('link',{name:'模型设置',exact:true}).first(),
+            page.getByRole('link',{name:'邮件设置',exact:true}).first(),
+            page.getByRole('button',{name:'锁定研究台',exact:true})]) {
+            await action.waitFor();
+            const {label, lines, fits} = await action.evaluate(el=>{
+                const range = document.createRange();
+                range.selectNodeContents(el);
+                const rect = el.getBoundingClientRect();
+                return {label:el.textContent.trim(), lines:range.getClientRects().length,
+                    fits:rect.left>=0 && rect.right<=innerWidth};
+            });
+            assert.equal(lines, 1, `${label} wraps at 320px`);
+            assert(fits, `${label} clips at 320px`);
         }
         await page.getByText('从下方入口分析日报、核对研究问题和深读论文',{exact:true}).waitFor({state:'detached'});
     } finally {

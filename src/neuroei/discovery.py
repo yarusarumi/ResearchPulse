@@ -230,7 +230,7 @@ def select_recommendations(request, rows):
 def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'),
              max_queries=3, media_leads=(), known_ids=(), store=None, web_fallback=None,
              citation_expander=None, abstract_review=None, on_progress=None,
-             previously_recommended=(), should_stop=None):
+             previously_recommended=(), should_stop=None, source_recovery=None, media_gaps=()):
     req = RecommendationRequest.model_validate(request)
     official_plan = getattr(sources, 'official_plan', None)
     if official_plan and (official_plan['request_id'] != req.request_id or official_plan['user_id'] != req.user_id
@@ -254,6 +254,9 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
         'known_ids': list(known_ids), 'ranker': getattr(ranker, 'policy', 'unavailable'),
         'source_policy': getattr(sources, 'policy', None),
         'fallback_policy': getattr(web_fallback, 'policy', None),
+        **({'source_recovery_policy': source_recovery.policy,
+            'media_gaps': [(row['source'], row.get('error'), row.get('blocked_articles', []))
+                           for row in media_gaps]} if source_recovery else {}),
         'citation_policy': getattr(citation_expander, 'policy', None),
         'abstract_review': abstract_review, 'previously_recommended': sorted(previously_recommended),
         'policy': POLICY}, sort_keys=True).encode()).hexdigest()
@@ -266,6 +269,8 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
                 raise
     runs, warnings, decisions, raw, page_evidence = [], [], [], [], {}
     web_fallback_runs = []
+    source_gaps = list(media_gaps)
+    recovered_articles = []
     index_pages = {}
     query_pilots, pilot_ids = {}, {}
     if official_plan:
@@ -323,7 +328,7 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
                             for paper in run.papers[:3] if paper.paper_id not in known)
             cite_leads(run.papers, query)
             lanes = list(getattr(sources, 'lane_runs', []))
-            requests = getattr(sources, 'request_log', [])
+            requests = list(getattr(sources, 'request_log', []))
             recovery = getattr(sources, 'journal_recovery', None)
             pubmed_requests = []
             if recovery:
@@ -343,6 +348,10 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
                 runs[-1]['source_label'] = custom_venues[name]['name']
                 runs[-1]['truncated'] |= len(custom_queries) < len(queries)
             exact_recovered = bool(recovery and recovery[0] and recovery[1]['status'] == 'completed')
+            if source_recovery and not exact_recovered and (
+                    run.status == 'failed' or getattr(sources, 'source_errors', [])
+                    or (name.startswith('journal:') and run.truncated and not run.papers)):
+                source_gaps.append(runs[primary_index])
             if recovery and recovery[1]['status'] != 'skipped':
                 from .discovery_pubmed_exact import MAX_INDEX_PAGE_FETCHES, recover_index_abstract
 
@@ -394,7 +403,17 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
             searches_done += 1
     # Imported messages are identifier leads only, never abstracts. Resolve identifiers
     # absent from the current pool as well. Hard cap keeps imports from unbounded fetches.
+    if source_recovery and source_gaps and not stopped():
+        if on_progress:
+            on_progress('recovering_sources')
+        request_start = len(getattr(sources, 'request_log', []))
+        papers, recovered_articles, run = source_recovery.recover(req.model_dump(mode='json'), source_gaps,
+                                                                  sources, should_stop=stopped)
+        run['effective_requests'] = getattr(sources, 'request_log', [])[request_start:]
+        raw.extend(papers)
+        runs.append(run)
     leads = [(lead['source_ref'], x) for lead in media_leads for x in lead['identifiers']]
+    leads.extend((article['url'], x) for article in recovered_articles for x in article['identifiers'])
     if len(leads) > 10:
         warnings.append('media_identifier_limit_truncated')
     for ref, identifier in leads[:10]:
@@ -564,6 +583,7 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
             'journal_source_plan': journal_plan,
             'custom_venues': list(custom_venues.values()),
             'web_fallback_runs': web_fallback_runs,
+            'codex_wechat_articles': recovered_articles,
             'review_errors': [*review_stage_errors, *(row['review_error'] for row in ranking_audit if row.get('review_error'))],
             'embedding_runs': getattr(ranker, 'embedding_runs', []),
             'fallback_audit': {'calls': list(web_fallback.audit), 'used': dict(web_fallback.used)} if web_fallback else None,

@@ -3,6 +3,7 @@ import json
 import re
 from hashlib import md5, sha256
 from io import BytesIO
+from itertools import islice
 from pathlib import Path
 from urllib.parse import quote
 
@@ -13,7 +14,7 @@ from .config import LLMConfig
 from .models import now
 from .paper_analysis import analyze
 
-ACQUIRED_PDF = re.compile(r'(?:publisher|pmc)-pdf-sha256:[0-9a-f]{64}')
+ACQUIRED_PDF = re.compile(r'(?:publisher|pmc|open)-pdf-sha256:[0-9a-f]{64}')
 PMC_PDF_MAX_BYTES = 128 * 1024 * 1024
 MAX_READING_CALLS = 100
 READING_OUTPUT_TOKENS = 65_536
@@ -70,7 +71,7 @@ class ConfiguredReader:
 
 
     def resolve_version(self, paper, request):
-        """Try verified publisher evidence, then an eligible open repository copy."""
+        """Try verified publisher evidence, then eligible open copies of the DOI paper."""
         from .pmc_open_pdf import supports_open_pdf
 
         if request['user_id'] != self.job['user_id']:
@@ -79,22 +80,34 @@ class ConfiguredReader:
             return paper
         if not self.open_access_fallback or not supports_open_pdf(paper):
             return self._resolve_publisher_version(paper, request)
+        publisher_error = None
         try:
             resolved = self._resolve_publisher_version(paper, request)
         except (httpx.HTTPError, ValueError) as exc:
+            publisher_error = exc
             self.store.audit(request['request_id'], {'event': 'publisher_before_repository_failed',
                 'paper_id': paper['paper_id'], 'error_type': type(exc).__name__,
                 'http_status': exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None})
-            resolved = resolve_pmc_version(self.store, paper, request, transport=self.fulltext_transport)
-            if (resolved['paper_version'] is None and isinstance(exc, httpx.HTTPStatusError)
-                    and exc.response.status_code == 403):
-                resolved = resolve_mdpi_sensors_pdf(self.store, paper, request, transport=self.fulltext_transport)
-            if resolved['paper_version'] is None:
-                raise
+            resolved = paper
+        if resolved['paper_version'] is not None:
             return resolved
-        if resolved['paper_version'] is None:
-            return resolve_pmc_version(self.store, paper, request, transport=self.fulltext_transport)
-        return resolved
+        for resolver in (resolve_pmc_version, resolve_openalex_version, resolve_dnb_version, resolve_openaire_version):
+            try:
+                resolved = resolver(self.store, paper, request, transport=self.fulltext_transport)
+            except (httpx.HTTPError, ValueError) as exc:
+                self.store.audit(request['request_id'], {'event': 'open_pdf_lookup_failed',
+                    'paper_id': paper['paper_id'], 'provider': resolver.__name__, 'error_type': type(exc).__name__,
+                    'http_status': exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None})
+                continue
+            if resolved['paper_version'] is not None:
+                return resolved
+        if isinstance(publisher_error, httpx.HTTPStatusError) and publisher_error.response.status_code == 403:
+            resolved = resolve_mdpi_sensors_pdf(self.store, paper, request, transport=self.fulltext_transport)
+            if resolved['paper_version'] is not None:
+                return resolved
+        if publisher_error:
+            raise publisher_error
+        return paper
 
     def _resolve_publisher_version(self, paper, request):
         """One DOI redirect plus official publisher evidence; never follow arbitrary redirects."""
@@ -157,6 +170,51 @@ def resolve_pmc_version(store, paper, request, *, transport=None):
                'fulltext_links': [url], 'sources': [*paper['sources'], receipt]}
     save_official_pdf(store, updated, request, url, data)
     return updated
+
+
+def resolve_openalex_version(store, paper, request, *, transport=None):
+    from .openalex_pdf import open_locations
+
+    return resolve_indexed_open_version(store, paper, request, open_locations, transport=transport)
+
+
+def resolve_dnb_version(store, paper, request, *, transport=None):
+    from .openalex_pdf import dnb_locations
+
+    return resolve_indexed_open_version(store, paper, request, dnb_locations, transport=transport)
+
+
+def resolve_openaire_version(store, paper, request, *, transport=None):
+    from .openalex_pdf import openaire_locations
+
+    return resolve_indexed_open_version(store, paper, request, openaire_locations, transport=transport)
+
+
+def resolve_indexed_open_version(store, paper, request, lookup, *, transport=None):
+    from .openalex_pdf import OPEN_PDF_MAX_BYTES, verify_landing
+
+    failure = None
+    with httpx.Client(timeout=httpx.Timeout(12, connect=5), follow_redirects=False, transport=transport) as client:
+        for location in islice(lookup(client, paper), 3):
+            try:
+                proof = verify_landing(client, paper, location)
+                url = proof['pdf_url']
+                data = download_official_pdf(url, transport=transport, max_bytes=OPEN_PDF_MAX_BYTES)
+                if b'%%EOF' not in data[-8192:]:
+                    raise ValueError('Public PDF has no end marker')
+            except (httpx.HTTPError, ValueError) as exc:
+                failure = exc
+                continue
+            version = 'open-pdf-sha256:'+sha256(data).hexdigest()
+            receipt = {'source': 'open-access-pdf', 'paper_id': paper['paper_id'], 'paper_version': version,
+                       'url': url, 'metadata_verification': proof, 'fetched_at': now()}
+            updated = {**paper, 'paper_version': version, 'versions': sorted({*paper['versions'], version}),
+                       'fulltext_links': [url], 'sources': [*paper['sources'], receipt]}
+            save_official_pdf(store, updated, request, url, data)
+            return updated
+    if failure:
+        raise failure
+    return paper
 
 
 def acquired_pmc_pdf_url(paper):
@@ -395,6 +453,9 @@ def official_fulltext(store, paper, request, *, transport=None, cached_only=Fals
         url = acquired_proceedings_pdf_url(paper)
     elif re.fullmatch(r'pmc-pdf-sha256:[0-9a-f]{64}', version or ''):
         url = acquired_pmc_pdf_url(paper)
+    elif re.fullmatch(r'open-pdf-sha256:[0-9a-f]{64}', version or ''):
+        from .openalex_pdf import verified_open_pdf_url
+        url = verified_open_pdf_url(paper)
     else:
         return None
     if not url or url not in paper.get('fulltext_links', []):
@@ -422,6 +483,9 @@ def official_fulltext(store, paper, request, *, transport=None, cached_only=Fals
         data, _ = download_proceedings_pdf(url, transport=transport)
     elif version.startswith('pmc-pdf-sha256:'):
         data = download_official_pdf(url, transport=transport, max_bytes=PMC_PDF_MAX_BYTES)
+    elif version.startswith('open-pdf-sha256:'):
+        from .openalex_pdf import OPEN_PDF_MAX_BYTES
+        data = download_official_pdf(url, transport=transport, max_bytes=OPEN_PDF_MAX_BYTES)
     else:
         data = download_official_pdf(url, transport=transport)
     if ACQUIRED_PDF.fullmatch(version) and sha256(data).hexdigest() != version.split(':', 1)[1]:

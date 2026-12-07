@@ -63,7 +63,7 @@ def workspace_daily_state(store, owner, profile, projects):
                    json_extract(job.body,'$.created_at'), json_extract(job.body,'$.status'),
                    json_extract(job.body,'$.reason'), json_extract(job.body,'$.snapshot.auto_email'),
                    json_extract(job.body,'$.event_id'), json_extract(mail.body,'$.status'),
-                   json_extract(mail.body,'$.reason')
+                   json_extract(mail.body,'$.reason'), json_extract(job.body,'$.started_at')
             FROM objects AS job
             LEFT JOIN objects AS mail ON mail.kind='auto_email_delivery' AND mail.id=job.id
             WHERE job.kind='recommendation_job' AND json_extract(job.body,'$.user_id')=?
@@ -71,10 +71,10 @@ def workspace_daily_state(store, owner, profile, projects):
             ORDER BY json_extract(job.body,'$.created_at') DESC, json_extract(job.body,'$.queued_at') DESC
         """, (owner['user_id'],)).fetchall()
     checks, outcomes, deliveries = {}, {}, {}
-    for job_id, project_id, action, stamp, status, reason, auto_email, event, mail, mail_reason in rows:
+    for job_id, project_id, action, stamp, status, reason, auto_email, event, mail, mail_reason, started in rows:
         if project_id not in pending:
             continue
-        job = {'job_id': job_id, 'at': stamp, 'status': status, 'reason': reason}
+        job = {'job_id': job_id, 'at': stamp, 'started_at': started, 'status': status, 'reason': reason, 'event_id': event}
         if action == 'project_understanding':
             checks.setdefault(project_id, job)
         if action != 'progress':

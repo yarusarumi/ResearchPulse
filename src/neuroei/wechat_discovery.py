@@ -10,10 +10,10 @@ import httpx
 
 from .media import related_identifiers
 from .models import now
-from .wechat_accounts import WECHAT_ACCOUNTS
+from .literature_preferences import DEFAULT_WECHAT_ARTICLE_LIMIT
+from .wechat_accounts import WECHAT_ACCOUNTS, WECHAT_FEEDS
 
 MAX_QUERIES = 3
-MAX_FETCHES_PER_ACCOUNT = 5
 _LONG_FIELDS = {'__biz': r'[A-Za-z0-9+/=]{8,64}', 'mid': r'\d{1,16}', 'idx': r'[1-9]\d{0,2}', 'sn': r'[0-9a-f]{32}'}
 _NON_RESEARCH = re.compile(r'^(?:招聘|招生|喜报|祝贺|通知|报名)\s*(?:[|丨｜：:\s]|$)')
 _AUTHOR = re.compile(r'^\s*(?:作者|公众号)\s*[:：]\s*(.+?)\s*$', re.MULTILINE)
@@ -71,6 +71,22 @@ def matches_account(page, name):
                 and _plain(author[1]) == _plain(name))
 
 
+def direct_wechat_page(url):
+    """Use the public article reader and the same publisher checks as provider results."""
+    from .media_sources import fetch_wechat_article
+
+    if canonical_wechat_article(url) != url:
+        return None
+    result = fetch_wechat_article(url)
+    if result['status'] != 'ok':
+        return None
+    article = result['items'][0]
+    author, title = article['author'].strip(), article['title'].strip()
+    if not author or not title:
+        return None
+    return {'title': title, 'content': f'作者：{author}\n# {title}\n\n{article["text"]}'}
+
+
 def _article(page, account, url, queries, request):
     text = page['content']
     title = page['title'].strip()
@@ -101,9 +117,11 @@ def _article(page, account, url, queries, request):
             'scope': 'verified_account_article_link'}
 
 
-def discover_wechat_accounts(request, web, *, accounts=WECHAT_ACCOUNTS, should_stop=None):
+def discover_wechat_accounts(request, web, *, accounts=WECHAT_ACCOUNTS, should_stop=None, direct_fetch=None,
+                            article_limit=DEFAULT_WECHAT_ARTICLE_LIMIT):
     """One job-owned provider client, bounded Search/Fetch, no copied article bodies."""
     from .discovery_web import WebBudgetExceeded
+    from .wechat_feed import read_wechat_feed
 
     queries = list(dict.fromkeys(q.strip() for q in request['queries'] if q.strip()))[:MAX_QUERIES]
     if not queries:
@@ -111,8 +129,32 @@ def discover_wechat_accounts(request, web, *, accounts=WECHAT_ACCOUNTS, should_s
     runs, articles, seen = [], [], {}
     day = datetime.fromisoformat(request['as_of']).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
     for account in accounts:
-        links, requests, errors, accepted, pending = {}, [], [], [], []
-        for query in queries:
+        if should_stop and should_stop():
+            return runs, articles
+        links, requests, errors, accepted, pending, blocked = {}, [], [], [], [], []
+        if (name := account['name']) in WECHAT_FEEDS:
+            attempt = {'operation': 'feed', 'provider': 'Wechat2RSS'}
+            requests.append(attempt)
+            try:
+                pages = read_wechat_feed(name)
+                matched = [article for url, page in pages.items()
+                           if (article := _article(page, account, url, queries, request))]
+                attempt.update(outcome='verified' if matched else 'no_match', body_count=len(pages))
+            except (httpx.HTTPError, ValueError) as exc:
+                matched = []
+                attempt.update(outcome='failed', error=type(exc).__name__)
+                errors.append('wechat_feed_failed')
+            if matched:
+                matched.sort(key=lambda row: (row['in_daily_window'] is True, len(row['matched_queries'])),
+                             reverse=True)
+                articles.extend({**article, 'discovery_origin': 'wechat2rss', 'scope': 'public_wechat_feed'}
+                                for article in matched[:article_limit])
+                runs.append({'source': 'wechat:'+name, 'query': {'terms': queries}, 'since': None, 'until': day,
+                    'status': 'partial', 'count': min(len(matched), article_limit), 'error': None,
+                    'truncated': len(matched) > article_limit, 'coverage_complete': False,
+                    'fetched_at': now(), 'effective_requests': requests})
+                continue
+        for query in queries if web else []:
             if should_stop and should_stop():
                 return runs, articles
             literal = _plain(query)
@@ -124,17 +166,24 @@ def discover_wechat_accounts(request, web, *, accounts=WECHAT_ACCOUNTS, should_s
                     title = lead.get('title', '')
                     url = canonical_wechat_article(lead['url'])
                     if url and not _NON_RESEARCH.match(title):
-                        links.setdefault(url, set()).update(_relevance(title, queries))
+                        match = links.setdefault(url, {'title': title, 'terms': set()})
+                        match['terms'].update(_relevance(title, queries))
             except (httpx.HTTPError, ValueError, WebBudgetExceeded, RecursionError) as exc:
                 errors.append(type(exc).__name__)
+                if isinstance(exc, httpx.TimeoutException):
+                    break
         # Public share links can be readable when the older query-string form returns a verification screen.
-        ordered = sorted(links, key=lambda url: (-len(links[url]), '/s?' in url))
+        ordered = sorted(links, key=lambda url: (-len(links[url]['terms']), '/s?' in url))
         # This is a declared source catalogue link, read afresh and checked against the current questions.
         known = canonical_wechat_article(account.get('wechat_example_url', '') or account.get('identifier', '')
                                          or (account.get('verification') or {}).get('url', ''))
-        if known and known not in links:
-            ordered.insert(0, known)
-        for url in ordered[:MAX_FETCHES_PER_ACCOUNT]:
+        if known:
+            ordered = [known, *(url for url in ordered if url != known)]
+        if not web:
+            errors.append('wechat_provider_not_configured')
+        provider_timed_out = False
+        publisher_verified = False
+        for url in ordered[:article_limit]:
             if should_stop and should_stop():
                 articles.extend(accepted)
                 return runs, articles
@@ -144,7 +193,16 @@ def discover_wechat_accounts(request, web, *, accounts=WECHAT_ACCOUNTS, should_s
             try:
                 if url not in seen:
                     try:
-                        seen[url] = web.fetch_wechat_article(url)
+                        page = direct_fetch(url) if direct_fetch else None
+                        if page and matches_account(page, account['name']):
+                            seen[url] = page
+                            attempt['transport'] = 'direct'
+                        elif web and not provider_timed_out:
+                            attempt['transport'] = 'provider'
+                            seen[url] = web.fetch_wechat_article(url)
+                        else:
+                            attempt['outcome'] = 'original_unavailable'
+                            continue
                     except (httpx.HTTPError, ValueError, WebBudgetExceeded, RecursionError) as exc:
                         seen[url] = exc
                 if isinstance(seen[url], Exception):
@@ -153,7 +211,11 @@ def discover_wechat_accounts(request, web, *, accounts=WECHAT_ACCOUNTS, should_s
                 if page['title'].strip() == '微信公众平台' and '环境异常' in page['content'][:180]:
                     attempt['outcome'] = 'access_challenge'
                     errors.append('wechat_access_challenge')
+                    title = links.get(url, {}).get('title') or account.get('wechat_example_title', '')
+                    if title and _relevance(title, queries):
+                        blocked.append({'url': url, 'title': title[:300]})
                     continue
+                publisher_verified |= matches_account(page, account['name'])
                 article = _article(page, account, url, queries, request)
                 attempt['outcome'] = 'verified' if article else 'unverified_or_unrelated'
                 if article:
@@ -167,12 +229,16 @@ def discover_wechat_accounts(request, web, *, accounts=WECHAT_ACCOUNTS, should_s
             except (httpx.HTTPError, ValueError, WebBudgetExceeded, RecursionError) as exc:
                 attempt['outcome'] = 'failed'
                 errors.append(type(exc).__name__)
+                if isinstance(exc, httpx.TimeoutException):
+                    provider_timed_out = True
                 if isinstance(exc, httpx.HTTPStatusError):
                     attempt['http_status'] = exc.response.status_code
+        if ordered and not publisher_verified and not errors:
+            errors.append('wechat_article_unverified')
         articles.extend(accepted)
         runs.append({'source': 'wechat:'+account['name'], 'query': {'terms': queries}, 'since': None, 'until': day,
             'status': 'partial' if accepted or not errors else 'failed', 'count': len(accepted),
-            'truncated': len(ordered) > MAX_FETCHES_PER_ACCOUNT or len(request['queries']) > MAX_QUERIES,
+            'truncated': len(ordered) > article_limit or len(request['queries']) > MAX_QUERIES,
             'error': ';'.join(dict.fromkeys(errors)) or None, 'fetched_at': now(), 'coverage_complete': False,
-            'effective_requests': requests, 'search_lanes': pending})
+            'effective_requests': requests, 'search_lanes': pending, 'blocked_articles': blocked[:2]})
     return runs, articles

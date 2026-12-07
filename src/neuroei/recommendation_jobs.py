@@ -78,7 +78,7 @@ def legacy_feishu_daily(snapshot):
 def member_job(job):
     private = {'understanding_model_config', 'understanding_policy', 'retry_call_limit', 'feishu_daily_policy',
                'feishu_grant_id', 'scheduled_project_daily'}
-    internal = {'checkpoint', 'understanding_run_id', 'understanding_phase', 'automatic_followup'}
+    internal = {'checkpoint', 'understanding_run_id', 'understanding_phase', 'automatic_followup', 'resume_event_id'}
     public = {**{key: value for key, value in job.items() if key not in internal},
               'snapshot': {key: value for key, value in job['snapshot'].items() if key not in private}}
     snapshot = job['snapshot']
@@ -643,6 +643,11 @@ def process_one(store, *, execute):
     if not claimed:
         return None
     if not automatic_project_enabled(store, job):
+        if event_id := job.get('resume_event_id'):
+            event = store.get('recommendation_event', event_id)
+            if event['status'] == 'processing':
+                event.update(status='skipped', reason='automation_disabled')
+                store.put('recommendation_event', event_id, event)
         return persist_job(store, {**job, 'status': 'skipped', 'reason': 'automation_disabled', 'ended_at': now()})
     account = None
     auto_requests = []
@@ -718,7 +723,7 @@ def process_one(store, *, execute):
 
 
 def reconcile_interrupted(store):
-    """Restore committed outcomes and finish queued handoffs after acquiring the worker lock."""
+    """Restore committed outcomes or requeue interrupted project recommendations under the worker lock."""
     for job in store.list('recommendation_job'):
         if job['status'] == 'canceled' and job.get('started_at') and not job.get('ended_at'):
             persist_job(store, {**job, 'ended_at': now()})
@@ -735,14 +740,22 @@ def reconcile_interrupted(store):
             raise PermissionError('Job checkpoint owner mismatch')
         if event and event['status'] != 'processing':
             job.update(status=event['status'], reason=event['reason'])
-            if job['snapshot'].get('auto_email'):
+            if job['snapshot'].get('auto_email') and event['reason'] != 'automation_disabled':
                 job['automatic_followup'] = {'email': True}
+        elif job['action'] == 'progress':
+            job.update(status='queued', reason=None, started_at=None)
+            job.pop('checkpoint', None)
+            if event:
+                job['resume_event_id'] = event['event_id']
+            persist_job(store, job)
+            store.audit(job['job_id'], {'event': 'interrupted_job_reconciled', 'status': job['status']})
+            continue
         else:
             job.update(status='failed', reason='interrupted')
             if event:
                 event.update(status='failed', reason='interrupted')
                 store.put('recommendation_event', event['event_id'], event)
         job['ended_at'] = now()
-        store.put('recommendation_job', job['job_id'], job)
+        persist_job(store, job)
         store.audit(job['job_id'], {'event': 'interrupted_job_reconciled', 'status': job['status']})
         _automatic_followup(store, job)

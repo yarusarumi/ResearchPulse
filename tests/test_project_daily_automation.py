@@ -1,9 +1,12 @@
 """Exercise the 05:00 daily chain with an isolated store and no external services."""
+import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
+from pathlib import Path
 from smtplib import SMTPAuthenticationError, SMTPServerDisconnected
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
@@ -12,7 +15,7 @@ from neuroei import recommendation_jobs as jobs
 from neuroei.project_understanding import JournalBatch, identity
 from neuroei.recommendation_handoff import dispatch_reviewed
 from neuroei.recommendation_pipeline import progress
-from neuroei.recommendation_worker import execute_understanding, execution
+from neuroei.recommendation_worker import execute_understanding, execution, run_loop
 from neuroei.research_workspace import create_project, update_project_automation
 from neuroei.store import Store
 from test_recommendation_events import empty, request
@@ -236,6 +239,9 @@ def test_interrupted_background_job_can_be_requeued(workspace, reason):
 def test_desktop_status_uses_scheduled_run_and_project_start_date(workspace, tmp_path, monkeypatch):
     store, account, pid = workspace
     scheduled = schedule(store, email=False)
+    started_at = '2026-11-20T08:36:00+08:00'
+    saved_job = store.get('recommendation_job', scheduled['job_id'])
+    store.put('recommendation_job', scheduled['job_id'], {**saved_job, 'started_at': started_at})
     jobs.enqueue(store, account, {'action': 'project_understanding', 'project_id': pid, 'analysis_mode': 'daily'},
                  as_of='2026-11-20T08:00:00+08:00')
     monkeypatch.setattr(desktop_daily, '_windows_task', lambda *args: {
@@ -246,6 +252,7 @@ def test_desktop_status_uses_scheduled_run_and_project_start_date(workspace, tmp
     status = project['desktop_daily']
     assert status['next_check_at'] == '2026-11-21T05:00:00+08:00'
     assert status['last_check']['job_id'] == scheduled['job_id']
+    assert status['last_check']['started_at'] == started_at
     assert status['email'] is None
 
 
@@ -283,6 +290,7 @@ def test_desktop_retries_failed_delivery_using_the_saved_event(workspace, tmp_pa
     status = project['desktop_daily']
     assert status['last_check']['job_id'] == parent['job_id']
     assert status['recommendation']['job_id'] == job_id
+    assert status['recommendation']['event_id'] == job['event_id']
     assert status['email']['can_retry'] and 'email' not in status['email']
 
     retry = project_daily_email.retry_desktop_report
@@ -416,6 +424,99 @@ def test_restart_finishes_durable_daily_followup(workspace, mailbox, monkeypatch
         child, = [job for job in store.list('recommendation_job') if job['action'] == 'progress']
         assert child['snapshot']['review_question_ids'] == ['q1', 'q2']
         jobs.process_one(store, execute=lambda job, owner: saved_event(store, job, owner))
+    assert len(mailbox) == 1
+
+
+@pytest.mark.parametrize('interrupt_at', ['sorting', 'reading', 'cancel_after_restart', 'opt_out'])
+def test_restart_resumes_saved_daily_recommendation(workspace, mailbox, monkeypatch, interrupt_at):
+    store, owner, pid = workspace
+    schedule(store)
+    payload = delivery(store, owner, pid)
+    jobs.process_one(store, execute=lambda job, account: {
+        'event_id': None, 'user_id': account['user_id'], 'status': 'completed',
+        'reason': 'awaiting_review', '_auto_review_requests': [payload['request_id']]})
+    queued, = [job for job in store.list('recommendation_job') if job['action'] == 'progress']
+
+    paper = json.loads(Path('examples/discovery/output.json').read_text(encoding='utf-8'))['candidates'][0]
+    candidates = [paper, {**paper, 'paper_id': 'doi:another'}]
+    paper_ids = [row['paper_id'] for row in candidates]
+    fixture = json.loads(Path('tests/fixtures/contracts_v1/AnalysisResult.json').read_text(encoding='utf-8'))
+    searches, readings = [], []
+    interrupted = False
+
+    def discover(request, _sources, *, on_progress, **settings):
+        nonlocal interrupted
+        searches.append([row['id'] for row in request['research_questions']])
+        on_progress('ranking', candidates=len(candidates))
+        if interrupt_at == 'sorting' and not interrupted:
+            interrupted = True
+            raise SystemExit('interrupted during sorting')
+        result = empty(request)
+        result.update(candidates=candidates,
+            recommendations=[{'paper_id': pid, 'question_ids': ['q1'], 'basis': 'abstract',
+                               'reason': 'Uses a comparable method', 'ranking_basis': {},
+                               'source_refs': {'q1': request['research_questions'][0]['source_refs']}}
+                             for pid in paper_ids])
+        return SimpleNamespace(model_dump=lambda **_: result)
+
+    def read(paper, request):
+        nonlocal interrupted
+        readings.append(paper['paper_id'])
+        if interrupt_at != 'sorting' and paper['paper_id'] == paper_ids[1] and not interrupted:
+            interrupted = True
+            raise SystemExit('interrupted after the first paper was saved')
+        quote = 'A comparable method uses paired observations.'
+        version = {key: paper[key] for key in ('paper_id', 'paper_version')}
+        return {**fixture, **version, 'request_id': request['request_id'], 'user_id': request['user_id'],
+                'status': 'completed', 'reading_scope': {'documents': ['paper']},
+                'claims': [{'claim_id': 'c1', 'text': quote, 'supports': [{'evidence_id': 'e1', 'quote': quote}]}],
+                'evidence': [{**version, 'evidence_id': 'e1', 'document_id': 'paper',
+                              'block_id': 'paragraph:1', 'text': quote}]}
+
+    monkeypatch.setattr('neuroei.recommendation_worker.discover', discover)
+
+    def run_worker():
+        with closing(Store(store.root)) as reopened:
+            sources = SimpleNamespace(close=lambda: None)
+            execute = execution(reopened, sources=sources, ranker_factory=lambda *_: None, analyze=read)
+            run_loop(reopened, sources, execute, once=True)
+
+    with pytest.raises(SystemExit, match='interrupted'):
+        run_worker()
+    stopped = store.get('recommendation_job', queued['job_id'])
+    saved = store.get('recommendation_event', stopped['event_id'])
+    assert stopped['status'] == saved['status'] == 'processing'
+    assert not mailbox
+    if interrupt_at == 'cancel_after_restart':
+        jobs.reconcile_interrupted(store)
+        jobs.cancel(store, owner, queued['job_id'])
+        run_worker()
+        assert store.get('recommendation_job', queued['job_id'])['status'] == 'canceled'
+        assert not mailbox and readings == paper_ids
+        return
+    if interrupt_at == 'opt_out':
+        jobs.reconcile_interrupted(store)
+        update_project_automation(store, owner, {'project_id': pid, 'enabled': False})
+        run_worker()
+        assert store.get('recommendation_job', queued['job_id'])['status'] == 'skipped'
+        assert store.get('recommendation_event', saved['event_id'])['reason'] == 'automation_disabled'
+        assert not mailbox and readings == paper_ids
+        return
+
+    run_worker()
+    done = store.get('recommendation_job', queued['job_id'])
+    event, = store.list('recommendation_event')
+    assert done['status'] == 'completed' and done['event_id'] == saved['event_id'] == event['event_id']
+    assert [row['paper_id'] for row in event['analyses']] == paper_ids
+    if interrupt_at == 'reading':
+        assert searches == [['q1', 'q2']]
+        assert readings == [paper_ids[0], paper_ids[1], paper_ids[1]]
+        assert event['analyses'][0] == saved['analyses'][0]
+    else:
+        assert searches == [['q1', 'q2'], ['q1', 'q2']]
+        assert readings == paper_ids
+    assert len(mailbox) == 1 and '推荐 2 篇 · 2 篇有深读结果' in mailbox[0][2]
+    run_worker()
     assert len(mailbox) == 1
 
 

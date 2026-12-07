@@ -1,5 +1,10 @@
 """Curated public WeChat accounts and independently verified research links."""
 
+WECHAT_FEEDS = {
+    '机器之心': ('51e92aad2728acdd1fda7314be32b16639353001', 'MzA3MzI4MjgzMw=='),
+    'PaperWeekly': ('3be891c2f4e526629ab055a297cc2cd6c1f0a563', 'MzIwMTc4ODE0Mw=='),
+}
+
 WECHAT_ACCOUNTS = (
     {
         'name': '脑科学与智能技术卓越创新中心',

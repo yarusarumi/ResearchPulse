@@ -116,7 +116,8 @@ def test_preferences_are_frozen_per_job_and_apply_to_reviewed_event(tmp_path, mo
                   'request_id': wire['request_id'], 'request': wire, 'source_refs': {}, 'trigger_details': {}})
         preferences.update(store, user, {'max_recommendations': 9})
         preferences.update(store, user, {'kind': 'journal', 'name': 'Journal One', 'identifier': '1234-5679'})
-        assert preferences.load(store, 'another-user') == {'max_recommendations': 5, 'sources': []}
+        assert preferences.load(store, 'another-user') == {
+            'max_recommendations': 5, 'wechat_article_limit': 5, 'sources': []}
         saved = enqueue(store, owner, {'action': 'progress', 'request_id': wire['request_id']})
         preferences.update(store, user, {'max_recommendations': 2})
         observed = []
@@ -207,6 +208,33 @@ def test_custom_wechat_checks_publisher_and_passes_paper_leads(tmp_path):
     assert runs[0]['source'] == 'wechat:Fixture Lab' and articles[0]['identifiers']
 
 
+def test_wechat_uses_declared_public_link_and_stops_fetching_via_timed_out_provider():
+    import httpx
+
+    known = 'https://mp.weixin.qq.com/s/Fixture012345'
+    account = {'name': 'Fixture Lab', 'identifier': known}
+    attempted = []
+
+    class Web:
+        def search(self, query, count):
+            return {'results': [{'title': 'robot control', 'url': f'https://mp.weixin.qq.com/s/Fixture{i:06d}'}
+                                for i in range(3)]}
+
+        def fetch_wechat_article(self, url):
+            attempted.append(url)
+            raise httpx.ReadTimeout('provider timed out')
+
+    def public_page(url):
+        if url == known:
+            return {'title': 'robot control', 'content': '作者：Fixture Lab\n# robot control\ntext'}
+
+    wire = {**request(), 'queries': ['robot control']}
+    runs, articles = discover_wechat_accounts(wire, Web(), accounts=[account], direct_fetch=public_page)
+    assert articles[0]['url'] == known
+    assert len(attempted) == 1 and attempted[0] != known
+    assert runs[0]['error'] == 'ReadTimeout'
+
+
 def test_add_requires_a_live_sample_and_existing_sources_can_be_rechecked(tmp_path, monkeypatch):
     public = {'DOI': '10.1234/example', 'title': ['Verified source sample'], 'type': 'journal-article',
               'container-title': ['Verified Journal'], 'ISSN': ['1234-5679'], 'author': [{'family': 'Example'}]}
@@ -232,3 +260,17 @@ def test_add_requires_a_live_sample_and_existing_sources_can_be_rechecked(tmp_pa
         preferences.update(store, 'owner', {'remove_source_id': source['id']})
         saved, = preferences.update(store, 'owner', payload, verify=verify_source)['sources']
         assert saved['verification']['title'] == 'Verified source sample'
+def test_wechat_article_limit_keeps_its_own_setting_and_feeds_are_opt_in(tmp_path):
+    from contextlib import closing
+    from neuroei.literature_preferences import load, scoped_preferences, update
+    from neuroei.store import Store
+
+    with closing(Store(tmp_path)) as store:
+        store.put('literature_preferences', 'reader', {'max_recommendations': 4, 'sources': []})
+        assert load(store, 'reader')['wechat_article_limit'] == 5
+        saved = update(store, 'reader', {'wechat_article_limit': 12})
+        assert (saved['max_recommendations'], saved['wechat_article_limit']) == (4, 12)
+        prefs = scoped_preferences(store, 'reader', 'direction', 'existing', default_wechat=True)
+        feeds = {row['name']: row['enabled'] for row in prefs['builtins'] if row.get('fulltext_feed')}
+        assert feeds == {'机器之心': False, 'PaperWeekly': False}
+        assert prefs['wechat_article_limit'] == 12

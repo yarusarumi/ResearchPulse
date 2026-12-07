@@ -9,22 +9,25 @@ from .models import now
 from .reading_evidence_gaps import evidence_gaps, reading_unanswered_notes
 
 TZ = ZoneInfo("Asia/Shanghai")
-STATUS = {"completed": "已完成", "partial": "部分完成", "skipped": "已跳过",
+STATUS = {"completed": "已完成", "partial": "请查看本次运行说明", "skipped": "已跳过",
           "failed": "失败", "unavailable": "全文不可用", "canceled": "已停止"}
 REASONS = {
     "no_update": "昨天没有新增或更新的日报，已跳过检索和深读。",
     "no_results": "已分析日报，本次检索没有找到符合条件的论文。",
-    "discovery_incomplete": "部分检索来源或筛选证据未通过核验。以下是已保留的结果。",
-    "analysis_incomplete": "部分推荐论文的全文或深读证据不足。以下是已保留的结果。",
+    "discovery_incomplete": "可在研究台查看本次检索范围与来源状态。",
     "source_failed": "本次未能读取日报，请在研究台检查飞书授权和文件夹权限。",
     "upstream_failed": "日报分析未完成，详情见研究台。",
     "context_too_large": "项目资料超出本次处理范围，未能完成日报分析。",
     "budget_exhausted": "本次处理预算已用完，已保存的内容见下方或研究台。",
     "paper_version_unresolved": "尚未核实全文版本，暂无法深读。",
+    "analysis_failed": "本次未能生成该篇的深读结果。",
+    "canceled": "本次任务已停止。",
     "canceled_by_user": "本次任务已停止。",
     "insufficient_cited_papers": "可引用的论文少于两篇，本次未进行跨论文综合。",
     "no_question_with_multiple_cited_papers": "没有同一问题得到多篇论文的引用支持，本次未进行跨论文综合。",
-    "synthesis_failed": "跨论文综合未完成，单篇深读结果已保留。",
+    "synthesis_failed": "本次未能生成跨论文综合。已有单篇结果见上文。",
+    "model_budget_unavailable": "本次剩余模型用量不足，未生成跨论文综合。",
+    "input_budget": "本次综合所需资料超出处理范围。",
 }
 CLAIM_KINDS = {"paper_conclusion": "论文结论", "author_interpretation": "作者解释",
                "inference": "基于证据的推断"}
@@ -34,6 +37,7 @@ CONDITIONS = {"applicability": "适用范围", "comparator": "对照", "dataset"
 SYNTHESIS_KINDS = {"transferable_method": "可借用的方法", "comparison": "论文之间的差异",
                    "open_question": "仍待核实", "experiment_proposal": "建议补测"}
 VISUAL_KINDS = {"figure": "图", "table": "表", "formula": "公式", "scan_page": "扫描页"}
+RECOMMENDATION_BASES = {"title": "论文标题", "abstract": "论文摘要", "fulltext": "论文正文选段"}
 
 
 def _public_url(links):
@@ -58,9 +62,11 @@ def _reading_lines(analysis, paper, numbers, paper_number, question_ids=()):
     evidence = {row["evidence_id"]: row for row in analysis.get("evidence", [])}
     labels = {cid: f"{paper_number}.{i}" for i, cid in enumerate(claims, 1)}
     fulltext = _public_url(paper.get("fulltext_links") or [])
-    lines = [f"深读状态：{STATUS.get(analysis.get('status'), '状态未知')}"]
-    if not claims:
-        lines.append("本次尚无通过证据校验的深读结论。")
+    if claims:
+        lines = [f"有 {len(claims)} 条结论可查原文。"]
+    else:
+        lines = [{"unavailable": "全文暂不可用。", "failed": "本次深读失败。"}.get(
+            analysis.get("status"), "本次暂无可引用的结论。")]
     shown = set()
     sections = [("论文研究的问题", analysis.get("problem", [])),
                 ("研究方法", analysis.get("methods", [])),
@@ -127,7 +133,7 @@ def _reading_lines(analysis, paper, numbers, paper_number, question_ids=()):
                     lines.append(f"  {question} · {observation}" if question else f"  {observation}")
             lines.extend(f"  {note}" for note in [*details.get("legend", []), *details.get("gaps", [])])
     if classified := evidence_gaps(analysis, question_ids):
-        lines.extend(["", "证据缺口"])
+        lines.extend(["", "原文覆盖与限制"])
         for gap in classified:
             if gap["kind"] == "fulltext_unavailable":
                 lines.append("- 全文暂不可用，当前无法核对方法和实验。")
@@ -154,11 +160,11 @@ def _reading_lines(analysis, paper, numbers, paper_number, question_ids=()):
     if review == "model_checked_not_human_verified":
         gaps.append("已完成模型语义复核，引用前请核对原文。")
     elif any(note.split(";", 1)[0] in ("semantic_review_pending", "semantic_review_unavailable") for note in warnings):
-        gaps.append("语义核验仍有缺口，引用前请核对原文。")
+        gaps.append("结论与原文的一致性仍待复核，引用前请核对原文。")
     if any(note.startswith("Figures/formulas not semantically verified") for note in warnings):
         gaps.append("图表和公式尚未经过语义核验。")
     if gaps:
-        lines.extend(["", "未解决的问题与阅读缺口", *(f"- {note}" for note in gaps)])
+        lines.extend(["", "阅读与核对说明", *(f"- {note}" for note in gaps)])
     return lines, labels
 
 
@@ -172,8 +178,8 @@ def _body(project, event, job, origin):
     discovery = event.get("discovery") or {}
     papers = {paper["paper_id"]: paper for paper in discovery.get("candidates", [])}
     recommendations = discovery.get("recommendations") or []
-    analyses = {(analysis["paper_id"], analysis.get("paper_version")): analysis
-                for analysis in event.get("analyses") or []}
+    analyses = {analysis["paper_id"]: analysis for analysis in event.get("analyses") or []
+                if analysis.get("paper_version") == papers.get(analysis["paper_id"], {}).get("paper_version")}
     errors = {error["paper_id"]: error.get("reason") for error in event.get("errors", [])}
     lines = [
         "ResearchPulse 自动日报 · 研究问题与论文深读",
@@ -187,9 +193,25 @@ def _body(project, event, job, origin):
         lines.append(FALLBACK_NOTICE)
     if journal_day:
         lines.append(f"日报范围：{datetime.fromisoformat(journal_day).astimezone(TZ).date().isoformat()}（北京时间）")
-    lines.append(f"本次状态：{STATUS.get(event.get('status'), '状态未知')}")
-    if reason := REASONS.get(event.get("reason")):
-        lines.append(reason)
+    event_reason = event.get("reason")
+    if recommendations and event.get("status") in ("completed", "partial"):
+        reading_count = sum(bool(analyses.get(item["paper_id"], {}).get("claims")) for item in recommendations)
+        summary = f"推荐 {len(recommendations)} 篇"
+        if reading_count:
+            summary += f" · {reading_count} 篇有深读结果"
+        lines.append(summary)
+        source_gaps = {run.get("source") for run in discovery.get("source_runs", [])
+                       if run.get("status") == "failed" or run.get("blocked_articles") or (
+                           run.get("error") and not (run.get("source") == "crossref" and
+                                                    run["error"].startswith("出版社登记元数据")))}
+        if source_gaps:
+            lines.append(f"有 {len(source_gaps)} 个来源未能完整读取，详情见研究台。")
+        if event_reason != "discovery_incomplete" and (reason := REASONS.get(event_reason)):
+            lines.append(reason)
+    else:
+        lines.append(f"本次状态：{STATUS.get(event.get('status'), '状态未知')}")
+        if reason := REASONS.get(event_reason):
+            lines.append(reason)
     if questions:
         lines.extend(["", "一、研究问题"])
         for i, question in enumerate(questions, 1):
@@ -208,7 +230,11 @@ def _body(project, event, job, origin):
                 lines.append(f"作者：{author}")
             if related := _questions(item.get("question_ids", []), numbers):
                 lines.append(f"对应研究问题：{related}")
-            lines.append(f"推荐理由：{item['reason']}")
+            if basis := RECOMMENDATION_BASES.get(item.get("basis")):
+                lines.append(f"初选依据：{basis}")
+            reason = (item["reason"].removeprefix("基于原摘要；").removesuffix("；未读全文。")
+                      .removesuffix("未读全文，不推断方法有效性。"))
+            lines.append(f"推荐理由：{reason}")
             if original := _public_url(paper.get("original_links") or paper.get("fulltext_links") or []):
                 lines.append(f"论文原文：{original}")
             for proof in item.get("matched_evidence", []):
@@ -219,7 +245,7 @@ def _body(project, event, job, origin):
                     if (url in (paper.get("fulltext_links") or []) and proof.get("paper_version") == version
                             and (link := _public_url([url]))):
                         lines.append(f"正文定位：{link.split('#', 1)[0]}#page={page}")
-            if analysis := analyses.get((paper_id, version)):
+            if analysis := analyses.get(paper_id):
                 section, labels = _reading_lines(analysis, paper, numbers, i, item.get('question_ids', ()))
                 lines.extend(section)
                 claim_labels[paper_id] = labels
@@ -231,6 +257,8 @@ def _body(project, event, job, origin):
     synthesis = event.get("synthesis") or {}
     if insights := synthesis.get("insights"):
         lines.extend(["", "三、跨论文综合"])
+        if synthesis.get("status") == "partial":
+            lines.append(f"有 {len(insights)} 条综合结果可查论文依据。")
         for insight in insights:
             label = SYNTHESIS_KINDS.get(insight.get("category"), "综合结论")
             question = _questions([insight.get("question_id")], numbers)
@@ -241,6 +269,8 @@ def _body(project, event, job, origin):
                 lines.append("  参考结论：" + "、".join(filter(None, refs)))
     elif recommendations and synthesis.get("status") == "failed":
         lines.extend(["", "三、跨论文综合", REASONS["synthesis_failed"]])
+    elif recommendations and synthesis.get("status") == "no_result":
+        lines.extend(["", "三、跨论文综合", "本次没有通过原文核对的跨论文结论。"])
     elif recommendations and (reason := REASONS.get(synthesis.get("reason"))):
         lines.extend(["", "三、跨论文综合", reason])
     if questions and not recommendations and event.get("reason") != "no_results":

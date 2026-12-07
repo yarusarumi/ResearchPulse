@@ -610,6 +610,10 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                 self.reply(403, {'error': 'Use this server address'})
                 return
             parsed = urlsplit(self.path)
+            if parsed.path == '/favicon.ico':
+                self.send_response(204)
+                self.end_headers()
+                return
             query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
             account = self.account()
             try:

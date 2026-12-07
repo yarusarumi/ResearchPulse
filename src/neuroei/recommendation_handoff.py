@@ -90,7 +90,8 @@ def receive_pending(store, *, user_id, project_id, projects):
 
 
 def dispatch_reviewed(store, request_id, *, user_id, projects, discover, analyze=None, question_ids=None,
-                      should_stop=None, synthesize=None, automatic=False, max_recommendations=None):
+                      should_stop=None, synthesize=None, automatic=False, max_recommendations=None, on_progress=None,
+                      resume_event_id=None):
     """Explicit content approval; authorization precedes all external callbacks."""
     from .recommendation_events import run_event
 
@@ -107,7 +108,7 @@ def dispatch_reviewed(store, request_id, *, user_id, projects, discover, analyze
         refs = {key: value for key, value in refs.items() if key in used}
     result = run_event(store, request, user_id=user_id, projects=projects,
                        discover=discover, analyze=analyze, should_stop=should_stop, synthesize=synthesize,
-                       automatic=automatic,
+                       automatic=automatic, on_progress=on_progress, resume_event_id=resume_event_id,
                        basis={'source_refs': refs, 'trigger_details': saved['trigger_details']})
     store.put('recommendation_delivery', request_id, {**saved, 'status': 'dispatched',
                                                     'event_id': result['event_id']})

@@ -25,6 +25,7 @@ class DiscoverySources(Sources):
         self.max_pages = max_pages
         self.concept_categories = tuple(concept_categories)
         self.rate_limited_until = {}
+        self.request_log = []
         self.policy = {'adapter': 'discovery-sources-v4-concept-phrases', 'page_size': max_results, 'max_pages': max_pages,
                        'concept_categories': self.concept_categories}
         self.configure_official_plan(official_plan)

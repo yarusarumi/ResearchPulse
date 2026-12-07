@@ -57,6 +57,9 @@ def verified_pdf_url(paper):
         url = acquired_proceedings_pdf_url(wire)
     elif re.fullmatch(r'pmc-pdf-sha256:[0-9a-f]{64}', version):
         url = acquired_pmc_pdf_url(wire)
+    elif re.fullmatch(r'open-pdf-sha256:[0-9a-f]{64}', version):
+        from .openalex_pdf import verified_open_pdf_url
+        url = verified_open_pdf_url(wire)
     else:
         return None
     return url if url in paper.fulltext_links else None

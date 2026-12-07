@@ -205,6 +205,7 @@ def test_each_paper_reads_only_associated_questions_before_and_after_recovery(tm
         'basis': 'title', 'ranking_basis': {}, 'source_refs': {qid: [qid + ':note'] for qid in qids}}
         for pid, qids in associated.items()]
     calls = []
+    milestones = []
 
     def reading(paper, scoped_request):
         scoped = RecommendationRequest.model_validate(scoped_request)
@@ -218,15 +219,18 @@ def test_each_paper_reads_only_associated_questions_before_and_after_recovery(tm
                 'reading_scope': {'documents': ['offline-fixture']}}
 
     def initial(paper, scoped_request):
+        assert milestones[-1] == ('reading', {'done': len(calls), 'total': 2})
         out = reading(paper, scoped_request)
         if paper['paper_id'] == other['paper_id']:
             out['relevance_to_questions'] = {'q1': []}
         return out
 
-    first = run_event(store, req, user_id=req['user_id'], projects=['demo'], discover=lambda _: result, analyze=initial)
+    first = run_event(store, req, user_id=req['user_id'], projects=['demo'], discover=lambda _: result, analyze=initial,
+                      on_progress=lambda stage, **counts: milestones.append((stage, counts)))
     assert ([q['id'] for q in first['input']['research_questions']], first['input']['queries']) == (ids, req['queries'])
     assert [analysis['paper_id'] for analysis in first['analyses']] == [candidate['paper_id']]
     assert first['errors'] == [{'paper_id': other['paper_id'], 'reason': 'analysis_failed'}]
+    assert milestones == [('reading', {'done': done, 'total': 2}) for done in range(3)] + [('finalizing', {})]
     recovered = recover_analysis(store, first['event_id'], user_id=req['user_id'], projects=['demo'], analyze=reading)
     assert calls == [candidate['paper_id'], other['paper_id'], other['paper_id']]
     assert recovered['analyses'][0] == first['analyses'][0]
@@ -363,8 +367,16 @@ def test_zero_claim_stage_failure_keeps_other_readings_history_and_bounded_recov
             assert store.get('recommendation_revision', first['event_id']+':0') == first
             return reading(p, r, failed=not retry_succeeds)
 
-        recovered = recover_analysis(store, first['event_id'], user_id=req['user_id'], projects=['demo'], analyze=retry)
+        def synthesize(r, analyses):
+            assert retry_succeeds
+            assert r == first['input']
+            assert {a['paper_id'] for a in analyses if a['claims']} == {good_before, bad, good_after}
+            return {'status': 'completed', 'insights': []}
+
+        recovered = recover_analysis(store, first['event_id'], user_id=req['user_id'], projects=['demo'], analyze=retry,
+                                     synthesize=synthesize)
         assert retried == [bad]  # Kept claims and unresolved versions must never consume reader calls.
+        assert ('synthesis' in recovered) == retry_succeeds
         assert recovered['input'] == first['input'] and recovered['discovery'] == first['discovery']
         assert recovered['status'] == 'partial' and recovered['errors'] == first['errors']
         after = {a['paper_id']: a for a in recovered['analyses']}
@@ -411,7 +423,8 @@ def test_failed_synthesis_marks_event_partial_and_retains_completed_readings(tmp
     candidate = json.loads(Path('examples/discovery/output.json').read_text(encoding='utf-8'))['candidates'][0]
     discovery['candidates'] = [candidate, {**candidate, 'paper_id': 'doi:another'}]
     discovery['recommendations'] = [
-        {'paper_id': p['paper_id'], 'question_ids': ['q1'], 'reason': 'fixture', 'basis': 'title',
+        {'paper_id': p['paper_id'], 'question_ids': ['q1'], 'reason': '基于原摘要；可用于对照设计；未读全文。',
+         'basis': 'abstract',
          'ranking_basis': {}, 'source_refs': {'q1': req['research_questions'][0]['source_refs']}}
         for p in discovery['candidates']
     ]
@@ -438,6 +451,27 @@ def test_failed_synthesis_marks_event_partial_and_retains_completed_readings(tmp
     assert member_event(previous)['status'] == 'partial'
     assert previous['status'] == 'completed'
     email = _body({'title': 'fixture'}, result, {}, 'https://example.invalid')
-    assert '本次状态：部分完成' in email
-    assert '跨论文综合未完成，单篇深读结果已保留。' in email
+    assert '推荐 2 篇' in email
+    assert '初选依据：论文摘要\n推荐理由：可用于对照设计' in email
+    assert '未读全文' not in email
+    assert '本次未能生成跨论文综合。已有单篇结果见上文。' in email
+    assert '部分完成' not in email
     assert 'provider details' not in email
+
+    discovery = {**result['discovery'], 'source_runs': [
+        {'source': 'arxiv', 'status': 'partial', 'truncated': True, 'error': None},
+    ]}
+    analyses = [{**row, 'status': 'partial', 'claims': [{'claim_id': 'c1', 'text': '已保存的结论'}]}
+                for row in result['analyses']]
+    insight = {'category': 'comparison', 'question_id': 'q1', 'text': '已核对的综合结果',
+               'conditions_and_limits': '测试条件', 'references': []}
+    available = {**result, 'reason': 'discovery_incomplete', 'discovery': discovery, 'analyses': analyses,
+                 'synthesis': {'status': 'partial', 'insights': [insight]}}
+    email = _body({'title': 'fixture'}, available, {}, 'https://example.invalid')
+    assert '推荐 2 篇 · 2 篇有深读结果' in email
+    assert email.count('有 1 条结论可查原文。') == 2
+    assert '有 1 条综合结果可查论文依据。' in email
+    assert '已有单篇结果见上文' not in email
+    assert '未能完整读取' not in email
+    discovery['source_runs'].append({'source': 'pubmed', 'status': 'failed', 'error': 'HTTP 403'})
+    assert '有 1 个来源未能完整读取' in _body({'title': 'fixture'}, available, {}, 'https://example.invalid')

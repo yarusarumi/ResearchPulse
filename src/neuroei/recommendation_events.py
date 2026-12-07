@@ -128,7 +128,7 @@ def resolve_paper_version(store, event, paper, analyze):
 
 
 def run_event(store, payload, *, user_id, projects, directions=(), discover, analyze=None, basis=None,
-              should_stop=None, synthesize=None, automatic=False):
+              should_stop=None, synthesize=None, automatic=False, on_progress=None, resume_event_id=None):
     request = RecommendationRequest.model_validate(payload).model_dump(mode="json")
     authorize(request, user_id, projects, directions)
     key = reviewed_event_id(store, request, automatic=automatic)
@@ -143,9 +143,15 @@ def run_event(store, payload, *, user_id, projects, directions=(), discover, ana
         inserted = db.execute("INSERT OR IGNORE INTO objects VALUES (?,?,?)",
                               ("recommendation_event", key, json.dumps(event))).rowcount
     if not inserted:
-        return store.get("recommendation_event", key)
+        event = store.get("recommendation_event", key)
+        # Only a worker that recovered this exact job under its singleton lock may continue it.
+        if resume_event_id != key or event['status'] != 'processing':
+            return event
+        authorize(event['input'], user_id, projects, directions)
+        if event['input'] != request:
+            raise ValueError('Interrupted recommendation does not match the saved request')
     return _complete_event(store, event, discover=discover, analyze=analyze, should_stop=should_stop,
-                           synthesize=synthesize)
+                           synthesize=synthesize, on_progress=on_progress)
 
 
 def _mark_incomplete_synthesis(event):
@@ -154,10 +160,20 @@ def _mark_incomplete_synthesis(event):
         event.update(status='partial', reason='synthesis_incomplete')
 
 
-def _complete_event(store, event, *, discover, analyze=None, should_stop=None, synthesize=None):
+def _update_synthesis(event, synthesize):
+    try:
+        if summary := synthesize(event['input'], event['analyses']):
+            event['synthesis'] = summary
+    except Exception:  # noqa: BLE001 -- preserve validated results on optional synthesis failure
+        event['synthesis'] = {'status': 'failed', 'reason': 'synthesis_failed', 'insights': []}
+
+
+def _complete_event(store, event, *, discover, analyze=None, should_stop=None, synthesize=None, on_progress=None):
     request, key, user_id = event['input'], event['event_id'], event['user_id']
     try:
-        result = DiscoveryResult.model_validate(discover(request)).model_dump(mode="json")
+        saved_discovery = event.get('discovery')
+        result = DiscoveryResult.model_validate(saved_discovery if saved_discovery is not None else
+                                                discover(request)).model_dump(mode="json")
         if (result["request_id"], result["user_id"]) != (request["request_id"], user_id):
             raise ValueError("Discovery request mismatch")
         event["discovery"] = result
@@ -170,13 +186,20 @@ def _complete_event(store, event, *, discover, analyze=None, should_stop=None, s
         papers = {p["paper_id"]: p for p in result["candidates"]}
         questions = {q["id"] for q in request["research_questions"]}
         question_refs = {q['id']: set(q['source_refs']) for q in request['research_questions']}
-        for recommendation in result["recommendations"]:
+        recommendations = result["recommendations"]
+        processed = {row['paper_id'] for row in (*event['analyses'], *event['errors'])}
+        if on_progress and analyze and recommendations:
+            on_progress("reading", done=sum(r['paper_id'] in processed for r in recommendations),
+                        total=len(recommendations))
+        for recommendation in recommendations:
             if should_stop and should_stop():
                 event.update(status="partial", reason="canceled")
                 event["warnings"] = list(dict.fromkeys([*event.get("warnings", []), "canceled_by_user"]))
                 store.put("recommendation_event", key, event)
                 return event
             paper = papers[recommendation["paper_id"]]
+            if paper['paper_id'] in processed:
+                continue
             if not set(recommendation["question_ids"]) <= questions:
                 raise ValueError("Unknown question reference")
             for qid in recommendation['question_ids']:
@@ -195,22 +218,25 @@ def _complete_event(store, event, *, discover, analyze=None, should_stop=None, s
                     except Exception:  # noqa: BLE001 -- isolate third-party failures per paper
                         event["errors"].append({"paper_id": paper["paper_id"], "reason": "analysis_failed"})
                 store.put("recommendation_event", key, event)
+                processed.add(paper['paper_id'])
+                if on_progress:
+                    on_progress("reading", done=len(processed), total=len(recommendations))
         if should_stop and should_stop():
             event.update(status="partial", reason="canceled")
             event["warnings"] = list(dict.fromkeys([*event.get("warnings", []), "canceled_by_user"]))
             store.put("recommendation_event", key, event)
             return event
-        if synthesize:
-            try:
-                if summary := synthesize(request, event["analyses"]):
-                    event["synthesis"] = summary
-            except Exception:  # noqa: BLE001 -- optional synthesis must not discard validated results
-                event["synthesis"] = {"status": "failed", "reason": "synthesis_failed", "insights": []}
+        if synthesize and 'synthesis' not in event:
+            _update_synthesis(event, synthesize)
+            if 'synthesis' in event:
+                store.put("recommendation_event", key, event)
         if should_stop and should_stop():
             event.update(status="partial", reason="canceled")
             event["warnings"] = list(dict.fromkeys([*event.get("warnings", []), "canceled_by_user"]))
             store.put("recommendation_event", key, event)
             return event
+        if on_progress:
+            on_progress("finalizing")
         event["status"] = result["status"]
         event["reason"] = ("no_results" if not result["recommendations"] else "results") if result["status"] == "completed" else "discovery_incomplete"
         if (result["status"] == "completed" and result["recommendations"]
@@ -274,7 +300,8 @@ def recover_discovery(store, key, *, user_id, projects, directions=(), discover,
     return recovered
 
 
-def recover_analysis(store, key, *, user_id, projects, directions=(), analyze, max_attempts=None, report=None):
+def recover_analysis(store, key, *, user_id, projects, directions=(), analyze, max_attempts=None, report=None,
+                     synthesize=None):
     """Recover unfinished readings explicitly, retaining useful results and prior attempts."""
     event = store.get('recommendation_event', key)
     request = event['input']
@@ -330,6 +357,10 @@ def recover_analysis(store, key, *, user_id, projects, directions=(), analyze, m
         store.put('recommendation_event', key, event)
         if report:
             report(done, len(pending))
+    recovered_claims = any(analysis['paper_id'] not in finished and analysis['claims']
+                           for analysis in event['analyses'])
+    if synthesize and recovered_claims:
+        _update_synthesis(event, synthesize)
     complete = (event['discovery']['status'] == 'completed' and not event['errors']
                 and all(a['status'] == 'completed' for a in event['analyses']))
     event.update(status='completed' if complete else 'partial', reason='results' if complete else 'analysis_incomplete')
