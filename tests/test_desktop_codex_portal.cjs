@@ -1,5 +1,24 @@
 const assert = require('node:assert/strict');
+const path = require('node:path');
 const {chromium} = require('playwright');
+
+const screenshotRoot = process.env.NEUROEI_QA_SCREENSHOTS;
+const screenshotSizes = [{width:1360,height:900},{width:390,height:800}];
+
+async function screenshot(page, name) {
+    if (screenshotRoot) await page.screenshot({path:path.join(screenshotRoot,name+'.png')});
+}
+
+async function captureLayouts(page, name, view) {
+    if (!screenshotRoot) return;
+    const original = page.viewportSize();
+    for (const size of screenshotSizes) {
+        await page.setViewportSize(size);
+        if (view) await view.scrollIntoViewIfNeeded();
+        await screenshot(page, name+'-'+size.width);
+    }
+    await page.setViewportSize(original);
+}
 
 async function checkWorkerStartup(page, url) {
     let ready = false;
@@ -10,19 +29,19 @@ async function checkWorkerStartup(page, url) {
     const jobsPath = '**/api/recommendation-jobs';
     const deliveryPath = '**/api/recommendation-deliveries';
     const stamp = '2026-11-20T01:00:00+00:00';
-    const project = {project_id:'startup-project', title:'本机启动验收', initialized:false, summary:[],
-        journals:[{journal_id:'local-journal', title:'测试日报', record_date:'2026-11-20'}]};
+    const project = {project_id:'startup-project', title:'机械臂操控研究', initialized:false, summary:[],
+        journals:[{journal_id:'local-journal', title:'机械臂日报', record_date:'2026-11-20'}]};
     const canceled = {job_id:'stopped-before-restart', action:'project_understanding',
         snapshot:{project_id:project.project_id, analysis_mode:'imported'}, status:'canceled',
         reason:'canceled_by_user', created_at:stamp, started_at:stamp, ended_at:stamp, can_continue_import:true,
-        work_observed:{reading_journal_images:{done:42,total:227,document:'测试日报'}}};
+        work_observed:{reading_journal_images:{done:42,total:227,document:'机械臂日报'}}};
     const watchSubmissions = request => {
         if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/recommendation-job') submitted++;
     };
     page.on('request', watchSubmissions);
     await page.route(workspacePath, route => {
         workspaceReads++;
-        return route.fulfill({json:{projects:[project], feishu_folders_enabled:false}});
+        return route.fulfill({json:{projects:[project], feishu_folders_enabled:dailyFailed}});
     });
     const failureStamp = new Date().toISOString();
     const failed = {...canceled, job_id:'daily-failed', snapshot:{...canceled.snapshot, analysis_mode:'daily',
@@ -39,7 +58,8 @@ async function checkWorkerStartup(page, url) {
         project_id:project.project_id, status:'awaiting_review', request_id:'daily-delivery', received_at:failureStamp,
         trigger_details:{}, source_refs:{}, request:{research_questions:[
             {id:'q1',description:'研究问题：是否排除视觉线索？；所需方法：'+
-                '使用配对试验分别记录观察条件和选格结果。'.repeat(14)+'；下一步决策（建议）：先运行一组校准试次。'},
+                '交叉改变方块放置位置与指令，在关闭抽屉后匹配两组试次的可见场景。比较只看当前画面和可以回看历史的策略，分别记录选格是否正确和开门是否完成。另加一组反转放置位置的试次，检查模型是否借助背景纹理、手臂姿态或抽屉缝隙提前锁定目标。' +
+                '；下一步决策（建议）：在等待结束后才给指令，并先用少量配对试次核对画面是否泄露放置位置。'},
             {id:'q2',description:'如何评价动作？'}],queries:[],constraints:{}},
     }]}}));
     try {
@@ -47,7 +67,7 @@ async function checkWorkerStartup(page, url) {
         const generate = page.getByRole('button', {name:'继续上次任务', exact:true});
         await generate.waitFor();
         assert.equal(await generate.isDisabled(), true);
-        await page.getByText('测试日报已处理 42/227 张图片', {exact:true}).waitFor();
+        await page.getByText('机械臂日报已处理 42/227 张图片', {exact:true}).waitFor();
         const preparing = page.getByText('正在准备分析服务，就绪后可开始分析。', {exact:true});
         await preparing.waitFor();
         assert.equal(await page.getByText('项目分析暂不可用，请稍后刷新。', {exact:true}).count(), 0);
@@ -58,13 +78,16 @@ async function checkWorkerStartup(page, url) {
         const submit = review.getByRole('button',{name:'确认问题并检索',exact:true});
         assert.equal(await submit.isDisabled(),true);
         assert.equal(await review.getByRole('heading',{name:'研究问题确认',exact:true}).count(),1);
+        assert.equal(await review.getByRole('heading',{name:'研究问题',exact:true}).count(),0);
+        assert.equal(await review.getByText(/机械臂操控研究/).count(),0);
+        const firstQuestion = review.locator('.review-questions > li').first();
+        assert.equal(await firstQuestion.evaluate(node => getComputedStyle(node).borderTopStyle),'solid');
+        assert.equal(await review.getByText('是否排除视觉线索？',{exact:true}).count(),1);
         for (const size of [{width:1360,height:900},{width:390,height:580}]) {
             await page.setViewportSize(size);
             const panel = await review.boundingBox(), button = await submit.boundingBox();
             assert(button.y + button.height <= panel.y + panel.height, 'Confirm button hidden below the dialog');
-            if (process.env.NEUROEI_QA_SCREENSHOTS) {
-                await page.screenshot({path:require('node:path').join(process.env.NEUROEI_QA_SCREENSHOTS,`research-questions-${size.width}.png`)});
-            }
+            await screenshot(page, 'research-questions-'+size.width);
         }
         await page.setViewportSize({width:1280,height:720});
         const unchecked = review.locator('#daily-delivery-q2');
@@ -84,14 +107,20 @@ async function checkWorkerStartup(page, url) {
         await confirm.getByText(/本次首选 Fixture model/).waitFor();
         await confirm.press('Escape');
         assert.equal(submitted, 0);
+        await page.locator('#project').selectOption('');
+        await page.locator('#todayDeliveries').getByText(/机械臂操控研究.*分析于/).waitFor();
+        await page.locator('#project').selectOption(project.project_id);
         dailyFailed = true;
         project.initialized = true;
         project.feishu = {url:'https://example.feishu.cn/drive/folder/journals'};
         await page.reload();
         await page.locator('#project-work').getByText(/运行失败 · 本机后台遇到异常/).waitFor();
         await page.locator('#project-work').getByText(/手动检查 · 运行于 .* · 检查 .* · 纳入 3 个正文片段/).waitFor();
-        await page.getByText(/首次分析已纳入项目背景的日报时，请用「手动选择段落」/).waitFor();
-        assert.equal(await page.getByText(/下方待确认的问题来自/).count(), 0);
+        const selectTip = page.getByText('已纳入项目背景的日报，首次请手动选择段落。',{exact:true});
+        await selectTip.waitFor();
+        assert.equal(await page.getByText(/待确认问题来自/).count(), 0);
+        assert.equal(await page.getByText('本次日报分析失败，尚未开始检索。',{exact:true}).count(),0);
+        await captureLayouts(page, 'daily-labels', selectTip);
         assert.equal(await page.getByRole('button', {name:/研究问题确认/}).count(), 0);
     } finally {
         page.off('request', watchSubmissions);
@@ -104,7 +133,7 @@ async function checkWorkerStartup(page, url) {
 async function checkProgressUpdates(page) {
     const jobsPath = '**/api/recommendation-jobs';
     const workspacePath = '**/api/research-workspace';
-    const project = {project_id:'progress-project', title:'进度显示验收', initialized:true, summary:[],
+    const project = {project_id:'progress-project', title:'机械臂操控研究', initialized:true, summary:[],
         feishu:{url:'https://example.feishu.cn/drive/folder/journals'}, journals:[]};
     const stamp = new Date().toISOString();
     const job = {job_id:'manual-progress', action:'project_understanding', status:'processing', reason:null,
@@ -132,6 +161,7 @@ async function checkProgressUpdates(page) {
         assert.equal(await track.getAttribute('aria-valuetext'), '已处理 42 / 227 张图片');
         assert.equal(await track.evaluate(element => getComputedStyle(element, '::before').transitionProperty), 'width');
         await component.getByText(/机械臂日报 · 已复用缓存 21 张 · 已运行 2 分钟/).waitFor();
+        await captureLayouts(page, 'task-progress', component);
         job.status = 'completed';
         job.reason = 'updated_without_actionable_need';
         delete job.progress;
@@ -147,8 +177,9 @@ async function checkQuestionOverview(page) {
     const workspacePath = '**/api/research-workspace';
     const eventsPath = '**/api/recommendation-events';
     const readingPath = '**/api/recommendation-reading?**';
-    const project = {project_id:'question-overview', title:'实验建议验收', initialized:true, summary:[], journals:[]};
-    const paper = {paper_id:'arxiv:2611.01234', paper_version:'v1', versions:['v1'], title:'Paired hidden-state controls', authors:[],
+    const project = {project_id:'question-overview', title:'机械臂操控研究', initialized:true, summary:[], journals:[]};
+    const paper = {paper_id:'arxiv:2611.01234', paper_version:'v1', versions:['v1'], title:'Paired hidden-state controls',
+        authors:['Lin Chen','Maya Patel'], arxiv_id:'2611.01234', published_at:'2026-11-18',
         fulltext_links:['https://arxiv.org/pdf/2611.01234v1']};
     const abstractOnly = {paper_id:'arxiv:2611.01235', paper_version:'v1', title:'Scoring delayed commands', authors:[]};
     const recommendation = {paper_id:paper.paper_id, question_ids:['state'], basis:'fulltext', reason:'按配对场景测试'},
@@ -203,10 +234,21 @@ async function checkQuestionOverview(page) {
         assert.equal(await carousel.getByText(paper.title,{exact:false}).filter({visible:true}).count(),1);
         await carousel.getByRole('button',{name:'下一篇',exact:true}).click();
         await carousel.getByRole('heading',{name:abstractOnly.title,exact:true}).waitFor();
-        await carousel.getByText('为什么值得读 · 可单独记录选格正确率',{exact:true}).waitFor();
+        const abstractCard = carousel.locator('.paper-card').filter({visible:true});
+        assert.equal(await abstractCard.locator('.paper-facts').count(),0);
+        const quote = abstractCard.getByText('推荐依据原文',{exact:true});
+        await quote.click();
+        await abstractCard.getByText('We score the first selection.',{exact:true}).waitFor();
+        await carousel.getByText('可单独记录选格正确率',{exact:true}).waitFor();
         await carousel.getByText('第 2 / 2 篇',{exact:true}).waitFor();
         await carousel.getByRole('button',{name:'上一篇',exact:true}).click();
         await carousel.getByRole('heading',{name:paper.title,exact:true}).waitFor();
+        const facts = carousel.locator('.paper-facts').filter({visible:true});
+        await facts.getByText('Lin Chen、Maya Patel',{exact:true}).waitFor();
+        await facts.getByText('2026-11-18',{exact:true}).waitFor();
+        await facts.getByText('arXiv · 预印本',{exact:true}).waitFor();
+        assert.equal(await facts.getByText(/期刊影响因子|仅日期/).count(),0);
+        await captureLayouts(page, 'paper-recommendation', carousel.locator('.paper-recommendation').filter({visible:true}));
         await carousel.getByText('查看研究问题与建议',{exact:true}).first().click();
         await carousel.getByText('匹配关门后的画面，再交换方块放置位置。',{exact:true}).waitFor();
         const state = overview.locator('[data-decision-question="state"]');
@@ -232,9 +274,7 @@ async function checkQuestionOverview(page) {
         assert.equal(await excluded.isVisible(),false);
         await reading.getByText('查看核对记录',{exact:true}).click();
         await excluded.waitFor();
-        if (process.env.NEUROEI_QA_SCREENSHOTS) {
-            await page.screenshot({path:require('node:path').join(process.env.NEUROEI_QA_SCREENSHOTS,'reading-with-verified-results.png')});
-        }
+        await captureLayouts(page, 'deep-reading', page.locator('.reading-identity .paper-recommendation'));
         await page.getByRole('button',{name:'← 返回来源页面'}).click();
         await overview.getByRole('heading',{name:'按研究问题看推荐'}).waitFor();
         await original.waitFor();
@@ -255,6 +295,7 @@ async function checkQuestionOverview(page) {
         await page.locator('#project').selectOption(project.project_id);
         await previous.click();
         await dialog.getByRole('button',{name:'补读未完成论文',exact:true}).waitFor();
+        await dialog.getByRole('button',{name:'关闭',exact:true}).click();
     } finally {
         await page.setViewportSize(originalSize);
         await page.unroute(workspacePath);
@@ -299,12 +340,44 @@ async function checkWorkbenchBrand(page) {
     }
 }
 
+async function captureNavigation(page) {
+    if (!screenshotRoot) return;
+    const original = page.viewportSize();
+    const originalAnimate = await page.evaluateHandle(() => Element.prototype.animate);
+    await page.evaluate(animate => {
+        Element.prototype.animate = function (...args) {
+            const animation = animate.apply(this, args);
+            if (this.id === 'content') {
+                animation.pause();
+                animation.currentTime = 0;
+            }
+            return animation;
+        };
+    }, originalAnimate);
+    for (const size of screenshotSizes) {
+        await page.setViewportSize(size);
+        await page.locator('nav [data-page="history"]').click();
+        await page.getByRole('heading', {name:'历史推送',exact:true}).waitFor();
+        const duration = await page.locator('#content').evaluate(node =>
+            node.getAnimations().map(animation => animation.effect.getTiming().duration));
+        await screenshot(page, 'navigation-first-frame-'+size.width);
+        await page.locator('#content').evaluate(node => node.getAnimations().forEach(animation => animation.finish()));
+        assert.deepEqual(duration, []);
+        await page.locator('nav [data-page="today"]').click();
+        await page.getByRole('heading', {name:'今日推荐',exact:true}).waitFor();
+        await page.locator('#content').evaluate(node => node.getAnimations().forEach(animation => animation.finish()));
+    }
+    await page.evaluate(animate => { Element.prototype.animate = animate; }, originalAnimate);
+    await originalAnimate.dispose();
+    await page.setViewportSize(original);
+}
+
 async function checkScopedSourceSettings(page) {
     const workspacePath = '**/api/research-workspace';
     const directionsPath = '**/api/directions';
     const scopesPath = '**/api/literature-preferences*';
-    const project = {project_id:'source-scope-project', title:'来源验收项目', initialized:true, summary:[], journals:[]};
-    const direction = {direction_id:'source-scope-direction', title:'来源验收方向', project_id:project.project_id,
+    const project = {project_id:'source-scope-project', title:'机器人学习', initialized:true, summary:[], journals:[]};
+    const direction = {direction_id:'source-scope-direction', title:'机器人模仿学习', project_id:project.project_id,
         enabled:true, questions:['如何评估？'], public_queries:['evaluation']};
     const settings = () => ({builtins:[{id:'arxiv',name:'arXiv',enabled:true}], sources:[
         {id:'global-id',kind:'journal',name:'共享期刊',enabled:true,inherited:true},
@@ -387,6 +460,9 @@ async function run() {
     const browser = await chromium.launch({channel:process.env.NEUROEI_BROWSER_CHANNEL || 'msedge'});
     try {
         const page = await browser.newPage();
+        const pageErrors = [];
+        page.on('pageerror', error => pageErrors.push(error.message));
+        if (screenshotRoot) await page.clock.setFixedTime(new Date('2026-12-07T13:15:00Z'));
         await page.route('**/api/desktop/codex/models', route => route.fulfill({
             json: {installed:true, signed_in:false, models:[]}
         }), {times:1});
@@ -394,6 +470,7 @@ async function run() {
         await checkWorkbenchBrand(page);
         await checkProgressUpdates(page);
         await checkQuestionOverview(page);
+        await captureNavigation(page);
         await checkScopedSourceSettings(page);
         await page.goto(new URL('/#sources', page.url()).href);
         await page.getByRole('heading', {name:'文献推荐设置'}).waitFor();
@@ -472,6 +549,7 @@ async function run() {
         await page.getByText('已保存邮件设置。', {exact:true}).waitFor();
         assert.equal(await page.getByLabel('邮箱地址').inputValue(), 'owner@example.invalid');
         assert.equal(await code.inputValue(), '');
+        assert.deepEqual(pageErrors, []);
     } finally {
         await browser.close();
     }

@@ -211,7 +211,8 @@ def expand_empty_discovery(request, first, *, plan, run, should_stop=None, on_pr
     prior_attempt = targeted and (first['audit'].get('adaptive_search') or {}).get('policy') == COVERAGE_POLICY
     if (not plan or (not targeted and has_direct_match(first)) or first['status'] in ('failed', 'skipped')
             or prior_attempt or not request['queries'] or not any(
-                row['status'] in ('ok', 'empty', 'completed') for row in first['source_runs'])
+                row['status'] in ('ok', 'empty', 'completed') or (row['status'] == 'partial' and row['count'] > 0)
+                for row in first['source_runs'])
             or any(w.startswith(('ranking_failed:', 'paperflow_ranking_unavailable:')) for w in first['warnings'])
             or (should_stop and should_stop())):
         return first

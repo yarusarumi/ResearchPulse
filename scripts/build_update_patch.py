@@ -14,6 +14,8 @@ def build(output):
         archive.writestr('apply_update.ps1', script.encode('utf-8-sig'))
         archive.write(DESKTOP / 'apply_update.py', 'apply_update.py')
         archive.write(DESKTOP / 'start_desktop.pyw', 'payload/tools/start_desktop.pyw')
+        schedule = (DESKTOP / 'schedule.ps1').read_text(encoding='utf-8-sig')
+        archive.writestr('payload/tools/schedule.ps1', schedule.encode('utf-8-sig'))
         archive.writestr('应用更新.cmd', '@echo off\r\n'
                          'chcp 65001 >nul\r\n'
                          'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0apply_update.ps1"\r\n'

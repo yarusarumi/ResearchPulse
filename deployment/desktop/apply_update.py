@@ -53,7 +53,7 @@ def apply_update(root, payload):
     if not (root / 'app/neuroei/desktop.py').is_file() or not (root / 'runtime/pythonw.exe').is_file():
         raise ValueError('请选择含有 app 和 runtime 子目录的研究台解压目录。')
     files = sorted(path.relative_to(payload) for path in payload.rglob('*') if path.is_file())
-    if not files or not all(name.parts[:2] == ('app', 'neuroei') or name.as_posix() == 'tools/start_desktop.pyw'
+    if not files or not all(name.parts[:2] == ('app', 'neuroei') or name.as_posix() in {'tools/start_desktop.pyw', 'tools/schedule.ps1'}
                             for name in files):
         raise ValueError('更新补丁文件不完整。')
     backup = root / 'update-backups' / datetime.now().strftime('%Y%m%d-%H%M%S-%f')
@@ -72,6 +72,11 @@ def apply_update(root, payload):
             original = previous / name
             original.parent.mkdir(parents=True, exist_ok=True)
             copy2(destination, original)
+            if name.suffix in ('.py', '.pyw'):
+                previous_mtime = int(destination.stat().st_mtime)
+                if int(candidate.stat().st_mtime) == previous_mtime:
+                    # Python timestamp caches use whole seconds and source byte length.
+                    os.utime(candidate, (previous_mtime + 1, previous_mtime + 1))
     stop_idle_instance(root)
     replaced = []
     try:

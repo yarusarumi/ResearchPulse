@@ -2,6 +2,8 @@
 import hashlib
 import json
 
+from rank_bm25 import BM25Okapi
+
 from .discovery_gates import gate_matches, validate_question_gates
 from .discovery_fulltext_review import POLICY as FULLTEXT_REVIEW_POLICY, evidence_matches_paper
 from .discovery_review import (
@@ -10,9 +12,41 @@ from .discovery_review import (
     isolate_review_evidence,
 )
 from .llm import ModelFailure
+from .research import tokenize
 
 
-REVIEWED_SHORTLIST_POLICY = 'paperflow-reviewed-score-shortlist-v2'
+REVIEWED_SHORTLIST_POLICY = 'paperflow-reviewed-score-shortlist-v4'
+
+
+def order_reviewed_matches(request, rows, papers):
+    """Use public query terms to order evidence-admitted results without changing applicability."""
+    if request.mode == 'direction_bootstrap' or len(rows) < 2 or not request.queries:
+        return rows
+    mapping = request.constraints.get('query_question_ids')
+    if not isinstance(mapping, dict):
+        if len(request.research_questions) != 1:
+            return rows
+        mapping = dict.fromkeys(request.queries, [request.research_questions[0].id])
+    questions = [set(row['question_ids']) for row in rows]
+    bm25 = BM25Okapi([tokenize(papers[row['paper_id']].title + ' ' +
+                              (papers[row['paper_id']].abstract or '')) for row in rows])
+    strengths = [0.0] * len(rows)
+    for query in request.queries:
+        linked = set(mapping.get(query, ()))
+        if linked:
+            for index, score in enumerate(bm25.get_scores(tokenize(query))):
+                if questions[index] & linked:
+                    strengths[index] = max(strengths[index], float(score))
+    # Keep the evidence-reviewed PaperFlow order when search words cannot distinguish the papers.
+    if len(set(strengths)) < 2:
+        return rows
+    lexical = sorted(range(len(rows)), key=lambda index: -strengths[index])
+    lexical_rank = {index: rank for rank, index in enumerate(lexical, 1)}
+    # Reciprocal rank fusion combines ranks, not incomparable score magnitudes.
+    ranked = sorted(range(len(rows)),
+                    key=lambda index: 1 / (11 + index) + 1 / (10 + lexical_rank[index]),
+                    reverse=True)
+    return [rows[index] for index in ranked]
 
 
 class ReviewedPaperFlowRanker:
@@ -157,16 +191,17 @@ class ReviewedPaperFlowRanker:
             if pid in fulltext_status:
                 entry['fulltext_review_status'] = fulltext_status[pid]
             self.decisions[pid] = reason
-        return accepted
+        return order_reviewed_matches(request, accepted, lookup) if not scorer_error else accepted
 
     def _rescue(self, request, seeds, lookup, accepted, decisions, gates):
         questions = {q.id: q for q in request.research_questions}
-        covered = {qid for row in accepted if row['applicability_review']['applicability'] == 'direct'
-                   for qid in row['question_ids']}
+        direct = [row for row in accepted if row['applicability_review']['applicability'] == 'direct']
+        covered = {qid for row in direct for qid in row['question_ids']}
+        direct_count = len(direct)
         statuses = {}
         for seed in seeds:
             remaining = set(questions) - covered
-            if not remaining or len(accepted) >= request.max_recommendations:
+            if not remaining or direct_count >= request.max_recommendations:
                 break
             pid = seed['paper_id']
             if decisions.get(pid) not in ('applicability_insufficient', 'question_evidence_insufficient'):
@@ -191,6 +226,7 @@ class ReviewedPaperFlowRanker:
                 continue
             qids = [qid for qid in questions if qid in supported]
             covered.update(qids)
+            direct_count += 1
             quotes = [row for qid in qids for row in supported[qid]]
             pages = '、'.join(str(n) for n in sorted({row['page_no'] for row in quotes}))
             accepted.append({**seed, 'basis': 'fulltext', 'question_ids': qids,

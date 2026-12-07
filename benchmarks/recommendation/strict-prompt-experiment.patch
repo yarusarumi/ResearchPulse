@@ -1,0 +1,26 @@
+--- a/src/neuroei/discovery_review_provider.py
++++ b/src/neuroei/discovery_review_provider.py
+@@ -90,7 +90,7 @@
+         return review
+
+
+-REVIEW_PROVIDER_POLICY = 'abstract-applicability-provider-v3-decision'
++REVIEW_PROVIDER_POLICY = 'abstract-applicability-provider-v4-constraints'
+
+
+ class ReviewItem(StrictModel):
+@@ -165,6 +165,14 @@
+             'If the research question names an application, a paper from another application that only shares a '
+             'statistical estimator or controller is at most a reference. For direct, cite what the paper actually '
+             'evaluated in a compatible task, system, or setting. '
++            'Separate mandatory constraints from preferences and examples. When the question requires an exact '
++            'task, independent intervention, comparison, setting, or outcome, direct requires abstract support '
++            'for every mandatory part. Do not treat similar tasks as an exact match or narrow an exploratory '
++            'question to incidental examples. A paper evaluating part of an exact question can be reference '
++            'if it offers a usable design, baseline or diagnostic. '
++            'Treat a shared architecture as insufficient when the paper does not run the needed evaluation. '
++            'If an evaluation is apparent, include its exact quote, preferably naming the task and comparison '
++            'or measured result. Use assumptions_quote to support the context of that evidence, not motivation. '
+             'Contrary findings can be useful; do not reject them for disagreeing with a hypothesis. '
+             'For direct/reference write applicability_reason in one concise sentence. Name the actual supported '
+             'method, comparison or finding and how it helps answer the mapped question. Write decision in one '

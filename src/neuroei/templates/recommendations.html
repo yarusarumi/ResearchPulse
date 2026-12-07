@@ -15,11 +15,11 @@ dialog{border:1px solid var(--line);border-radius:12px;padding:28px;width:min(62
 .review-questions{margin:20px 0;padding:0 0 0 26px;display:grid;gap:14px}
 .review-questions>li{min-width:0;padding:16px;border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere}
 .review-questions>li::marker{color:var(--accent);font-weight:600}
-.review-questions h3{margin:0 0 5px;font-size:13px;color:var(--accent)}
+.review-questions .review-question-prompt{font-weight:600}
 .review-questions p{margin:0;font-size:14px;line-height:1.65}
 .review-question-prompt{max-width:84ch}
 .review-question-followup{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin:14px 0 0}
-.review-question-followup>div{padding:12px;background:var(--soft);border-radius:6px}
+.review-question-followup>div{min-width:0;padding:12px;background:var(--soft);border-radius:6px}
 .review-question-followup>div:only-child{grid-column:1/-1}
 .review-question-followup dt{margin:0 0 4px;font-size:12px;font-weight:600;color:var(--accent)}
 .review-question-followup dd{margin:0;font-size:13px;line-height:1.65}
@@ -38,13 +38,13 @@ button.primary:hover:not(:disabled){background:#115852}
 .direction-runs>.panel{padding:16px;margin:0}
 .direction-card .event{padding:14px;margin:12px 0 0}
 .job-stop{border:0;background:none;color:var(--muted);font:inherit;text-decoration:underline;cursor:pointer;padding:2px 0;margin-left:8px}.job-stop:hover{color:var(--warn)}.job-status{padding:8px 12px;background:var(--soft);border-radius:6px}
-.task-progress{display:grid;gap:10px;margin:8px 0 14px;padding:12px 15px;background:linear-gradient(120deg,#eff8f5,#fbfdfc 72%);border:1px solid #d8e8e2;border-radius:10px}
+.task-progress{display:grid;gap:10px;margin:8px 0 14px;padding:12px 15px;background:#f5faf8;border:1px solid #d8e8e2;border-radius:10px}
 .task-progress-caption{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px 16px;min-width:0}
 .task-progress-stage{display:flex;align-items:center;gap:9px;font-size:14px;font-weight:650}
 .task-progress-stage::before{content:'';flex:none;width:7px;height:7px;border-radius:50%;background:#218271;box-shadow:0 0 0 3px #dceee8}
 .task-progress-count{color:#205a50;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums}
 .task-progress-track{height:8px;overflow:hidden;border-radius:999px;background:#dceae5}
-.task-progress-track::before{content:'';display:block;height:100%;width:var(--task-progress-value,0%);border-radius:inherit;background:linear-gradient(90deg,#167468,#42a58d);transition:width .35s ease-out}
+.task-progress-track::before{content:'';display:block;height:100%;width:var(--task-progress-value,0%);border-radius:inherit;background:var(--accent);transition:width .35s ease-out}
 .task-progress[data-state="running"] .task-progress-track::before{width:30%;animation:task-progress-sweep 2s ease-in-out infinite;transition:none}
 .task-progress[data-state="waiting"] .task-progress-track::before{display:none}
 .task-progress[data-state="waiting"] .task-progress-stage::before{background:#677983;box-shadow:0 0 0 3px #e6edef}
@@ -241,7 +241,6 @@ article.event>p.event-meta{font-size:13px;line-height:1.6;color:var(--ink-2)}
 .paper-decision>div>h4{font-size:17px;margin-bottom:8px}
 .paper-decision .paper-decision{gap:10px;margin-top:0}
 .paper-decision .paper-decision h4{font-size:14px;font-weight:600;color:var(--muted);margin-bottom:3px}
-.review-questions h3{font-size:15px}
 .review-question-followup dd{font-size:14px}
 blockquote{font-family:inherit}
 .paper-card-top h3{font-size:15px;line-height:1.4}
@@ -285,7 +284,6 @@ summary{font-size:14px;line-height:1.5}
 .manual-line.range-head{box-shadow:inset 3px 0 0 var(--accent)}
 .manual-line.range-tail{box-shadow:inset -3px 0 0 var(--accent)}
 button[data-page="feedback"]{display:none}
-.paper-basis{border-top:0;margin-top:0;padding-top:0}
 article.event>h2{font-size:21px}
 .flow-stage h3{font-size:17px}
 #edit-suggest-overview h3{font-size:14px;margin:0 0 6px;color:var(--ink)}
@@ -325,8 +323,10 @@ input,select,textarea{background:#fff}input:focus,select:focus,textarea:focus{bo
 .paper-scroll-wrap{border-color:var(--line);border-radius:12px}.paper-scroll-head{background:#f7faf9;color:var(--muted)}.paper-scroll{padding:14px}
 .paper-card{border-color:var(--line);border-radius:12px}.paper-card-top{display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px}.evidence-badge{display:inline-flex;align-items:center;min-height:24px;padding:2px 8px;border-radius:6px;background:#e1f5ee;color:#085041;font-size:12px}.evidence-badge.status-partial,.evidence-badge.status-unavailable,.evidence-badge.status-pending{background:#faeeda;color:#854f0b}.evidence-badge.status-failed{background:#fcebeb;color:#a32d2d}
 .paper-card-top h3{font-size:18px;line-height:1.5;font-weight:600;color:#20333d;margin:0;flex:1 1 15rem}.paper-facts{background:#f7faf9;border:1px solid #edf2f2;border-radius:8px;padding:12px 14px}.paper-facts dt{font-size:12px}.paper-facts dd{line-height:1.55}
-.paper-recommendation{margin:14px 0;padding:13px 15px;border-left:3px solid var(--accent);border-radius:0 8px 8px 0;background:#f3f8f6}.paper-recommendation>h4{color:var(--accent-strong)}.paper-recommendation .paper-reason{color:var(--ink)}
-.paper-context{margin:10px 0}.paper-link{font-weight:500}.paper-card>details{margin-top:14px;border-top-color:var(--line)}.paper-card>details>summary{min-height:40px;align-items:center;font-weight:500}.paper-basis{border-top:0}
+.paper-recommendation{margin:14px 0;padding:12px 0 0;border-top:1px solid var(--line)}.paper-recommendation>h4{margin:0 0 8px}
+.paper-card .paper-recommendation{padding:13px 15px;border-top:0;border-left:3px solid var(--accent);border-radius:0 8px 8px 0;background:#f3f8f6}
+.paper-card .paper-recommendation>h4{color:var(--accent-strong)}.paper-recommendation .paper-reason{color:var(--ink)}
+.paper-context{margin:10px 0}.paper-link{font-weight:500}.paper-card>details{margin-top:14px;border-top-color:var(--line)}.paper-card>details>summary{min-height:40px;align-items:center;font-weight:500}
 .reading-layout{grid-template-columns:minmax(0,1.2fr) minmax(240px,.85fr);gap:16px}.reading-main{min-width:0}.reading-evidence{padding:16px;border:1px solid var(--line);border-radius:10px;background:#fbfcfc}.reading-evidence>h4{margin-top:0}blockquote{background:#f3f8f6;border-left-color:var(--accent);border-radius:0 8px 8px 0;padding:14px 16px}blockquote footer{color:var(--muted)}
 .direction-toolbar{display:flex;align-items:center;justify-content:space-between;gap:16px}.direction-toolbar p{margin:0}.direction-card{border-top:3px solid var(--accent);padding:22px}.direction-card>h2{font-size:21px;margin-bottom:8px}.direction-runs{gap:12px}.direction-runs>.panel{background:#fbfcfc;border-color:var(--line)}.direction-runs .job-status{background:#edf5f2;border-radius:7px}.direction-brief>summary{font-weight:500}
 .filters{grid-template-columns:repeat(4,minmax(0,1fr));padding:16px;border-color:var(--line);border-radius:12px;background:#fff}.filters .filter-search{grid-column:1/-1}.filters label{font-size:13px}.filters input,.filters select{margin-top:5px}.history-summary{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:0 0 12px;color:var(--muted);font-size:13px}.history-more{display:block;margin:16px auto 0}.legacy-links{color:var(--muted)}
@@ -815,7 +815,7 @@ function jobStatus(job, fallback) {
         source_failed:'未能读取日报',
         no_update:'没有读到可分析的日报内容', no_new_or_updated_journals_in_window:'目标日期没有未分析的新增正文',
         no_changed_imported_journals:'所选日报与已分析的版本一致',
-        updated_without_actionable_need:job.snapshot?.analysis_mode==='manual'?'所选段落已分析，未生成可用于检索的研究问题':'',
+        updated_without_actionable_need:job.snapshot?.analysis_mode==='manual'?'所选段落已分析，未生成可用于检索的研究问题':'未生成可用于检索的研究问题',
         automation_disabled:'项目已关闭自动检测',
         no_imported_update:'资料没有变化',
         model_budget_insufficient:'这批日报一次处理不完', model_context_budget_exceeded:'项目资料太长，未能完成分析',
@@ -1213,17 +1213,16 @@ function paperReasonHTML(recommendation, analysis) {
     const basis = recommendationBasis(recommendation);
     const excerpt = recommendation.basis === 'fulltext' && (recommendation.matched_evidence || [])
         .find(quote=>quote.scope === 'fulltext' && quote.text)?.text;
-    const sections = review?.applicability_reason ? [
-        ['为什么值得读', review.applicability_reason],
-        ['可改变的决定', review.decision],
-    ] : [['为什么值得读', reason]];
+    const explanation = review?.applicability_reason || reason;
+    const sections = [['影响的决策', review?.decision]];
     if (excerpt) {
         const line = excerpt.replace(/\s+/g,' ').trim();
         sections.push(['正文线索', line.length>160 ? line.slice(0,160)+'…' : line]);
     }
     sections.push(['证据范围 · '+basis, review?.condition_differences || '']);
     const pending = !analysis?.claims?.length && review?.transfer_suggestion;
-    return sections.filter(([label,value])=>value || label.startsWith('证据范围')).map(([label,value])=>
+    return (explanation ? `<p class="paper-reason">${escape(explanation)}</p>` : '')+
+        sections.filter(([label,value])=>value || label.startsWith('证据范围')).map(([label,value])=>
         `<p class="paper-reason"><strong>${escape(label)}</strong>${value ? ' · '+escape(value) : ''}</p>`).join('')+
         (pending ? `<details><summary>待验证方向</summary><p class="paper-reason">${escape(pending)}</p></details>` : '');
 }
@@ -1354,9 +1353,11 @@ function paperCardHTML(recommendation, paper, analysis, input, versionUnresolved
     const venue = published?.[1]?.trim() || paper?.venue?.trim();
     const verifiedVenue = venue && !/^(?:\d+|unknown|arxiv|journal-article|proceedings-article|posted-content)$/i.test(venue);
     const preprint = !proceedings && !verifiedVenue && (paper?.arxiv_id || origins.some(o=>o.source==='arxiv'));
-    const fromIndex = origins.some(o=>String(o.source||'').startsWith('crossref:')) ? 'Crossref 收录 · 发表渠道待核实' : '待核实';
+    const fromIndex = origins.some(o=>String(o.source||'').startsWith('crossref:')) ? 'Crossref 收录，发表待核实' : '';
+    const channel = verifiedVenue ? venue : proceedings || (preprint ? 'arXiv · 预印本' : fromIndex);
+    const date = paper?.published_at?.slice(0,10);
     const authors = (paper?.authors || []).filter(name=>name.trim());
-    const authorText = authors.slice(0,4).map(escape).join('、') || '暂无记录';
+    const authorText = authors.slice(0,4).map(escape).join('、');
     const authorMore = authors.length>4
         ? `<details><summary>其余 ${authors.length-4} 位作者</summary><p>${authors.slice(4).map(escape).join('、')}</p></details>` : '';
     const link = safeURL(official?.url || origins.find(s=>s.selected_document)?.url || paper?.original_links?.[0]);
@@ -1371,19 +1372,18 @@ function paperCardHTML(recommendation, paper, analysis, input, versionUnresolved
     const readingStatusClass = hasReadingResults(analysis) ? 'completed' : analysis?.status || 'pending';
     return `<section class="paper-card" data-paper-id="${escape(recommendation.paper_id)}">
         <div class="paper-card-top"><h3>${escape(paper?.title || '论文标题暂无记录')}</h3><span class="evidence-badge status-${escape(readingStatusClass)}">${escape(readingStatus)}</span></div>
-        <dl class="paper-facts">
-            <div><dt>发表渠道</dt><dd>${escape(proceedings ? (verifiedVenue ? venue : proceedings) : verifiedVenue ? venue : preprint ? 'arXiv · 预印本' : fromIndex)}</dd></div>
-            <div><dt>公开日期</dt><dd>${escape(paper?.published_at?.slice(0,10) || '暂无记录')}${paper?.published_at?.length===10?' <span class="muted">仅日期</span>':''}</dd></div>
-            <div><dt>期刊影响因子</dt><dd>${proceedings || preprint ? '不适用' : '暂无核实数据'}</dd></div>
-            <div class="paper-authors"><dt>作者</dt><dd>${authorText}${authorMore}</dd></div>
-        </dl>
+        ${channel || date || authors.length ? `<dl class="paper-facts">
+            ${channel ? `<div><dt>发表渠道</dt><dd>${escape(channel)}</dd></div>` : ''}
+            ${date ? `<div><dt>公开日期</dt><dd>${escape(date)}</dd></div>` : ''}
+            ${authors.length ? `<div class="paper-authors"><dt>作者</dt><dd>${authorText}${authorMore}</dd></div>` : ''}
+        </dl>` : ''}
         <div class="paper-context">${eventId?`<a class="deepread-link" href="${escape(readingURL(eventId,recommendation.paper_id))}" data-open-deepread="${escape(eventId)}" data-deepread-paper="${escape(recommendation.paper_id)}">进入论文深读</a>`:''}
             ${link==='#' ? '' : `<a class="paper-link" href="${escape(link)}" target="_blank" rel="noreferrer">查看论文页面 ↗</a>`}
             ${openCopyLink==='#' ? '' : `<a class="paper-link" href="${escape(openCopyLink)}" target="_blank" rel="noreferrer">打开 PDF（${escape(copyLabel)}）↗</a>`}</div>
         <div class="paper-decision">
             <div class="paper-recommendation"><h4>推荐理由</h4>${paperReasonHTML(recommendation,analysis)}</div>
             ${questions.length ? `<details><summary>查看研究问题与建议</summary>${paperQuestionContextHTML(questions,paper,analysis,journalSources)}</details>` : ''}
-            <details class="paper-basis"><summary>初选材料与推荐依据</summary><p class="reading-scope">${escape(recommendationBasis(recommendation))}</p>${recommendationEvidenceHTML(recommendation,paper)}</details>
+            ${recommendationEvidenceHTML(recommendation,paper)}
         </div>
         <details><summary>论文分析与证据</summary>
             <p class="paper-meta">论文版本：${escape(paperVersionLabel(paper?.paper_version))}</p>
@@ -1407,7 +1407,7 @@ function paperCarouselHTML(event, discovery, analyses, input, isSnapshot) {
     const overview = questionOverviewHTML(recommendations,discovery.candidates || [],analyses,input,event.event_id,isSnapshot);
     return `${overview}<div class="paper-carousel" data-paper-carousel data-carousel-key="${escape(key)}" tabindex="0" role="region" aria-roledescription="carousel" aria-label="推荐论文">
         ${recommendations.length > 1 ? `<div class="paper-carousel-controls"><button type="button" data-carousel-prev aria-label="上一篇" disabled>← 上一篇</button><span class="paper-carousel-status" data-carousel-status aria-live="polite">第 1 / ${recommendations.length} 篇</span><button type="button" data-carousel-next aria-label="下一篇">下一篇 →</button></div>` : ''}
-        <div class="paper-carousel-viewport">${event.status === 'processing' ? '<p class="reading-scope candidate-note">候选已出，正在逐篇深读；可以先看标题、推荐理由与条件差异。</p>' : ''}${slides}</div>
+        <div class="paper-carousel-viewport">${event.status === 'processing' ? '<p class="reading-scope candidate-note">正在逐篇深读。</p>' : ''}${slides}</div>
     </div>`;
 }
 function setPaperCarouselIndex(carousel, nextIndex) {
@@ -1690,7 +1690,7 @@ function renderReading(out){
         <section class="panel reading-identity" aria-label="论文信息">
             <p class="reading-scope">${escape(modes[data.context.mode])} · ${escape(data.context.date)} · 论文版本 ${escape(paperVersionLabel(paper.paper_version))}</p>
             ${questionOverviewHTML([recommendation],[paper],analysis ? [analysis] : [],input || {})}
-            ${card.querySelector('.paper-facts').outerHTML}${card.querySelector('.paper-recommendation').outerHTML}
+            ${card.querySelector('.paper-facts')?.outerHTML || ''}${card.querySelector('.paper-recommendation').outerHTML}
             ${questions.length ? `<details><summary>查看完整的研究问题与依据</summary>
                 ${card.querySelector('.paper-question-context')?.outerHTML || ''}</details>` : ''}
             ${recommendationEvidenceHTML(recommendation,paper)}
@@ -1747,7 +1747,7 @@ function readingClick(event){
     return false;
 }
 
-function render(){document.body.dataset.view=page;document.title=titles[page]+' · ResearchPulse';$('title').textContent=titles[page];document.querySelectorAll('[data-page]').forEach(b=>b.setAttribute('aria-current',b.dataset.page===page?'page':'false'));$('activity').innerHTML=page==='directions'?jobsHTML():'';$('page-description').textContent='';const out=$('content');if(out.dataset.page!==page&&out.animate&&!window.matchMedia('(prefers-reduced-motion: reduce)').matches){out.getAnimations().forEach(a=>a.cancel());out.animate([{opacity:.5,transform:'translateY(5px)'},{opacity:1,transform:'translateY(0)'}],{duration:180,easing:'cubic-bezier(.2,.7,.2,1)'});}out.dataset.page=page;
+function render(){document.body.dataset.view=page;document.title=titles[page]+' · ResearchPulse';$('title').textContent=titles[page];document.querySelectorAll('[data-page]').forEach(b=>b.setAttribute('aria-current',b.dataset.page===page?'page':'false'));$('activity').innerHTML=page==='directions'?jobsHTML():'';$('page-description').textContent='';const out=$('content');out.dataset.page=page;
 if(page==='reading'){renderReading(out);return;}
 
 if(page==='guide'){
@@ -2493,14 +2493,9 @@ function projectWorkHTML(project, today, todayEvents, previous, reviewMarkup="",
     const dailyToday = daily && (activeJob(daily) || beijingDate(daily.created_at) === today) ? daily : null;
     const manualToday = manual && (activeJob(manual) || beijingDate(manual.created_at) === today) ? manual : null;
     const reviewJob = latestJob(job => job === dailyToday || job === manualToday) || latestJob(job => job === daily || job === manual);
-    const reviewedToday = dailyToday || manualToday;
     const readingMessage = pendingRecommendation || hasTodayPapers ? '' :
         todayRun?.reason==='no_results' ? '本次检索未找到合适的论文。' :
-        searchedToday ? '本次论文推荐未完成。' :
-        reviewedToday && reviewJob?.status==='failed' ? '本次日报分析失败，尚未开始检索。' :
-        reviewedToday && reviewJob?.status==='skipped' ? '本次检查未启动论文检索。' :
-        reviewedToday && reviewJob?.reason==='updated_without_actionable_need' && !pendingReview ? '本次分析未生成研究问题，尚未开始检索。' :
-        '';
+        searchedToday ? '本次论文推荐未完成。' : '';
     const jobLine = job => job ? `<p class="job-status">${escape(jobStatus(job))}${jobStopHTML(job)}</p>${taskProgressHTML(job.progress, job.job_id)}` : '';
     const inlineReviewMarkup = reviewMarkup || deliveryHTML(id);
     const inlineTodayMarkup = todayMarkup || todayEvents.map(event => detail(event,false,'','',event.date)).join('');
@@ -2508,6 +2503,7 @@ function projectWorkHTML(project, today, todayEvents, previous, reviewMarkup="",
     const reviewCard = inlineReviewMarkup ? `<button type="button" class="flow-operation-card" data-flow-card="review"><strong>研究问题确认</strong></button>` : '';
     const papersCard = (inlineTodayMarkup || inlinePreviousMarkup) ? `<button type="button" class="flow-operation-card" data-flow-card="papers"><strong>${paperFlowTitle(todayEvents, previous)}</strong>${previous
         ? `<small>${escape(previous.date)}</small>` : ''}</button>` : '';
+    const canSelectSections = feishuFoldersEnabled && project.feishu;
     const automation = project.automation || {daily_enabled:false, daily_hour:5, timezone:'Asia/Shanghai'};
     const firstCheck = automation.daily_enabled && automation.daily_start_date > today
         ? `首次检查 ${escape(automation.daily_start_date)} 05:00。`
@@ -2565,13 +2561,13 @@ function projectWorkHTML(project, today, todayEvents, previous, reviewMarkup="",
             ${projectJobNextAction(reviewJob, project, ready)}
             ${project.initialized ? automationControl + emailControl +
                 (automation.daily_enabled || automation.email_enabled ? desktopDailyHTML(project) : '') : ''}
-            ${!project.initialized ? '<p class="muted">先完成第 1 步生成项目背景，才能分析昨日日报。</p>' :
+            ${!project.initialized ? '<p class="muted">先生成项目背景。</p>' :
                 `<div class="job-actions"><button ${dailyCurrent?'class="primary" ':''}data-action="project_understanding" data-analysis-mode="daily"
                     data-project="${escape(id)}" aria-describedby="daily-analysis-scope" ${ready&&!pendingAnalysis?'':'disabled'}>分析昨日日报</button>
-                    ${feishuFoldersEnabled && project.feishu ? `<button type="button" data-manual-journal data-project="${escape(id)}" ${ready?'':'disabled'}>手动选择段落</button>` : ''}</div>
-                    <p class="muted" id="daily-analysis-scope">${project.feishu?'首次分析已纳入项目背景的日报时，请用「手动选择段落」。':'按北京时间检查昨日更新。'}</p>`}
+                    ${canSelectSections ? `<button type="button" data-manual-journal data-project="${escape(id)}" ${ready?'':'disabled'}>手动选择段落</button>` : ''}</div>
+                    <p class="muted" id="daily-analysis-scope">${canSelectSections?'已纳入项目背景的日报，首次请手动选择段落。':'按北京时间计算。'}</p>`}
             ${analysis===reviewJob ? retry + files : ''}
-            ${earlierReview ? `<p class="workbench-message">下方待确认的问题来自 ${escape(reviewTime)} 的分析。</p>` : ''}
+            ${earlierReview ? `<p class="workbench-message">待确认问题来自 ${escape(reviewTime)} 的分析。</p>` : ''}
             ${reviewCard}
             ${!ready && !desktopWorkerStarting() ? '<p class="muted">项目分析暂不可用，请稍后刷新。</p>' : ''}
         </section>
@@ -3260,7 +3256,7 @@ function reviewQuestionHTML(question, selected, pending, requestId) {
     const choice = selected ? `<label class="review-choice"><input type="checkbox" data-review-question
         id="${escape(requestId+'-'+question.id)}" value="${escape(question.id)}" ${selected.has(question.id)?'checked':''}
         ${pending?'disabled':''}>纳入本次检索</label>` : '';
-    return `<li><h3>研究问题</h3><p class="review-question-prompt">${escape(parts.question)}</p>${followup}${choice}</li>`;
+    return `<li><p class="review-question-prompt">${escape(parts.question)}</p>${followup}${choice}</li>`;
 }
 function visiblePendingReview(delivery, project) {
     return delivery.status === 'awaiting_review' && delivery.trigger_details?.selection !== 'explicit_import'
@@ -3283,8 +3279,7 @@ function deliveryHTML(project='') {
         const main = suggested.size ? questions.filter(q=>selected.has(q.id)) : questions;
         const other = suggested.size ? questions.filter(q=>!selected.has(q.id)) : [];
         return `<article data-review-request="${escape(d.request_id)}"><h2${pending?'':' class="review-title"'} tabindex="-1">${pending?'正在生成本次推荐':'研究问题确认'}</h2>
-            <p class="date-line">${escape(title)} · ${d.received_at ? `分析结果于 ${escape(beijingDate(d.received_at))} ${escape(beijingTime(d.received_at))} 生成` : escape(d.request.as_of?.slice(0,10))}
-                ${suggested.size?'':' · 默认全选'}</p>
+            <p class="date-line">${project ? '' : escape(title)+' · '}${d.received_at ? `分析于 ${escape(beijingDate(d.received_at))} ${escape(beijingTime(d.received_at))}` : escape(d.request.as_of?.slice(0,10))}</p>
             ${d.trigger_details?.batch_gaps ? '<p class="muted">部分资料尚未分析完成。以下问题来自已核验的日报内容。</p>' : ''}
             <ol class="review-questions">${main.map(card).join('')}</ol>
             ${other.length?`<details><summary>查看其余 ${other.length} 条原始问题</summary>

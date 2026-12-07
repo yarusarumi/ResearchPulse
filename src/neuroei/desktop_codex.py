@@ -7,6 +7,7 @@ from queue import Empty, Queue
 from threading import Lock, Thread
 from time import monotonic
 
+from . import __version__
 from .daily_scope_backend import runner_environment
 
 MODEL_ID_PATTERN = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}')
@@ -122,7 +123,7 @@ def _read_catalog(runner):
             raise ValueError('Codex app-server 请求未完成。')
 
         try:
-            send('initialize', {'clientInfo': {'name': 'neuroei-desktop', 'title': 'ResearchPulse', 'version': '0.1.0'}})
+            send('initialize', {'clientInfo': {'name': 'neuroei-desktop', 'title': 'ResearchPulse', 'version': __version__}})
             send('initialized')
             current = send('account/read', {'refreshToken': False})
             account = current.get('account')
