@@ -450,9 +450,9 @@ def test_failed_synthesis_marks_event_partial_and_retains_completed_readings(tmp
     previous = {**result, 'status': 'completed', 'reason': 'results'}
     assert member_event(previous)['status'] == 'partial'
     assert previous['status'] == 'completed'
-    email = _body({'title': 'fixture'}, result, {}, 'https://example.invalid')
-    assert '推荐 2 篇' in email
-    assert '初选依据：论文摘要\n推荐理由：可用于对照设计' in email
+    email, html = _body({'title': 'fixture'}, result, {}, 'https://example.invalid')
+    assert '推荐 2 篇' in email and '论文摘要' in html
+    assert '推荐理由：可用于对照设计' in email
     assert '未读全文' not in email
     assert '本次未能生成跨论文综合。已有单篇结果见上文。' in email
     assert '部分完成' not in email
@@ -467,11 +467,11 @@ def test_failed_synthesis_marks_event_partial_and_retains_completed_readings(tmp
                'conditions_and_limits': '测试条件', 'references': []}
     available = {**result, 'reason': 'discovery_incomplete', 'discovery': discovery, 'analyses': analyses,
                  'synthesis': {'status': 'partial', 'insights': [insight]}}
-    email = _body({'title': 'fixture'}, available, {}, 'https://example.invalid')
+    email, html = _body({'title': 'fixture'}, available, {}, 'https://example.invalid')
     assert '推荐 2 篇 · 2 篇有深读结果' in email
-    assert email.count('有 1 条结论可查原文。') == 2
-    assert '有 1 条综合结果可查论文依据。' in email
+    assert email.count('已保存的结论') == html.count('已保存的结论') == 2
+    assert '已核对的综合结果' in email and '测试条件' in html
     assert '已有单篇结果见上文' not in email
     assert '未能完整读取' not in email
     discovery['source_runs'].append({'source': 'pubmed', 'status': 'failed', 'error': 'HTTP 403'})
-    assert '有 1 个来源未能完整读取' in _body({'title': 'fixture'}, available, {}, 'https://example.invalid')
+    assert '有 1 个来源未能完整读取' in _body({'title': 'fixture'}, available, {}, 'https://example.invalid')[0]

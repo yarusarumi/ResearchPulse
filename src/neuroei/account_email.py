@@ -64,10 +64,12 @@ class SMTPMailer:
             raise ValueError('Invalid SMTP port')
         return cls(host, port, normalize_email(sender), origin.rstrip('/'), username, password, security)
 
-    def send_daily_report(self, email, subject, body):
+    def send_daily_report(self, email, subject, body, html=None):
         message = EmailMessage()
         message['From'], message['To'], message['Subject'] = self.sender, normalize_email(email), subject
         message.set_content(body)
+        if html:
+            message.add_alternative(html, subtype="html")
         context = ssl.create_default_context()
         transport = (smtplib.SMTP_SSL(self.host, self.port, timeout=8, context=context)
                      if self.security == 'ssl' else smtplib.SMTP(self.host, self.port, timeout=8))

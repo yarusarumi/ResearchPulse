@@ -307,7 +307,7 @@ def test_desktop_retries_failed_delivery_using_the_saved_event(workspace, tmp_pa
 
     messages = []
     monkeypatch.setattr(desktop_mail.SMTPMailer, 'send_daily_report',
-                        lambda self, to, subject, body: messages.append((to, body)))
+                        lambda self, to, subject, body, html: messages.append((to, body)))
     store.put('auto_email_delivery', job_id, failure)
     assert retry(store, account, job_id, tmp_path) == {'status': 'sent'}
     assert retry(store, account, job_id, tmp_path) == {'status': 'sent'}
@@ -315,6 +315,62 @@ def test_desktop_retries_failed_delivery_using_the_saved_event(workspace, tmp_pa
     assert payload['research_questions'][0]['description'] in messages[0][1]
     assert store.list('recommendation_job') == sorted([job, store.get('recommendation_job', parent['job_id'])],
                                                        key=lambda row: row['job_id'])
+
+
+def test_daily_digest_highlights_relevant_results_and_links_to_evidence(monkeypatch):
+    item = {'paper_id': 'p1', 'question_ids': ['q'], 'basis': 'abstract', 'reason': '适用性',
+            'applicability_review': {'applicability_reason': '可做对照', 'condition_differences': '仅仿真'}}
+    paper = {'paper_id': 'p1', 'paper_version': 'v2', 'title': 'A & B <img>',
+             'original_links': ['javascript:bad'], 'fulltext_links': ['https://example.invalid/p.pdf#page=2']}
+    quote = '冗长的逐字引文' * 500
+    analysis = {'paper_id': 'p1', 'paper_version': 'v2', 'status': 'partial',
+                'claims': [{'claim_id': 'c1', 'text': '无关结果'},
+                           {'claim_id': 'c2', 'text': '选对率提高', 'kind': 'system_inference',
+                            'supports': [{'evidence_id': 'e', 'quote': quote}]}],
+                'findings': ['c1', 'c2'], 'relevance_to_questions': {'q': ['c2']},
+                'evidence': [{'evidence_id': 'e', 'provenance': [{'page_no': 7}]}],
+                'reading_scope': {'visual_review': [{'details': {'legend': [quote]}}]},
+                'research_suggestions': [{'text': '重复的建议'}]}
+    event = {'event_id': 'event', 'status': 'partial', 'analyses': [analysis],
+             'input': {'research_questions': [{'id': 'q', 'description': '如何评估？；所需方法：搜索提示'}]},
+             'discovery': {'candidates': [paper], 'recommendations': [item]},
+             'synthesis': {'insights': [{'question_id': 'q', 'category': 'experiment_proposal',
+                                         'text': '交换位置', 'conditions_and_limits': '固定指令',
+                                         'references': [{'paper_id': 'p1', 'claim_id': 'c2'}]}]}}
+    args = ({'title': '测试项目'}, event, {}, 'http://localhost:8768')
+    plain, html = project_daily_email._body(*args)
+    for body in (plain, html):
+        assert body.index('交换位置') < body.index('选对率提高')
+        assert '推断' in body and '仅仿真' in body and '固定指令' in body
+        assert 'p.pdf#page=7' in body and '#reading?event=event' in body
+        for unwanted in ('冗长', '无关结果', '搜索提示', '重复的建议', 'javascript:'):
+            assert unwanted not in body
+    assert 'A &amp; B &lt;img&gt;' in html and '<img>' not in html and '&amp;paper=p1' in html
+    assert 'A & B <img>' in plain and '&paper=p1' in plain
+
+    smtp = project_daily_email.account_email
+    sent = []
+    class Transport:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+        def send_message(self, message):
+            sent.append(message)
+
+    monkeypatch.setattr(smtp.smtplib, 'SMTP_SSL', lambda *args, **kwargs: Transport())
+    mailer = smtp.SMTPMailer('example.invalid', 465, 'source@example.invalid', args[-1], '', '', 'ssl')
+    mailer.send_daily_report('target@example.invalid', '日报', plain, html)
+    message, = sent
+    assert message.get_content_type() == 'multipart/alternative'
+    assert [part.get_content().strip() for part in message.iter_parts()] == [plain, html]
+
+    analysis['paper_version'] = 'v1'
+    for body in project_daily_email._body(*args):
+        assert '选对率提高' not in body and '#page=7' not in body
+        assert '论文摘要' in body and '暂无深读结论' in body
 
 
 def test_smtp_disconnect_before_acknowledgement_is_distinct_from_disconnect_on_quit(monkeypatch):
@@ -355,7 +411,7 @@ def test_desktop_daily_delivers_only_opted_in_reports(workspace, tmp_path, monke
                                  'authorization_code': 'smtp-test-fixture', 'port': 465, 'security': 'ssl'})
     messages = []
     monkeypatch.setattr(desktop_mail.SMTPMailer, 'send_daily_report',
-                        lambda self, to, subject, body: messages.append((self.sender, to, subject, body)))
+                        lambda self, to, subject, body, html: messages.append((self.sender, to, subject, body)))
 
     if mail_pref != 'off':
         update_project_automation(store, account, {'project_id': pid, 'email_enabled': True})
@@ -543,7 +599,7 @@ def test_auto_email_serializes_overlapping_delivery(workspace, monkeypatch):
     class Mailer:
         origin = 'https://example.invalid'
 
-        def send_daily_report(self, email, subject, body):
+        def send_daily_report(self, email, subject, body, html):
             recipients.append(email)
             sending.set()
             assert release.wait(5)
