@@ -6,7 +6,7 @@ from neuroei.discovery import select_recommendations
 from neuroei.discovery_adaptive import expand_empty_discovery
 from neuroei.discovery_contract import Candidate, RecommendationRequest
 from neuroei.discovery_reviewed_ranker import ReviewedPaperFlowRanker, order_reviewed_matches
-from test_recommendation_events import empty, request
+from recommendation_samples import empty, request
 
 
 def candidate(paper_id, title):

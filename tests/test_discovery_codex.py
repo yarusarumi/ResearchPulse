@@ -6,7 +6,7 @@ from neuroei.discovery_codex import CodexSourceRecovery, Lead, Leads
 from neuroei.discovery_sources import DiscoverySources
 from neuroei.models import PaperRecord, SourceResult
 from neuroei.store import Store
-from test_recommendation_events import request
+from recommendation_samples import request
 
 
 def test_codex_rechecks_identifiers_and_only_runs_for_source_failure(tmp_path, monkeypatch):

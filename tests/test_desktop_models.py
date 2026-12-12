@@ -42,7 +42,7 @@ def test_deepseek_only_uses_dpapi_key_after_new_process(profile, tmp_path, monke
 
     result = subprocess.run([sys.executable, '-c',
                              'from neuroei import ai_backend; print(ai_backend.selected(), ai_backend.deepseek_available())'],
-                            capture_output=True, text=True, check=True, timeout=10)
+                            cwd='src', capture_output=True, text=True, check=True, timeout=10)
     assert result.stdout.strip() == 'deepseek True'
 
     def fake_get(url, *, headers, timeout, follow_redirects):

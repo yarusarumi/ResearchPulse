@@ -417,6 +417,33 @@ def visible_events(store, *, user_id, projects):
         e.get('created_at', e['date']+'T00:00:00+08:00')).timestamp(), e["event_id"]), reverse=True)
 
 
+def _member_analysis(analysis, question_ids):
+    """Send only blocks actually displayed, keeping the saved reading intact for recovery."""
+    row = {key: analysis[key] for key in (
+        'paper_id', 'paper_version', 'status', 'methods', 'findings', 'limitations', 'research_suggestions',
+        'claims', 'warnings', 'analyzed_at', 'problem', 'relevance_to_questions') if key in analysis}
+    scope = analysis.get('reading_scope') or {}
+    gaps = evidence_gaps(analysis, question_ids)
+    used = {ref['evidence_id'] for claim in analysis.get('claims', []) for ref in claim.get('supports', [])}
+    used.update(gap['evidence_id'] for gap in gaps if gap.get('evidence_id'))
+    for query in (scope.get('targeted_evidence') or {}).get('queries', []):
+        used.update(query.get('evidence_ids', []))
+    row['evidence'] = [{key: value for key, value in block.items() if key not in ('file', 'table')}
+                       for block in analysis.get('evidence', []) if block['evidence_id'] in used]
+    visible = {key: scope[key] for key in (
+        'missing', 'fulltext_acquisition', 'targeted_evidence', 'visual_review') if key in scope}
+    checkpoint = scope.get('paperqa_checkpoint') or {}
+    visible.update(evidence_gaps=gaps, documents=[None] * len(scope.get('documents', [])),
+                   parser={'scan_fallback': bool(scope.get('parser', {}).get('scan_fallback'))},
+                   agent_review=bool(scope.get('agent_review')),
+                   paperqa_checkpoint={key: [None] * len(checkpoint.get(key, [])) for key in (
+                       'provider_validation_rejections', 'condition_validation_rejections', 'semantic_validation_rejections')})
+    row['reading_scope'] = visible
+    for key in ('rejected_claims', 'rejected_suggestions'):
+        row[key] = [None] * len(analysis.get(key, []))
+    return row
+
+
 def member_event(event):
     row = dict(event)
     _mark_incomplete_synthesis(row)
@@ -430,11 +457,7 @@ def member_event(event):
     if analyses := event.get('analyses'):
         questions = {r['paper_id']: r.get('question_ids', ()) for r in
                      (event.get('discovery') or {}).get('recommendations', [])}
-        row['analyses'] = [
-            {**analysis, 'reading_scope': {**(analysis.get('reading_scope') or {}),
-             'evidence_gaps': evidence_gaps(analysis, questions.get(analysis['paper_id'], ()))}}
-            for analysis in analyses
-        ]
+        row['analyses'] = [_member_analysis(a, questions.get(a['paper_id'], ())) for a in analyses]
     for key in ('before_recovery', 'before_discovery_recovery'):
         if key in event:
             row[key] = member_event(event[key])

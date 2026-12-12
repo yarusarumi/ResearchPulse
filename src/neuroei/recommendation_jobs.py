@@ -82,6 +82,9 @@ def member_job(job):
     public = {**{key: value for key, value in job.items() if key not in internal},
               'snapshot': {key: value for key, value in job['snapshot'].items() if key not in private}}
     snapshot = job['snapshot']
+    # Job cards use source counts and warnings. The journal bodies live in the saved run.
+    if 'batch' in snapshot:
+        public['snapshot']['batch'] = {k: v for k, v in snapshot['batch'].items() if k != 'records'}
     if job['action'].startswith('project_understanding') and snapshot.get('analysis_mode') == 'imported':
         public['can_continue_import'] = (
             job['status'] == 'canceled' and bool(job.get('ended_at'))
@@ -259,9 +262,9 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
                     if analysis_mode == 'daily':
                         snapshot['feishu_daily_policy'] = DAILY_SCOPE_POLICY
                         identity.append(DAILY_SCOPE_POLICY)
-            except FolderUnavailable:
-                manifest = None
-                snapshot['feishu_manifest'] = manifest
+            except FolderUnavailable as exc:
+                snapshot['feishu_manifest'] = None
+                snapshot['feishu_folder_error'] = str(exc)
     elif action == 'progress':
         if not {'action', 'request_id'} <= set(payload) <= {'action', 'request_id', 'question_ids', 'auto_email'}:
             raise ValueError('Explicit request required')

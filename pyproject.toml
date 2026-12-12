@@ -37,6 +37,7 @@ paperflow = { git = "https://github.com/OpenRaiser/PaperFlow", rev = "4a835e7374
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["src", "."]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/neuroei"]

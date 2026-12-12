@@ -756,8 +756,23 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                 elif parsed.path == '/api/recommendation-events':
                     from .recommendation_events import member_event, visible_events
                     events = visible_events(store, user_id=account['user_id'], projects=auth.projects_for(store, account))
-                    self.reply(200, {'events': [member_event(event) for event in events],
-                                     'modules_connected': True, 'live_triggers_enabled': False})
+                    if 'journal' in query:
+                        event = next((e for e in events if e['event_id'] == query['journal']), None)
+                        records = (((event or {}).get('input') or {}).get('journal_input') or {}).get('records', [])
+                        index = int(query.get('index', '-1'))
+                        if not 0 <= index < len(records):
+                            self.reply(404, {'error': '这份日报记录已不可用。'})
+                            return
+                        self.reply(200, {'blocks': records[index]['blocks']})
+                        return
+                    rows = [member_event(event) for event in events]
+                    if query.get('view') == 'workbench':
+                        for row in rows:
+                            if journal := row['input'].get('journal_input'):
+                                row['input']['journal_input'] = {**journal, 'deferred': True, 'records': [
+                                    {'source_id': r['source_id'], 'record_date': r.get('record_date')}
+                                    for r in journal['records']]}
+                    self.reply(200, {'events': rows, 'modules_connected': True, 'live_triggers_enabled': False})
                 elif parsed.path == '/api/recommendation-deliveries':
                     from .recommendation_handoff import initial_review_questions
 
@@ -766,6 +781,9 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                     rows = [row for row in store.list('recommendation_delivery')
                             if row['user_id'] == account['user_id'] and not scope_deleted(row, deleted)
                             and (allowed is None or row['project_id'] in allowed)]
+                    if query.get('view') == 'workbench':
+                        rows = [row for row in rows if row['status'] == 'awaiting_review'
+                                and (row.get('trigger_details') or {}).get('selection') != 'explicit_import']
                     rows = [{**row, 'suggested_question_ids': initial_review_questions(store, row)}
                             if row['status'] == 'awaiting_review' else row for row in rows]
                     self.reply(200, {'deliveries': rows})

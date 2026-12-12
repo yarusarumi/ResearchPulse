@@ -1,9 +1,7 @@
 """Exercise the 05:00 daily chain with an isolated store and no external services."""
-import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import date
-from pathlib import Path
 from smtplib import SMTPAuthenticationError, SMTPServerDisconnected
 from threading import Event
 from types import SimpleNamespace
@@ -18,7 +16,7 @@ from neuroei.recommendation_pipeline import progress
 from neuroei.recommendation_worker import execute_understanding, execution, run_loop
 from neuroei.research_workspace import create_project, update_project_automation
 from neuroei.store import Store
-from test_recommendation_events import empty, request
+from recommendation_samples import empty, request, sample_analysis, sample_candidate
 
 STAMP = '2026-11-19T05:00:00+08:00'
 
@@ -256,6 +254,16 @@ def test_desktop_status_uses_scheduled_run_and_project_start_date(workspace, tmp
     assert status['email'] is None
 
 
+def finish_report(store, payload):
+    def completed(job, owner):
+        event = {**saved_event(store, job, owner), 'status': 'completed', 'reason': 'completed',
+                 'input': {'research_questions': payload['research_questions']}}
+        store.put('recommendation_event', event['event_id'], event)
+        return event
+
+    return jobs.process_one(store, execute=completed)
+
+
 def test_desktop_retries_failed_delivery_using_the_saved_event(workspace, tmp_path, monkeypatch):
     store, account, pid = workspace
     monkeypatch.setenv(desktop_models.PROFILE_ENV, str(tmp_path))
@@ -273,13 +281,7 @@ def test_desktop_retries_failed_delivery_using_the_saved_event(workspace, tmp_pa
 
     monkeypatch.setattr(desktop_mail.SMTPMailer, 'send_daily_report', smtp_fail)
 
-    def completed(job, owner):
-        event = {**saved_event(store, job, owner), 'status': 'completed', 'reason': 'completed',
-                 'input': {'research_questions': payload['research_questions']}}
-        store.put('recommendation_event', event['event_id'], event)
-        return event
-
-    job = jobs.process_one(store, execute=completed)
+    job = finish_report(store, payload)
     job_id = job['job_id']
     failure = store.get('auto_email_delivery', job_id)
     assert failure['status'] == 'failed'
@@ -434,13 +436,7 @@ def test_desktop_daily_delivers_only_opted_in_reports(workspace, tmp_path, monke
     child, = [job for job in store.list('recommendation_job') if job['action'] == 'progress']
     assert child['snapshot']['review_question_ids'] == ['q1', 'q2']
 
-    def completed(job, owner):
-        event = {**saved_event(store, job, owner), 'status': 'completed', 'reason': 'completed',
-                 'input': {'research_questions': payload['research_questions']}}
-        store.put('recommendation_event', event['event_id'], event)
-        return event
-
-    finished = jobs.process_one(store, execute=completed)
+    finished = finish_report(store, payload)
     project_daily_email.send_daily_report(store, account, finished)
     if mail_pref == 'on':
         message, = messages
@@ -493,10 +489,10 @@ def test_restart_resumes_saved_daily_recommendation(workspace, mailbox, monkeypa
         'reason': 'awaiting_review', '_auto_review_requests': [payload['request_id']]})
     queued, = [job for job in store.list('recommendation_job') if job['action'] == 'progress']
 
-    paper = json.loads(Path('examples/discovery/output.json').read_text(encoding='utf-8'))['candidates'][0]
+    paper = sample_candidate()
     candidates = [paper, {**paper, 'paper_id': 'doi:another'}]
     paper_ids = [row['paper_id'] for row in candidates]
-    fixture = json.loads(Path('tests/fixtures/contracts_v1/AnalysisResult.json').read_text(encoding='utf-8'))
+    fixture = sample_analysis()
     searches, readings = [], []
     interrupted = False
 
@@ -651,3 +647,36 @@ def test_automatic_search_preserves_manual_subset_and_reuses_full_results(worksp
                              automatic=True) == full
     assert len(mailbox) == 1
     assert store.get('recommendation_job', parent['job_id'])['status'] == 'completed'
+
+
+def test_failed_listing_hint_and_last_delivery_are_separate(workspace, tmp_path, monkeypatch):
+    from neuroei.feishu_folders import FolderUnavailable
+
+    store, account, pid = workspace
+    yesterday = schedule(store)
+    job = store.get('recommendation_job', yesterday['job_id'])
+    job.update(status='completed', reason='awaiting_review')
+    store.put('recommendation_job', job['job_id'], job)
+    previous = {**job, 'job_id': 'progress', 'action': 'progress', 'event_id': 'published'}
+    store.put('recommendation_job', 'progress', previous)
+    store.put('auto_email_delivery', 'progress', {'status': 'sent', 'sent_at': '2026-11-19T01:00:00Z'})
+
+    def offline(*args):
+        raise FolderUnavailable('飞书连接暂时不可用，请检查网络后重试。')
+
+    monkeypatch.setattr('neuroei.feishu_folders.freeze_folder', offline)
+    current = schedule(store, '2026-11-20T05:00:00+08:00')
+    row = store.get('recommendation_job', current['job_id'])
+    row.update(status='failed', reason='source_failed')
+    store.put('recommendation_job', row['job_id'], row)
+    monkeypatch.setattr(desktop_daily, '_windows_task', lambda *args: {'status': 'ready'})
+    project = {'project_id': pid, 'initialized': True, 'feishu': True,
+               'automation': {'daily_enabled': True, 'email_enabled': True}}
+    desktop_daily.workspace_daily_state(store, account, tmp_path, [project])
+    daily = project['desktop_daily']
+    assert '检查网络' in daily['last_check']['folder_error']
+    assert daily['email']['at'] != daily['last_check']['at']
+    assert daily['email']['event_id'] == 'published' and daily['email']['sent_at'] == '2026-11-19T01:00:00Z'
+    assert daily['recommendation'] is None
+    assert 'records' not in jobs.member_job(row)['snapshot']['batch']
+    assert 'records' in row['snapshot']['batch']

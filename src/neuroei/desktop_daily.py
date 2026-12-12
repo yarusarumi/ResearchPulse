@@ -63,7 +63,8 @@ def workspace_daily_state(store, owner, profile, projects):
                    json_extract(job.body,'$.created_at'), json_extract(job.body,'$.status'),
                    json_extract(job.body,'$.reason'), json_extract(job.body,'$.snapshot.auto_email'),
                    json_extract(job.body,'$.event_id'), json_extract(mail.body,'$.status'),
-                   json_extract(mail.body,'$.reason'), json_extract(job.body,'$.started_at')
+                   json_extract(mail.body,'$.reason'), json_extract(job.body,'$.started_at'),
+                   json_extract(job.body,'$.snapshot.feishu_folder_error'), json_extract(mail.body,'$.sent_at')
             FROM objects AS job
             LEFT JOIN objects AS mail ON mail.kind='auto_email_delivery' AND mail.id=job.id
             WHERE job.kind='recommendation_job' AND json_extract(job.body,'$.user_id')=?
@@ -71,17 +72,20 @@ def workspace_daily_state(store, owner, profile, projects):
             ORDER BY json_extract(job.body,'$.created_at') DESC, json_extract(job.body,'$.queued_at') DESC
         """, (owner['user_id'],)).fetchall()
     checks, outcomes, deliveries = {}, {}, {}
-    for job_id, project_id, action, stamp, status, reason, auto_email, event, mail, mail_reason, started in rows:
+    for job_id, project_id, action, stamp, status, reason, auto_email, event, mail, mail_reason, started, folder_error, sent_at in rows:
         if project_id not in pending:
             continue
         job = {'job_id': job_id, 'at': stamp, 'started_at': started, 'status': status, 'reason': reason, 'event_id': event}
         if action == 'project_understanding':
+            if folder_error:
+                job['folder_error'] = folder_error
             checks.setdefault(project_id, job)
         if action != 'progress':
             continue
         outcomes.setdefault(project_id, job)
         if auto_email and (mail or status in ('queued', 'processing') or (event and status in ('completed', 'partial', 'skipped'))):
-            deliveries.setdefault(project_id, {'job_id': job_id, 'at': stamp, 'status': mail or 'pending',
+            deliveries.setdefault(project_id, {'job_id': job_id, 'at': stamp, 'sent_at': sent_at,
+                                                'event_id': event, 'status': mail or 'pending',
                                                 'reason': mail_reason, 'can_retry': mail == 'failed' and bool(event)})
     for project_id, project in pending.items():
         automation = project['automation']

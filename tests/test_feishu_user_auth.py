@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 import httpx
 import pytest
-from cryptography.fernet import Fernet
+from feishu_samples import PASSWORD, SCOPE, identity, member, oauth_env, tokens  # noqa: F401
 
 from neuroei import accounts, feishu_user_auth
 from neuroei.feishu_user_auth import (
@@ -25,32 +25,8 @@ from neuroei.feishu_user_auth import (
 from neuroei.portal import make_server
 from neuroei.store import Store
 
-SCOPE = 'offline_access drive:drive:readonly docx:document:readonly'
-PASSWORD = 'review-password-1'
 APP_INPUT = {'app_id': 'cli_alice', 'app_secret': 'alice-app-secret'}
 PERSONAL_APP = {'client_id': APP_INPUT['app_id'], 'client_secret': APP_INPUT['app_secret']}
-
-
-@pytest.fixture
-def oauth_env(monkeypatch):
-    monkeypatch.delenv('NEUROEI_DESKTOP', raising=False)
-    monkeypatch.setenv('FEISHU_APP_ID', 'offline-app-id')
-    monkeypatch.setenv('FEISHU_APP_SECRET', 'offline-app-secret')
-    monkeypatch.setenv('NEUROEI_PUBLIC_ORIGIN', 'https://research.example.test')
-    monkeypatch.setenv('NEUROEI_FEISHU_TOKEN_KEY', Fernet.generate_key().decode())
-
-
-def tokens(prefix='user', *, expires=7200):
-    return {'access_token': prefix+'-access-secret', 'refresh_token': prefix+'-refresh-secret',
-            'expires_in': expires, 'refresh_token_expires_in': 604800, 'scope': SCOPE}
-
-
-def identity(login='alice'):
-    return {'open_id': 'open-'+login, 'name': login.title()}
-
-
-def member(store, login='alice'):
-    return accounts.create(store, login, login.title(), PASSWORD, 'member')
 
 
 def test_connection_status_distinguishes_refreshable_and_expired_grants(oauth_env, monkeypatch, tmp_path):
@@ -350,3 +326,32 @@ def test_portal_starts_oauth_and_callback_cleans_browser_url(oauth_env, monkeypa
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("failure, expected", [("timeout", 2), (503, 2), (403, 1), (429, 1)])
+def test_folder_listing_retries_only_transient_get(monkeypatch, failure, expected):
+    from neuroei import feishu_folders as folders
+
+    calls = []
+
+    def handler(request):
+        calls.append(request.method)
+        if len(calls) == 1:
+            if failure == "timeout":
+                raise httpx.ConnectTimeout("private diagnostic")
+            return httpx.Response(failure, json={"code": 1})
+        return httpx.Response(200, json={"code": 0, "data": {"files": [], "has_more": False}})
+
+    client = folders.SharedFolder(None, {}, "https://example.feishu.cn/drive/folder/abc",
+                                  transport=httpx.MockTransport(handler), grant_id="test")
+    monkeypatch.setattr(client, "_authenticate", lambda: {})
+    monkeypatch.setattr(folders.time, "sleep", lambda _: None)
+    try:
+        if expected == 2:
+            assert list(client.catalog()) == ["abc"]
+        else:
+            with pytest.raises(folders.FolderUnavailable, match="拒绝读取文件夹|请求过于频繁"):
+                client.catalog()
+        assert calls == ["GET"] * expected
+    finally:
+        client.close()

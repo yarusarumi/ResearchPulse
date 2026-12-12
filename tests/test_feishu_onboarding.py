@@ -12,7 +12,7 @@ import pytest
 from neuroei import feishu_folders, feishu_user_auth
 from neuroei.portal import make_server
 from neuroei.store import Store
-from test_feishu_user_auth import identity, member, oauth_env, tokens  # noqa: F401
+from feishu_samples import identity, member, oauth_env, tokens  # noqa: F401
 
 
 @pytest.mark.skipif(os.environ.get('NEUROEI_BROWSER_TESTS') != '1', reason='Opt-in Playwright release gate')

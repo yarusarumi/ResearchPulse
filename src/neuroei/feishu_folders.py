@@ -215,16 +215,24 @@ class SharedFolder(Feishu):
         return authorization(self.store, self.account, expected_grant_id=self.grant_id, http=self.http)
 
     def _get(self, path, headers=None, **kwargs):
-        try:
-            response = self.http.get(path, headers=self._authenticate(), **kwargs)
-        except FeishuAuthorizationRequired:
-            raise
-        except httpx.TransportError as exc:
-            raise DocumentReadUnavailable('飞书连接暂时不可用。') from exc
+        listing = path == '/drive/v1/files'
+        auth = self._authenticate()
+        # A failed directory listing blocks the whole daily check. Retry only its read-only GET.
+        for attempt in range(2):
+            try:
+                response = self.http.get(path, headers=auth, **kwargs)
+            except httpx.TransportError as exc:
+                if not listing or attempt:
+                    raise DocumentReadUnavailable('飞书连接暂时不可用，请检查网络后重试。') from exc
+            else:
+                if not listing or attempt or response.status_code not in (408, 500, 502, 503, 504):
+                    break
+            time.sleep(1)
         if response.status_code == 401:
             invalidate_grant(self.store, self.account['user_id'], self.grant_id)
             raise FeishuAuthorizationRequired('飞书授权已失效，请重新授权。')
-        listing = path == '/drive/v1/files'
+        if listing and response.status_code == 429:
+            raise FolderUnavailable('飞书请求过于频繁，请稍后重试。')
         if _document_unavailable(response.status_code) and not (listing and response.status_code == 403):
             raise DocumentReadUnavailable(f'飞书 HTTP {response.status_code}')
         try:

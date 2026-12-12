@@ -61,7 +61,7 @@ def codex_portal(tmp_path, monkeypatch):
     monkeypatch.setattr('neuroei.desktop.webbrowser.open', launch_urls.append)
 
     server = make_server(store, 0, desktop=desktop, legacy_execution_enabled=False)
-    desktop.host = f'localhost:{server.server_port}'
+    desktop.host = f'127.0.0.1:{server.server_port}'
     desktop.origin = 'http://' + desktop.host
     worker = Thread(target=server.serve_forever, daemon=True)
     worker.start()
@@ -148,3 +148,29 @@ def test_codex_login_and_model_picker_in_edge(codex_portal):
     assert [entry['codex_effort'] for entry in saves] == ['high', 'medium']
     assert [entry['codex_fast'] for entry in saves] == [False, True]
     assert [entry['codex_image_workers'] for entry in saves] == [4, 3]
+
+
+def test_workbench_only_loads_authorized_journal_text_on_request(codex_portal):
+    from neuroei import accounts
+
+    origin, browser_url, _, _, store = codex_portal
+    owner = accounts.by_login(store, 'local-researcher')
+    journal = {'source_id': 'sample', 'blocks': [{'text': 'saved journal'}]}
+    event = {'event_id': 'mine', 'user_id': owner['user_id'], 'project_id': None, 'mode': 'progress',
+             'date': '2026-12-12', 'status': 'skipped', 'reason': 'no_update', 'analyses': [],
+             'input': {'journal_input': {'records': [journal]}}}
+    store.put('recommendation_event', 'mine', event)
+    store.put('recommendation_event', 'other', {**event, 'event_id': 'other', 'user_id': 'another'})
+    endpoint = '/api/recommendation-events'
+    with httpx.Client(base_url=origin, trust_env=False) as client:
+        session = client.post('/api/desktop/open', headers={'Origin': origin},
+                              json={'token': browser_url.split('#')[1]})
+        assert session.status_code == 200
+        result = client.get(endpoint, params={'view': 'workbench'})
+        assert 'saved journal' not in result.text
+        row, = result.json()['events']
+        assert row['input']['journal_input']['records'] == [{'source_id': 'sample', 'record_date': None}]
+        assert client.get(endpoint, params={'journal': 'mine', 'index': 0}).json()['blocks'] == journal['blocks']
+        for key, index in [('other', 0), ('mine', -1), ('mine', 1)]:
+            assert client.get(endpoint, params={'journal': key, 'index': index}).status_code == 404
+        assert client.get(endpoint).json()['events'][0]['input'] == event['input']

@@ -34,7 +34,7 @@ def test_desktop_bootstrap_and_settings(tmp_path, monkeypatch):
     store = Store(desktop.store_path)
     desktop.initialize(store)
     server = make_server(store, 0, desktop=desktop, legacy_execution_enabled=False)
-    desktop.host = f'localhost:{server.server_port}'
+    desktop.host = f'127.0.0.1:{server.server_port}'
     desktop.origin = 'http://' + desktop.host
     browser_opens = []
     monkeypatch.setattr('neuroei.desktop.webbrowser.open', browser_opens.append)

@@ -46,26 +46,8 @@ def reading_context(store, account, projects, event_id, paper_id):
     analysis = next((a for a in event.get('analyses', []) if a['paper_id'] == paper_id), None)
     if analysis and analysis.get('paper_version') not in (None, paper.get('paper_version')):
         raise ValueError('论文与分析版本不一致。')
-    # Keep native evidence/rendering fields; exclude provider diagnostics and cost/call metadata.
-    displayed_analysis = {key: value for key, value in analysis.items() if key in (
-        'paper_id', 'paper_version', 'status', 'reading_scope', 'methods', 'findings', 'limitations',
-        'research_suggestions', 'claims', 'evidence', 'warnings', 'analyzed_at', 'problem',
-        'rejected_claims', 'rejected_suggestions', 'relevance_to_questions')} if analysis else None
     member = member_event(event)
-    if displayed_analysis:
-        scope = analysis.get('reading_scope') or {}
-        displayed_analysis['reading_scope'] = {key: scope[key] for key in (
-            'missing', 'fulltext_acquisition', 'targeted_evidence', 'visual_review') if key in scope}
-        gaps = next(a['reading_scope']['evidence_gaps'] for a in member['analyses'] if a['paper_id'] == paper_id)
-        displayed_analysis['reading_scope'].update(
-            evidence_gaps=gaps,
-            documents=[None] * len(scope.get('documents', [])),
-            parser={'scan_fallback': bool(scope.get('parser', {}).get('scan_fallback'))},
-            agent_review=bool(scope.get('agent_review')),
-            paperqa_checkpoint={key: [None] * len(scope.get('paperqa_checkpoint', {}).get(key, [])) for key in (
-                'provider_validation_rejections', 'condition_validation_rejections', 'semantic_validation_rejections')})
-        for key in ('rejected_claims', 'rejected_suggestions'):
-            displayed_analysis[key] = [None] * len(analysis.get(key, []))
+    displayed_analysis = next((a for a in member.get('analyses', []) if a['paper_id'] == paper_id), None)
     displayed = {'paper': paper, 'recommendation': recommendation, 'analysis': displayed_analysis,
                  'input': member['input']}
     snapshot = {**displayed, 'analysis': analysis, 'input': event.get('input') or {}}

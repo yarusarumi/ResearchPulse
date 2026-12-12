@@ -1,5 +1,4 @@
 import json
-from pathlib import Path
 
 import pytest
 
@@ -12,22 +11,13 @@ from neuroei.recommendation_events import (
     visible_events,
 )
 from neuroei.store import Store
-
-
-def request():
-    return json.loads(Path('tests/fixtures/paper_analysis_input.json').read_text(encoding='utf-8'))['request']
-
-
-def empty(req):
-    return {'schema_version': '1', 'request_id': req['request_id'], 'status': 'completed',
-            'candidates': [], 'recommendations': [], 'source_runs': [], 'warnings': [],
-            'user_id': req['user_id'], 'decisions': [], 'audit': {}}
+from recommendation_samples import empty, reader_input, request, sample_analysis, sample_candidate
 
 
 def test_reading_recovery_keeps_a_short_cache_path_and_separate_attempt(tmp_path):
     from neuroei.recommendation_reader import ConfiguredReader
 
-    fixture = json.loads(Path('tests/fixtures/paper_analysis_input.json').read_text(encoding='utf-8'))
+    fixture = reader_input()
     paper, req = fixture['paper'], fixture['request']
     store = Store(tmp_path / 'portable-profile' / 'workspace')
     try:
@@ -149,14 +139,14 @@ def test_recovery_does_not_rediscover_or_drop_prior_results(tmp_path, initial_un
     store = Store(tmp_path)
     req = request()
     result = empty(req)
-    candidate = json.loads(Path('examples/discovery/output.json').read_text(encoding='utf-8'))['candidates'][0]
+    candidate = sample_candidate()
     second = {**candidate, 'paper_id': 'doi:another'}
     result['candidates'] = [candidate, second]
     result['recommendations'] = [{'paper_id': p['paper_id'], 'question_ids': ['q1'], 'reason': 'fixture',
         'basis': 'title', 'ranking_basis': {}, 'source_refs': {'q1': req['research_questions'][0]['source_refs']}}
         for p in result['candidates']]
     def reading(p, r):
-        out = json.loads(Path('tests/fixtures/contracts_v1/AnalysisResult.json').read_text(encoding='utf-8'))
+        out = sample_analysis()
         return {**out, 'status': 'partial', 'paper_id': p['paper_id'], 'paper_version': p['paper_version']}
     def initial(p, r):
         if p['paper_id'] == second['paper_id']:
@@ -196,7 +186,7 @@ def test_each_paper_reads_only_associated_questions_before_and_after_recovery(tm
         'question_evidence_gates': {qid: {'source_refs': [qid + ':note'], 'query_refs': [query],
             'all_of': [{'any_of': ['robot']}, {'any_of': ['control']}]} for qid, query in zip(ids, req['queries'])},
     }
-    candidate = json.loads(Path('examples/discovery/output.json').read_text(encoding='utf-8'))['candidates'][0]
+    candidate = sample_candidate()
     other = {**candidate, 'paper_id': 'doi:other'}
     associated = {candidate['paper_id']: ['q1', 'q7'], other['paper_id']: ['q10']}
     result = empty(req)
@@ -214,7 +204,7 @@ def test_each_paper_reads_only_associated_questions_before_and_after_recovery(tm
         assert scoped.queries == [f'query for {qid}' for qid in qids]
         assert set(scoped.constraints['question_evidence_gates']) == set(qids)
         calls.append(paper['paper_id'])
-        out = json.loads(Path('tests/fixtures/contracts_v1/AnalysisResult.json').read_text(encoding='utf-8'))
+        out = sample_analysis()
         return {**out, 'status': 'completed', 'paper_id': paper['paper_id'], 'paper_version': paper['paper_version'],
                 'reading_scope': {'documents': ['offline-fixture']}}
 
@@ -274,7 +264,7 @@ def test_discovery_recovery_keeps_failed_snapshot_and_original_request(tmp_path,
 def test_discovery_recovery_snapshots_only_unresolved_initial_selections(tmp_path):
     store, req = Store(tmp_path), request()
     output = empty(req)
-    candidate = json.loads(Path('examples/discovery/output.json').read_text(encoding='utf-8'))['candidates'][0]
+    candidate = sample_candidate()
     output.update(status='partial', candidates=[{**candidate, 'paper_version': None, 'versions': []}],
                   recommendations=[{'paper_id': candidate['paper_id'], 'question_ids': ['q1'],
                       'reason': 'Title-only lead', 'basis': 'title', 'ranking_basis': {},
@@ -317,7 +307,7 @@ def test_zero_claim_stage_failure_keeps_other_readings_history_and_bounded_recov
     """Production failure shape replay; synthetic claims test persistence, not scientific quality."""
     store, req = Store(tmp_path), request()
     result = empty(req)
-    candidate = json.loads(Path('examples/discovery/output.json').read_text(encoding='utf-8'))['candidates'][0]
+    candidate = sample_candidate()
     good_before, bad, good_after, unresolved = ['doi:good-before', 'doi:stage-failed', 'doi:good-after', 'doi:unresolved']
     result.update(status='partial', warnings=['source coverage incomplete'])
     result['candidates'] = [{**candidate, 'paper_id': pid} for pid in (good_before, bad, good_after)]
@@ -328,7 +318,7 @@ def test_zero_claim_stage_failure_keeps_other_readings_history_and_bounded_recov
     calls = []
 
     def reading(p, r, *, failed=False):
-        out = json.loads(Path('tests/fixtures/contracts_v1/AnalysisResult.json').read_text(encoding='utf-8'))
+        out = sample_analysis()
         out.update(request_id=r['request_id'], user_id=r['user_id'], paper_id=p['paper_id'],
                    paper_version=p['paper_version'], status='partial',
                    reading_scope={'documents': ['offline-document:'+p['paper_id']], 'fulltext_acquisition': 'available'},
@@ -420,7 +410,7 @@ def test_failed_synthesis_marks_event_partial_and_retains_completed_readings(tmp
 
     req = request()
     discovery = empty(req)
-    candidate = json.loads(Path('examples/discovery/output.json').read_text(encoding='utf-8'))['candidates'][0]
+    candidate = sample_candidate()
     discovery['candidates'] = [candidate, {**candidate, 'paper_id': 'doi:another'}]
     discovery['recommendations'] = [
         {'paper_id': p['paper_id'], 'question_ids': ['q1'], 'reason': '基于原摘要；可用于对照设计；未读全文。',
@@ -428,7 +418,7 @@ def test_failed_synthesis_marks_event_partial_and_retains_completed_readings(tmp
          'ranking_basis': {}, 'source_refs': {'q1': req['research_questions'][0]['source_refs']}}
         for p in discovery['candidates']
     ]
-    fixture = json.loads(Path('tests/fixtures/contracts_v1/AnalysisResult.json').read_text(encoding='utf-8'))
+    fixture = sample_analysis()
 
     def read(paper, _request):
         return {**fixture, 'paper_id': paper['paper_id'], 'paper_version': paper['paper_version'],
@@ -475,3 +465,56 @@ def test_failed_synthesis_marks_event_partial_and_retains_completed_readings(tmp
     assert '未能完整读取' not in email
     discovery['source_runs'].append({'source': 'pubmed', 'status': 'failed', 'error': 'HTTP 403'})
     assert '有 1 个来源未能完整读取' in _body({'title': 'fixture'}, available, {}, 'https://example.invalid')[0]
+
+
+def test_member_view_preserves_referenced_evidence_without_parser_cache():
+    from neuroei.recommendation_events import member_event
+
+    blocks = [{'evidence_id': key, 'text': key, 'file': 'private/path', 'provenance': [{'page_no': 2}]}
+              for key in ('claim', 'target', 'limit', 'unrelated')]
+    blocks[2].update(text='We did not measure variability.', section='Limitations')
+    analysis = {'paper_id': 'paper', 'claims': [{'claim_id': 'c1', 'supports': [{'evidence_id': 'claim'}]}],
+                'evidence': blocks, 'reading_scope': {'paperqa_reading': {'provider_output': 'internal'},
+                    'paperqa_checkpoint': {'condition_validation_rejections': ['discarded']},
+                    'targeted_evidence': {'queries': [{'evidence_ids': ['target']}]}}}
+    event = {'status': 'completed', 'analyses': [analysis]}
+    visible = member_event({**event, 'before_recovery': event})
+    for entry in (visible, visible['before_recovery']):
+        result = entry['analyses'][0]
+        assert [row['evidence_id'] for row in result['evidence']] == ['claim', 'target', 'limit']
+        assert result['reading_scope']['evidence_gaps'][0]['evidence_id'] == 'limit'
+        assert result['reading_scope']['paperqa_checkpoint']['condition_validation_rejections'] == [None]
+        assert 'paperqa_reading' not in result['reading_scope']
+        assert 'private/path' not in str(result)
+    assert len(analysis['evidence']) == 4 and 'paperqa_reading' in analysis['reading_scope']
+
+
+def test_feedback_is_idempotent_and_bound_to_the_original_reading(tmp_path):
+    from contextlib import closing
+    from uuid import uuid4
+
+    from neuroei.recommendation_feedback import ReadingSnapshotChanged, reading_state, save_reading_feedback
+
+    owner = {'user_id': 'owner'}
+    paper = {'paper_id': 'p', 'paper_version': 'v1', 'versions': ['v1']}
+    event = {'event_id': 'sent', 'user_id': 'owner', 'project_id': 'demo', 'mode': 'progress',
+             'date': '2026-12-11', 'status': 'completed', 'input': {},
+             'discovery': {'candidates': [paper], 'recommendations': [{'paper_id': 'p'}]},
+             'analyses': [{**paper, 'claims': [{'claim_id': 'c', 'text': '初版结论'}]}]}
+    with closing(Store(tmp_path)) as store:
+        store.put('recommendation_event', 'sent', event)
+        context = reading_state(store, owner, ['demo'], 'sent', 'p')['context']
+        payload = {key: context[key] for key in ('event_id', 'paper_id', 'paper_version', 'snapshot_version')}
+        payload.update(feedback_id=str(uuid4()), action='fact_correction', reason='请核对图表')
+        with pytest.raises(PermissionError):
+            save_reading_feedback(store, owner, [], payload)
+        assert not save_reading_feedback(store, owner, ['demo'], payload)['reused']
+        assert save_reading_feedback(store, owner, ['demo'], payload)['reused']
+        with pytest.raises(ValueError, match='反馈编号'):
+            save_reading_feedback(store, owner, ['demo'], {**payload, 'reason': '更改已提交内容'})
+        event['analyses'][0]['claims'][0]['text'] = '修订后结论'
+        store.put('recommendation_event', 'sent', event)
+        with pytest.raises(ReadingSnapshotChanged):
+            save_reading_feedback(store, owner, ['demo'], {**payload, 'feedback_id': str(uuid4())})
+        feedback, = reading_state(store, owner, ['demo'], 'sent', 'p')['feedback']
+        assert feedback['reason'] == '请核对图表' and feedback['snapshot_version'] == payload['snapshot_version']

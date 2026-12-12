@@ -14,7 +14,7 @@ from neuroei.recommendation_worker import execution
 from neuroei.research_workspace import create_project
 from neuroei.store import Store
 from neuroei.wechat_discovery import discover_wechat_accounts
-from test_recommendation_events import empty, request
+from recommendation_samples import empty, request
 
 
 @pytest.mark.parametrize('invalid', [0, 21, True, '7'])

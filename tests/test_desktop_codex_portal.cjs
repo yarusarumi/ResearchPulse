@@ -3,6 +3,7 @@ const path = require('node:path');
 const {chromium} = require('playwright');
 
 const screenshotRoot = process.env.NEUROEI_QA_SCREENSHOTS;
+const testNow = screenshotRoot ? new Date('2026-12-07T13:15:00Z') : new Date();
 const screenshotSizes = [{width:1360,height:900},{width:390,height:800}];
 
 async function screenshot(page, name) {
@@ -27,7 +28,7 @@ async function checkWorkerStartup(page, url) {
     let submitted = 0;
     const workspacePath = '**/api/research-workspace';
     const jobsPath = '**/api/recommendation-jobs';
-    const deliveryPath = '**/api/recommendation-deliveries';
+    const deliveryPath = '**/api/recommendation-deliveries?view=workbench';
     const stamp = '2026-11-20T01:00:00+00:00';
     const project = {project_id:'startup-project', title:'机械臂操控研究', initialized:false, summary:[],
         journals:[{journal_id:'local-journal', title:'机械臂日报', record_date:'2026-11-20'}]};
@@ -43,7 +44,7 @@ async function checkWorkerStartup(page, url) {
         workspaceReads++;
         return route.fulfill({json:{projects:[project], feishu_folders_enabled:dailyFailed}});
     });
-    const failureStamp = new Date().toISOString();
+    const failureStamp = testNow.toISOString();
     const failed = {...canceled, job_id:'daily-failed', snapshot:{...canceled.snapshot, analysis_mode:'daily',
         daily_text_blocks:3},
         status:'failed', reason:'worker_failed', created_at:failureStamp, started_at:failureStamp, ended_at:failureStamp};
@@ -131,11 +132,16 @@ async function checkWorkerStartup(page, url) {
 }
 
 async function checkProgressUpdates(page) {
+    let historyReads = 0;
+    const watchHistory = request => {
+        if (new URL(request.url()).pathname === '/api/recommendation-events') historyReads++;
+    };
+    page.on('request', watchHistory);
     const jobsPath = '**/api/recommendation-jobs';
     const workspacePath = '**/api/research-workspace';
     const project = {project_id:'progress-project', title:'机械臂操控研究', initialized:true, summary:[],
         feishu:{url:'https://example.feishu.cn/drive/folder/journals'}, journals:[]};
-    const stamp = new Date().toISOString();
+    const stamp = testNow.toISOString();
     const job = {job_id:'manual-progress', action:'project_understanding', status:'processing', reason:null,
         snapshot:{project_id:project.project_id, analysis_mode:'manual'}, created_at:stamp, started_at:stamp,
         progress:{stage:'reading_journals', elapsed_minutes:0}};
@@ -157,6 +163,7 @@ async function checkProgressUpdates(page) {
         await component.getByText('已处理 42 / 227 张图片', {exact:true}).waitFor();
         assert.equal(await component.getAttribute('data-state'), 'counted');
         assert.equal(await track.getAttribute('data-original-track'), 'yes');
+        assert.equal(historyReads, 1);
         assert.equal(await track.getAttribute('aria-valuenow'), '18.5');
         assert.equal(await track.getAttribute('aria-valuetext'), '已处理 42 / 227 张图片');
         assert.equal(await track.evaluate(element => getComputedStyle(element, '::before').transitionProperty), 'width');
@@ -167,7 +174,9 @@ async function checkProgressUpdates(page) {
         delete job.progress;
         await page.locator('#project-work').getByText(/所选段落已分析，未生成可用于检索的研究问题/).waitFor();
         await component.waitFor({state:'detached'});
+        assert.equal(historyReads, 2);
     } finally {
+        page.off('request', watchHistory);
         await page.unroute(workspacePath);
         await page.unroute(jobsPath);
     }
@@ -175,7 +184,7 @@ async function checkProgressUpdates(page) {
 
 async function checkQuestionOverview(page) {
     const workspacePath = '**/api/research-workspace';
-    const eventsPath = '**/api/recommendation-events';
+    const eventsPath = '**/api/recommendation-events?view=workbench';
     const readingPath = '**/api/recommendation-reading?**';
     const project = {project_id:'question-overview', title:'机械臂操控研究', initialized:true, summary:[], journals:[]};
     const paper = {paper_id:'arxiv:2611.01234', paper_version:'v1', versions:['v1'], title:'Paired hidden-state controls',
@@ -204,7 +213,7 @@ async function checkQuestionOverview(page) {
         ],
         research_suggestions:[{claim_ids:['c1'],text:'匹配关门后的画面，再交换方块放置位置。',why:'可控制当前画面的可见线索。'}]
     };
-    const stamp = new Date();
+    const stamp = testNow;
     const today = new Intl.DateTimeFormat('sv-SE',{timeZone:'Asia/Shanghai',dateStyle:'short'}).format(stamp);
     const event = {event_id:'overview-event', project_id:project.project_id, mode:'progress', date:today,
         created_at:stamp.toISOString(), status:'partial', input, errors:[],
@@ -215,7 +224,8 @@ async function checkQuestionOverview(page) {
         analyses:[analysis,{...analysis,paper_id:abstractOnly.paper_id,status:'unavailable',claims:[],evidence:[],
             methods:[],limitations:[],research_suggestions:[],rejected_claims:[],reading_scope:{fulltext_acquisition:'unsupported'}}]};
     await page.route(workspacePath, route => route.fulfill({json:{projects:[project], feishu_folders_enabled:true}}));
-    await page.route(eventsPath, route => route.fulfill({json:{events:[event]}}));
+    const saved = [event];
+    await page.route(eventsPath, route => route.fulfill({json:{events:saved}}));
     await page.route(readingPath, route => route.fulfill({json:{paper, recommendation, analysis, input, feedback:[],
         can_submit:true, context:{event_id:event.event_id, date:today, mode:event.mode, paper_version:'v1', snapshot_version:'one'}}}));
     const originalSize = page.viewportSize();
@@ -270,6 +280,10 @@ async function checkQuestionOverview(page) {
         const reading = page.locator('.deep-reading-body');
         const result = reading.getByText('已取得全文 · 有 2 条结论可查原文',{exact:true});
         await result.waitFor();
+        await reading.locator('[data-reading-jump="evidence"]').click();
+        await reading.locator('.reading-evidence h4:focus').waitFor();
+        await reading.locator('[data-reading-jump="back"]').click();
+        await reading.locator('[data-reading-jump="evidence"]:focus').waitFor();
         const excluded = reading.getByText('1 条候选结论未通过原文或实验条件核对，未纳入结果。',{exact:true});
         assert.equal(await excluded.isVisible(),false);
         await reading.getByText('查看核对记录',{exact:true}).click();
@@ -287,6 +301,35 @@ async function checkQuestionOverview(page) {
         await previous.click();
         await dialog.getByRole('heading',{name:'上次推荐与深读',exact:true}).waitFor();
         await dialog.getByRole('button',{name:'关闭',exact:true}).click();
+        project.automation = {daily_enabled:true,email_enabled:true};
+        project.feishu = {url:'https://example.feishu.cn/drive/folder/journals'};
+        project.desktop_daily = {status:'ready',
+            last_check:{at:'2026-11-01T05:00:00+08:00',reason:'updated_without_actionable_need',status:'completed'},
+            email:{at:'2026-10-30T05:00:00+08:00',sent_at:'2026-10-30T01:15:00Z',status:'sent',event_id:event.event_id}};
+        for (let i=0;i<7;i++) saved.unshift({event_id:'recent-'+i, mode:'progress', status:'skipped',
+            date:'2026-10-31', reason:'no_update', project_id:project.project_id, input:{}, analyses:[]});
+        saved[0].input = {journal_input:{deferred:true,records:[{source_id:'sample', record_date:'2026-10-30'}]}};
+        await page.route('**/api/recommendation-events?journal=recent-6&index=0', route =>
+            route.fulfill({json:{blocks:[{text:'原始日报片段',block_id:'line1'}]}}), {times:1});
+        await page.reload();
+        await page.locator('#project').selectOption(project.project_id);
+        const daily = page.locator('[aria-label="本机自动检测状态"]');
+        await daily.getByText(/本次未生成邮件/).waitFor();
+        await daily.getByText(/上次邮件记录.*09:15/).waitFor();
+        await daily.getByRole('link',{name:'查看上次报告'}).click();
+        await page.locator('[data-event-key^="overview-event:"] h2:focus').waitFor();
+        const archive = page.locator('[data-event-key^="recent-6:"]');
+        await archive.getByText('本次运行详情', {exact:true}).click();
+        await archive.locator('[data-journal-event] summary').click();
+        await archive.getByText('原始日报片段', {exact:false}).first().waitFor();
+        for (const term of ['Maya Patel','怎样排除当前画面','实验只覆盖两种','先做配对观察']) {
+            await page.locator('#query').fill(term);
+            await page.getByText('共 1 条结果 · 当前显示 1 条',{exact:true}).waitFor();
+        }
+        await page.locator('#clear-filters').click();
+        await page.getByText('共 8 条结果 · 当前显示 6 条',{exact:true}).waitFor();
+        await page.locator('nav [data-page="today"]').click();
+        saved.splice(0,7);
         event.status = 'failed';
         event.reason = 'interrupted';
         event.analyses = [];
@@ -462,7 +505,7 @@ async function run() {
         const page = await browser.newPage();
         const pageErrors = [];
         page.on('pageerror', error => pageErrors.push(error.message));
-        if (screenshotRoot) await page.clock.setFixedTime(new Date('2026-12-07T13:15:00Z'));
+        if (screenshotRoot) await page.clock.setFixedTime(testNow);
         await page.route('**/api/desktop/codex/models', route => route.fulfill({
             json: {installed:true, signed_in:false, models:[]}
         }), {times:1});
