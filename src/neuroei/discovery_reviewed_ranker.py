@@ -16,7 +16,7 @@ from .llm import ModelFailure
 from .quote_locations import quote_start
 from .research import tokenize
 
-REVIEWED_SHORTLIST_POLICY = 'paperflow-reviewed-score-shortlist-v7'
+REVIEWED_SHORTLIST_POLICY = 'paperflow-reviewed-score-shortlist-v8'
 
 
 def order_reviewed_matches(request, rows, papers):
@@ -171,10 +171,6 @@ class ReviewedPaperFlowRanker:
         gates = request.constraints.get('question_evidence_gates', {})
         for row in rows:
             paper = lookup[row['paper_id']]
-            passed = {qid for match in gate_matches(paper.title, paper.abstract, request) for qid in match['fact_ids']}
-            if any(qid in gates and qid not in passed for qid in row['question_ids']):
-                review_decisions[paper.paper_id] = 'question_evidence_insufficient'
-                continue
             quotes = [row['applicability_review'][key] for key in ('method_quote', 'assumptions_quote')]
             row['matched_evidence'] = [{'scope': 'abstract', 'text': quote, 'matched_text': quote,
                 'start': start, 'end': start+len(quote)} for quote in quotes

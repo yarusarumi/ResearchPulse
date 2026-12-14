@@ -7,8 +7,9 @@ from pydantic import Field
 
 from .config import LLMConfig, StrictModel
 from .llm import ModelFailure
+from .quote_locations import quote_start
 
-POLICY = 'verified-pdf-applicability-v1'
+POLICY = 'verified-pdf-applicability-v2'
 MAX_ATTEMPTS = 2
 MAX_PAGES = 32
 MAX_PDF_BYTES = 20_000_000
@@ -24,7 +25,7 @@ PROMPT = (
 
 class FulltextSupport(StrictModel):
     question_id: str
-    page_no: int = Field(ge=1)
+    page_no: int = Field(ge=1, strict=True)
     quote: str = Field(min_length=24, max_length=450)
 
 
@@ -92,7 +93,10 @@ def _selected_pages(path, should_stop):
             if should_stop and should_stop():
                 return {}
             source = (document.pages[index].extract_text() or '').strip()
-            snippet = source.encode('utf-8')[:max_bytes].decode('utf-8', errors='ignore').strip()
+            snippet = source.encode('utf-8')[:max_bytes].decode('utf-8', errors='ignore')
+            if len(snippet) < len(source) and not source[len(snippet)].isspace():
+                snippet = re.sub(r'\S+$', '', snippet)
+            snippet = snippet.rstrip()
             if snippet:
                 pages[index+1] = snippet
     return pages
@@ -103,8 +107,10 @@ def _exact_excerpt(text, quote):
     if len(parts) < 4:
         return None
     # Extraction can wrap lines. The displayed quote always comes from the source page.
-    match = re.search(r'\s+'.join(map(re.escape, parts)), text)
-    return match.group() if match else None
+    for match in re.finditer(r'\s+'.join(map(re.escape, parts)), text):
+        if quote_start(match.group(), text, start=match.start(), end=match.end()) >= 0:
+            return match.group()
+    return None
 
 
 class FulltextCandidateReviewer:

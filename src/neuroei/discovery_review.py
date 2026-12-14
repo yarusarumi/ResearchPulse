@@ -6,6 +6,7 @@ human; provenance and exact abstract quotes are mandatory, not quality proof.
 import hashlib
 import json
 
+from .discovery_gates import gate_matches
 from .quote_locations import quote_start
 
 REVIEW_ISOLATION_POLICY = 'abstract-review-isolation-v2'
@@ -130,6 +131,16 @@ def apply_abstract_review(request, papers, rows, review):
         if scope in ('unrelated', 'insufficient') or (request.mode == 'direction_bootstrap' and scope == 'reference'):
             decisions[pid] = 'applicability_'+scope
             continue
+        gates = request.constraints.get('question_evidence_gates')
+        if gates:
+            paper = lookup[pid]
+            passed = {qid for match in gate_matches(paper.title, paper.abstract, request) for qid in match['fact_ids']}
+            # A missing concept invalidates that question link, not the entire paper.
+            linked = [qid for qid in item['question_ids'] if qid not in gates or qid in passed]
+            if not linked:
+                decisions[pid] = 'question_evidence_insufficient'
+                continue
+            item = {**item, 'question_ids': linked}
         label = '补充对照（仅供参考）' if scope == 'reference' and item.get('coverage') == 'complementary' else '适用性'
         output.append({**row, 'question_ids': item['question_ids'], 'basis': 'abstract',
             'reason': '基于原摘要；'+label+'：'+item['applicability_reason']+

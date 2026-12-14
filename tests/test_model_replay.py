@@ -1,6 +1,7 @@
 """Exercise model request construction and response validation with no live credentials."""
 import json
 from contextlib import closing
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -218,3 +219,107 @@ def test_codex_review_uses_strict_output_once_and_never_executes_json_expression
         else:
             assert reviewer(req, papers) == replay_abstract_review(req, papers, reviewer.audit[0])
         assert client.calls == 1
+
+
+@pytest.mark.parametrize(('page', 'quote'), [
+    ('15 trials were run on the robot.', '5 trials were run on the robot.'),
+    ('The mean latency decreased by 0.35 ms.', 'The mean latency decreased by 0.3'),
+    ('−15 percent change in the reward.', '15 percent change in the reward.'),
+])
+def test_fulltext_support_must_not_cut_through_a_number(page, quote):
+    excerpt = discovery_fulltext_review._exact_excerpt
+    assert excerpt(page, quote) is None
+    # A later valid source span with a wrapped line must still be usable.
+    wrapped = quote.replace(' ', '\n', 1)
+    assert excerpt(page + '\n' + wrapped, quote) == wrapped
+
+
+def test_page_budget_never_sends_a_partial_measurement(tmp_path, monkeypatch):
+    import pypdf
+
+    path = tmp_path / 'eligible.pdf'
+    path.write_bytes(b'fixture')
+    prefix = 'We collected this many samples: '
+    page = SimpleNamespace(extract_text=lambda: prefix + '12345 samples.')
+    monkeypatch.setattr(pypdf, 'PdfReader', lambda stream: SimpleNamespace(pages=[page] * 34))
+    monkeypatch.setattr(discovery_fulltext_review, 'MAX_PAGE_INPUT_BYTES', (len(prefix)+2)*32)
+    pages = discovery_fulltext_review._selected_pages(path, None)
+    assert list(pages) == [*range(1, 25), *range(27, 35)]
+    assert set(pages.values()) == {prefix.strip()}
+    assert discovery_fulltext_review._selected_pages(path, lambda: True) == {}
+
+
+def test_small_batch_reuses_only_the_identical_source_payload_and_never_caches_a_bad_reply(tmp_path):
+    from neuroei.discovery_review_provider import AbstractReviewProvider
+
+    req = RecommendationRequest.model_validate(request())
+    paper = synthetic_papers()[0]
+    seen = []
+
+    def respond(system, payload):
+        doc, = payload['papers']
+        seen.append(doc['original_links'])
+        return {'papers': [{'paper_id': doc['paper_id'] if len(seen) == 1 else 'foreign',
+                            'applicability': 'insufficient', 'applicability_reason': 'No control group.'}]}
+
+    with closing(Store(tmp_path)) as store, closing(replay_client(store, respond, calls=2)) as client:
+        with pytest.raises(ValueError, match='enabled'):
+            AbstractReviewProvider(client)
+        with pytest.raises(ValueError, match='budget'):
+            AbstractReviewProvider(client, enabled=True, max_calls=3)
+        reviewer = AbstractReviewProvider(client, enabled=True)
+        with pytest.raises(ValueError, match='1..8'):
+            reviewer.review(req, [])
+        before = reviewer.review(req, [paper])
+        before['papers'].clear()
+        assert reviewer.review(req, [paper])['papers'][0]['paper_id'] == paper.paper_id
+        paper.original_links.append('https://arxiv.org/abs/2610.90001v1')
+        with pytest.raises(ValueError, match='identity'):
+            reviewer.review(req, [paper])
+        with pytest.raises(RuntimeError, match='budget'):
+            reviewer.review(req, [paper])
+        assert seen == [[], paper.original_links]
+        assert [row['status'] for row in reviewer.audit] == ['completed', 'failed']
+
+
+@pytest.mark.parametrize('version', ['not-verified', 'publisher-pdf-sha256:' + 'a'*64,
+                                      'open-pdf-sha256:' + 'b'*64, 'pmc-pdf-sha256:' + 'c'*64])
+def test_pdf_url_without_a_matching_acquisition_receipt_is_not_evidence(version):
+    paper = synthetic_papers()[0].model_copy(update={'paper_id': 'doi:10.1234/example',
+        'doi': '10.1234/example', 'arxiv_id': None, 'paper_version': version, 'versions': [version],
+        'fulltext_links': ['https://example.invalid/fake.pdf']})
+    assert discovery_fulltext_review.verified_pdf_url(paper) is None
+
+
+@pytest.mark.parametrize('page', [True, '1', 1.0])
+def test_only_an_integer_can_identify_a_pdf_page(page):
+    with pytest.raises(ValueError):
+        discovery_fulltext_review.FulltextSupport(question_id='q1', page_no=page,
+                                                  quote='An original page with a controlled experiment.')
+
+
+@pytest.mark.parametrize(('problem', 'expected'), [
+    ('canceled', 'not_attempted'), ('unsaved', 'source_unverified'), ('missing', 'no_readable_pages'),
+    ('error', 'source_unavailable'), ('timeout', 'model_timeout'),
+])
+def test_fulltext_recovery_distinguishes_unverified_unavailable_and_model_errors(monkeypatch, problem, expected):
+    req = RecommendationRequest.model_validate(request())
+    paper = synthetic_papers()[0]
+    if problem == 'unsaved':
+        paper.versions.clear()
+
+    def fetch(store, record, request):
+        assert problem not in ('canceled', 'unsaved')
+        if problem == 'error':
+            raise OSError('unavailable')
+        return 'file' if problem == 'timeout' else None
+
+    def timeout(*args):
+        assert problem == 'timeout'
+        raise ModelFailure('timed out', reason='model_timeout')
+
+    monkeypatch.setattr(recommendation_reader, 'official_fulltext', fetch)
+    monkeypatch.setattr(discovery_fulltext_review, '_selected_pages', lambda *args: {1: 'Example method'})
+    reviewer = discovery_fulltext_review.FulltextCandidateReviewer(None, SimpleNamespace(structured=timeout),
+                                                                    should_stop=lambda: problem == 'canceled')
+    assert reviewer(req, paper, {'q1'}) == ({}, expected)

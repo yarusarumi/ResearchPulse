@@ -36,10 +36,9 @@ class AbstractReviewProvider:
         payload = {'request': request.model_dump(mode='json'), 'papers': [
             {'paper_id': p.paper_id, 'paper_version': p.paper_version, 'title': p.title,
              'abstract': p.abstract, 'original_links': p.original_links} for p in papers]}
-        cache_key = request_fingerprint(request)+':'+':'.join(document_fingerprint(p) for p in papers)
-        if cache_key in self.cache:
-            return json.loads(self.cache[cache_key])
         prompt = json.dumps(payload, ensure_ascii=False)
+        if prompt in self.cache:
+            return json.loads(self.cache[prompt])
         if len(prompt.encode()) > 60000:
             raise ValueError('Review input exceeds explicit size budget; select a smaller batch')
         max_tokens = min(self.client.config.max_tokens, 8192)
@@ -86,7 +85,7 @@ Keep representative_roles empty. Do not rank or fill a minimum number.'''
             audit.update(status='failed', error_type=type(exc).__name__)
             raise
         audit.update(status='completed', usage=self.client.last_usage)
-        self.cache[cache_key] = json.dumps(review)
+        self.cache[prompt] = json.dumps(review)
         return review
 
 

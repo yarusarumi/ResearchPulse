@@ -17,7 +17,7 @@ from .discovery_sources import publication_basis
 from .sources import normalize_doi
 
 TZ = ZoneInfo('Asia/Shanghai')
-POLICY = 'discovery-v1.10-verified-revisions'
+POLICY = 'discovery-v1.11-question-evidence'
 
 
 def keys(paper):

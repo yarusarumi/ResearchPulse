@@ -134,3 +134,58 @@ def test_do_not_add_background_where_it_cannot_fill_an_evidence_gap(fault):
     if fault == 'covered':
         direct.append({'question_ids': ['q1'], 'applicability_review': {'applicability': 'direct', 'coverage': 'partial'}})
     assert select_recommendations(req, [ref, *direct]) == direct
+
+
+def gated_request():
+    raw = request()
+    raw['research_questions'].append(dict(raw['research_questions'][0], id='q2', source_refs=['second']))
+    raw['queries'] = ['memory', 'navigation']
+    gates = {q['id']: {'source_refs': q['source_refs'], 'query_refs': [term],
+                       'all_of': [{'any_of': ['delayed cue', 'long-term']}, {'any_of': [term]}]}
+             for q, term in zip(raw['research_questions'], raw['queries'], strict=True)}
+    raw['constraints'] = {'question_evidence_gates': gates,
+                          'query_question_ids': {'memory': ['q1'], 'navigation': ['q2']}}
+    return RecommendationRequest.model_validate(raw)
+
+
+@pytest.mark.parametrize(('text', 'expected'), [
+    ('Long‑term memory was tested.', ['q1']),
+    ('Navigation with a delayed cue.', ['q2']),
+    ('Memory and navigation with a delayed cue.', ['q1', 'q2']),
+    ('Memory and navigation with delayed cues.', []),
+])
+def test_evidence_gate_keeps_only_question_links_with_all_concepts(text, expected):
+    from neuroei.discovery_review import apply_abstract_review
+
+    req = gated_request()
+    doc = candidate([paper('doi:10.1234/nav', text)])
+    item = {'paper_id': doc.paper_id, 'paper_version': doc.paper_version,
+            'document_fingerprint': document_fingerprint(doc), 'question_ids': ['q1', 'q2'],
+            'applicability': 'direct', 'applicability_reason': 'controlled tests',
+            'method_quote': text, 'assumptions_quote': text, 'transfer_suggestion': 'repeat trials',
+            'condition_differences': 'different settings'}
+    review = {'schema_version': '1', 'audit_ref': 'fixture', 'request_id': req.request_id,
+              'user_id': req.user_id, 'request_fingerprint': request_fingerprint(req), 'papers': [item]}
+    rows, decisions = apply_abstract_review(req, [doc], [{'paper_id': doc.paper_id}], review)
+    assert item['question_ids'] == ['q1', 'q2']
+    if expected:
+        row, = rows
+        assert row['question_ids'] == row['applicability_review']['question_ids'] == list(row['source_refs']) == expected
+    else:
+        assert not rows and decisions == {doc.paper_id: 'question_evidence_insufficient'}
+
+
+@pytest.mark.parametrize('invalid', [
+    {'query_refs': ['navigation']}, {'source_refs': ['second']}, {'all_of': []},
+    {'all_of': [{'any_of': ['long term']}, {'any_of': ['long-term']}]},
+    {'all_of': [{'any_of': ['memory', 'Memory']}, {'any_of': ['depth']}]},
+    {'all_of': [{'any_of': ['robot']}, {'any_of': ['depth']}]},
+    {'all_of': [{'any_of': ['depth OR memory']}, {'any_of': ['memory']}]},
+])
+def test_reject_invalid_or_cross_question_requirements(invalid):
+    from neuroei.discovery_gates import validate_question_gates
+
+    req = gated_request()
+    req.constraints['question_evidence_gates']['q1'].update(invalid)
+    with pytest.raises(ValueError):
+        validate_question_gates(req)
