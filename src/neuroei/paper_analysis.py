@@ -454,6 +454,9 @@ def reading_prompt(paper, questions, records, notes=None):
                        "unverified_paperqa_notes": notes}, ensure_ascii=False)
 
 
+_OCR_WARNING = "OCR transcript requires verification against the page image; figures, formulas and tables not verified"
+
+
 def scan_pdf_records(path, paper, document_id):
     """Return page-located OCR transcripts when the PDF has no native text."""
     from pypdfium2 import PdfDocument
@@ -488,7 +491,8 @@ def parse_docling(path, paper, *, artifacts_path=None, defer_scan_fallback=False
 
     target = Path(path).resolve(strict=True)
     options = {}
-    if target.suffix.lower() == ".pdf":
+    is_pdf = target.suffix.lower() == ".pdf"
+    if is_pdf:
         from docling.datamodel.pipeline_options import PdfPipelineOptions
         from docling.document_converter import PdfFormatOption
 
@@ -502,9 +506,10 @@ def parse_docling(path, paper, *, artifacts_path=None, defer_scan_fallback=False
         raise ValueError("Only original PDF or HTML supported")
     converted = DocumentConverter(format_options=options).convert(target)
     doc = converted.document
-    document_id = hashlib.sha256(target.read_bytes()).hexdigest()
+    with target.open("rb") as source:
+        document_id = hashlib.file_digest(source, "sha256").hexdigest()
     records, regions, section = [], [], None
-    warnings = ["Figures/formulas not semantically verified; OCR disabled; tables require visual review"]
+    warnings = []
     if str(converted.status).split(".")[-1].lower() != "success":
         warnings.append("Docling conversion incomplete: " + str(converted.status))
     for item, _level in doc.iterate_items():
@@ -513,18 +518,25 @@ def parse_docling(path, paper, *, artifacts_path=None, defer_scan_fallback=False
             section = item.text
         table = label == "table"
         text = item.export_to_markdown(doc=doc) if table else getattr(item, "text", "")
-        visual = target.suffix.lower() == ".pdf" and label in ("table", "picture", "chart", "formula")
+        visual = is_pdf and label in ("table", "picture", "chart", "formula")
         if not text.strip() and not visual:
             continue
         locator = item.self_ref
         identity = {"evidence_id": "e-" + digest([document_id, locator])[:20],
                     "paper_id": paper["paper_id"], "paper_version": paper["paper_version"],
                     "document_id": document_id, "block_id": locator}
-        provenance = [p.model_dump(mode="json") for p in item.prov]
+        provenance = []
+        for source in item.prov:
+            loc = source.model_dump(mode="json")
+            page = loc.get("page_no")
+            if type(page) is not int or page < 1 or (is_pdf and page not in doc.pages):
+                warnings.append(f"Discarded invalid page reference for {locator}")
+                continue
+            provenance.append(loc)
         if visual:
             caption = item.caption_text(doc) if hasattr(item, "caption_text") else ""
             for loc in provenance:
-                if loc.get("page_no") and loc.get("bbox"):
+                if loc.get("bbox"):
                     regions.append({**identity, "page_no": loc["page_no"], "bbox": loc["bbox"],
                                     "label": "figure" if label in ("picture", "chart") else label,
                                     "caption": (caption or text or section or "")[:300]})
@@ -534,10 +546,12 @@ def parse_docling(path, paper, *, artifacts_path=None, defer_scan_fallback=False
                             "table": item.data.model_dump(mode="json") if table else None,
                             "quality": table_quality(text) if table else None})
     parser = {"docling-slim": version("docling-slim"), "docling-core": version("docling-core")}
-    scan = not records and target.suffix.lower() == ".pdf"
-    if scan and not defer_scan_fallback:
+    scan = not records and is_pdf
+    if not scan:
+        warnings.append("Figures/formulas not semantically verified; OCR disabled; tables require visual review")
+    elif not defer_scan_fallback:
         records = scan_pdf_records(target, paper, document_id)
-        warnings = ["OCR transcript requires verification against the page image; figures, formulas and tables not verified"]
+        warnings.append(_OCR_WARNING)
         parser["scan_fallback"] = "rapidocr-page-transcript-v1"
     if not records and not (scan and defer_scan_fallback):
         raise ValueError("No parseable text")
@@ -618,7 +632,12 @@ def check_reading(reading, records, question_ids):
         quotes = " ".join(s["quote"] for cid in suggestion.claim_ids if cid in by_id
                           for s in by_id[cid]["supports"])
         # Unknown hyperparameters stay variables. Even matching numbers remain semantic-review pending.
-        prose = " ".join([suggestion.text, suggestion.why, *suggestion.proposed_parameters.values()])
+        # A symbolic parameter domain (e.g. δ > 0) does not claim a measured value.
+        parameters = [re.sub(r"(?:^|[，,；;])\s*[a-zA-Zα-ω]\s*>\s*0\s*$", "", value)
+                      for value in suggestion.proposed_parameters.values()]
+        prose = " ".join([suggestion.text, suggestion.why, *parameters])
+        # Adjacent time indices in a proposed metric are notation, not measured quantities.
+        prose = re.sub(r"[A-Za-z]_\{t\s*[-−+]\s*1\}", "", prose)
         if numeric_values(prose) - numeric_values(quotes):
             reasons.append("suggestion_numbers_not_in_supporting_quotes")
         if reasons:
@@ -651,8 +670,8 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
     visual_policy = pdf_visual_policy(client) if is_pdf else None
     directory = Path(cache_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    config = {"reader": "paper-analysis-v7.6", "gate_version": "literal-units-and-seed-scope-v6",
-                "reading": "paperqa-atomic-claims-field-grounding-v3",
+    config = {"reader": "paper-analysis-v7.7", "gate_version": "literal-units-and-seed-scope-v8",
+                "reading": "paperqa-atomic-claims-field-grounding-v5",
               "citation_gate": "native-scope-unique-exact-numeric-v6",
               "provider_schema": "atomic-provider-claims-v1",
               "reading_materials": reading_materials_policy(client),
@@ -734,11 +753,11 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
                 completed = sum(row["status"] == "needs_human_verification" for row in reports)
                 if completed:
                     result["reading_scope"]["scan_visual_coverage"] = {"pages": scan_pages, "reviewed": completed}
-                    parsed["warnings"] = ["scan_visual_review_only; page transcriptions require original image verification"]
+                    parsed["warnings"].append("scan_visual_review_only; page transcriptions require original image verification")
                 else:
                     parsed["evidence"] = scan_pdf_records(path, paper, parsed["document_id"])
                     parsed["parser"]["scan_fallback"] = "rapidocr-page-transcript-v1"
-                    parsed["warnings"] = ["OCR transcript requires verification against the page image; figures, formulas and tables not verified"]
+                    parsed["warnings"].append(_OCR_WARNING)
                     if not parsed["evidence"]:
                         parsed["warnings"].append("scan_no_readable_text")
             result["evidence"] = parsed["evidence"]
@@ -854,7 +873,10 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
                     result["warnings"] += reading.unanswered
                     if paperqa_checkpoint.get("semantic_review_status") == "unavailable":
                         result["warnings"].append("semantic_review_unavailable")
-                    result["warnings"].append("semantic_review_pending; submitted text is not proof all was read")
+                    elif paperqa_checkpoint.get("semantic_review_status") == "model_checked_not_human_verified":
+                        result["warnings"].append("human_review_pending; submitted text is not proof all was read")
+                    else:
+                        result["warnings"].append("semantic_review_pending; submitted text is not proof all was read")
     except Exception as exc:  # noqa: BLE001 -- single-paper boundary must retain other papers
         result["status"] = "partial" if result["evidence"] else "failed"
         result["warnings"].append("stage_failed:" + type(exc).__name__)

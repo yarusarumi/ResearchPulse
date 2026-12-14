@@ -76,6 +76,27 @@ def test_abstract_replay_binds_each_paper_and_refuses_stale_inputs(tmp_path):
         assert client.calls == 1
 
 
+def test_json_escaped_math_still_requires_exact_source_and_numeric_boundaries(tmp_path):
+    req = RecommendationRequest.model_validate(request())
+    papers = [p.model_copy(update={'abstract': r'In mazes, we obtain 15$\times$ speedup.'})
+              for p in synthetic_papers()]
+
+    def review(system, payload):
+        return {'papers': [{'paper_id': p.paper_id, 'applicability': 'direct', 'question_ids': ['q1'],
+                            'applicability_reason': '加速测试', 'method_quote': 'In mazes',
+                            'assumptions_quote': 'In mazes, we obtain', 'experiment_quote': n + r'$\\times$ speedup',
+                            'condition_differences': '仅迷宫', 'transfer_suggestion': '对照实验'}
+                           for p, n in zip(papers, ['15', '5'], strict=True)]}
+
+    with closing(Store(tmp_path)) as store, closing(replay_client(store, review, calls=1)) as client:
+        reviewer = FlashAbstractReviewer(client, max_calls=1)
+        result = reviewer(req, papers)
+        assert result['papers'][0]['experiment_quote'] == r'15$\times$ speedup'
+        assert [e['paper_id'] for e in result['paper_errors']] == [papers[1].paper_id]
+        assert replay_abstract_review(req, papers, reviewer.audit[0]) == result
+        assert json.loads(reviewer.raw_output)['papers'][0]['experiment_quote'] == r'15$\\times$ speedup'
+
+
 def test_pdf_evidence_through_saved_synthesis(tmp_path, monkeypatch):
     req = RecommendationRequest.model_validate({**request(), 'max_recommendations': 2})
     question = req.research_questions[0]

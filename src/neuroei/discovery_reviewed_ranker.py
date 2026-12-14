@@ -4,8 +4,9 @@ import json
 
 from rank_bm25 import BM25Okapi
 
+from .discovery_fulltext_review import POLICY as FULLTEXT_REVIEW_POLICY
+from .discovery_fulltext_review import evidence_matches_paper
 from .discovery_gates import gate_matches, validate_question_gates
-from .discovery_fulltext_review import POLICY as FULLTEXT_REVIEW_POLICY, evidence_matches_paper
 from .discovery_review import (
     REVIEW_ISOLATION_POLICY,
     apply_abstract_review,
@@ -15,19 +16,30 @@ from .llm import ModelFailure
 from .quote_locations import quote_start
 from .research import tokenize
 
-
-REVIEWED_SHORTLIST_POLICY = 'paperflow-reviewed-score-shortlist-v5'
+REVIEWED_SHORTLIST_POLICY = 'paperflow-reviewed-score-shortlist-v6'
 
 
 def order_reviewed_matches(request, rows, papers):
     """Use public query terms to order evidence-admitted results without changing applicability."""
-    if request.mode == 'direction_bootstrap' or len(rows) < 2 or not request.queries:
+    if request.mode == 'direction_bootstrap' or len(rows) < 2:
+        return rows
+    ordered = _fuse_query_ranks(request, rows, papers)
+
+    def core(row):
+        review = row.get('applicability_review') or {}
+        return review.get('applicability') == 'direct' and review.get('coverage') == 'core'
+
+    return sorted(ordered, key=core, reverse=True)
+
+
+def _fuse_query_ranks(request, rows, papers):
+    if not request.queries:
         return rows
     mapping = request.constraints.get('query_question_ids')
     if not isinstance(mapping, dict):
         if len(request.research_questions) != 1:
             return rows
-        mapping = dict.fromkeys(request.queries, [request.research_questions[0].id])
+        mapping = dict.fromkeys(request.queries, (request.research_questions[0].id,))
     questions = [set(row['question_ids']) for row in rows]
     bm25 = BM25Okapi([tokenize(papers[row['paper_id']].title + ' ' +
                               (papers[row['paper_id']].abstract or '')) for row in rows])

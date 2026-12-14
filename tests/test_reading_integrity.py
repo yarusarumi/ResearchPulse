@@ -39,6 +39,16 @@ def test_truncated_number_invalidates_claim_condition_and_dependent_suggestion(s
     assert sections['rejected_suggestions'][0]['reasons'] == ['invalid_supporting_claim']
 
 
+@pytest.mark.parametrize(('extra', 'valid'), [
+    ('', True), ('，δ > 0', True), ('，δ > 0.1', False), ('，下降 −1%', False), ('，窗口 10 步', False)])
+def test_symbolic_metric_does_not_mask_unsupported_quantities(extra, valid):
+    quote = 'Temporal ensembling smooths consecutive actions.'
+    reading = provider(quote).as_reading(['q1'])
+    reading.research_suggestions[0].proposed_parameters = {'metric': '‖a_t−a_{t−1}‖₂' + extra}
+    _, _, sections = check_reading(reading, [{'evidence_id': 'e1', 'text': quote}], ['q1'])
+    assert bool(sections['research_suggestions']) == valid
+
+
 def test_context_mapping_and_saved_analysis_agree_on_exact_number():
     analysis = sample_analysis()
     quote = '5 training seeds'

@@ -124,6 +124,7 @@ def test_reading_enforces_actual_contexts_even_with_overlapping_ids_and_reuses_c
         if 'Original source contexts:' in prompt:
             assert request['research_questions'][0]['description'] in prompt
             assert 'For theory or surveys' in prompt and 'at most one actionable suggestion' in prompt
+            assert 'direct answer' in prompt and 'matched control' in prompt and 'observation unit' in prompt
             assert 'SOURCE e10\nWe tested' in prompt and 'Unseen' not in prompt
             return {'claims': [claim(), claim('c2', 'e1'), claim('c3'), claim('c3'),
                                claim('c4', question_ids=['unknown'])], 'research_suggestions': []}
@@ -144,6 +145,8 @@ def test_reading_enforces_actual_contexts_even_with_overlapping_ids_and_reuses_c
         assert cached['claims'] == first['claims']
         assert [c['claim_id'] for c in first['claims']] == ['c1']
         assert first['reading_scope']['paperqa_checkpoint']['citation_selection_allowed_blocks'] == ['e10', 'e20']
+        assert any(w.startswith('human_review_pending') for w in first['warnings'])
+        assert not any(w.startswith('semantic_review_pending') for w in first['warnings'])
         rejected = first['reading_scope']['paperqa_checkpoint']['provider_validation_rejections']
         assert [row['index'] for row in rejected] == [1, 2, 3, 4]
 

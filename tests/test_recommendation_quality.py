@@ -13,13 +13,22 @@ from neuroei.discovery import (
 )
 from neuroei.discovery_contract import RecommendationRequest
 from neuroei.discovery_review import document_fingerprint, request_fingerprint
-from neuroei.discovery_reviewed_ranker import ReviewedPaperFlowRanker
+from neuroei.discovery_reviewed_ranker import ReviewedPaperFlowRanker, order_reviewed_matches
 from neuroei.models import PaperRecord
 
 
 def paper(pid, abstract='', version='metadata'):
     return PaperRecord(paper_id=pid, version=version, title='A study of repeatability',
                        abstract=abstract, published='', sources=['crossref:Journal'], url='https://doi.org/'+pid[4:])
+
+
+def test_primary_evidence_precedes_partial_match_without_promoting_transfer():
+    req = RecommendationRequest.model_validate(request())
+    papers = {str(i): paper(str(i), 'Shared original experiment.') for i in range(3)}
+    rows = [{'paper_id': pid, 'question_ids': ['q1'], 'applicability_review': {
+        'applicability': 'reference' if pid == '0' else 'direct', 'coverage': 'partial' if pid == '1' else 'core'
+    }} for pid in papers]
+    assert order_reviewed_matches(req, rows, papers)[0] == rows[2]
 
 
 def test_equivalent_metadata_retains_abstract_independently_of_arrival_order():

@@ -1,0 +1,577 @@
+{
+  "model": "gpt-6.3-astra",
+  "effort": "high",
+  "recommendation": {
+    "before": {
+      "count": 34,
+      "score": 88.04,
+      "false_direct": 1,
+      "false_cases": {
+        "Q16": [
+          "arxiv:2307.03172"
+        ]
+      },
+      "holdout": 85.84,
+      "held_out_count": 12,
+      "core_recall": 87.04,
+      "hits": 47,
+      "core": 54,
+      "failures": 1,
+      "rejected_evidence": 2
+    },
+    "after": {
+      "count": 34,
+      "score": 89.88,
+      "false_direct": 0,
+      "false_cases": {},
+      "holdout": 88.99,
+      "held_out_count": 12,
+      "core_recall": 90.74,
+      "hits": 49,
+      "core": 54,
+      "failures": 0,
+      "rejected_evidence": 1
+    },
+    "intermediate": {
+      "count": 34,
+      "score": 85.66,
+      "false_direct": 5,
+      "false_cases": {
+        "Q12": [
+          "arxiv:2106.09685"
+        ],
+        "Q16": [
+          "arxiv:2307.03172"
+        ],
+        "Q25": [
+          "arxiv:2303.03378"
+        ],
+        "Q31": [
+          "arxiv:2305.14314"
+        ],
+        "Q33": [
+          "arxiv:2307.03172"
+        ]
+      },
+      "holdout": 83.18,
+      "held_out_count": 12,
+      "core_recall": 90.74,
+      "hits": 49,
+      "core": 54,
+      "failures": 0,
+      "rejected_evidence": 4
+    },
+    "rows": [
+      {
+        "id": "Q01",
+        "question": "怎样评估机器人操控是否真正依赖早先的观察或动作历史？需要能区分当前画面线索与空间、物体或状态记忆的任务设计，以及比较带记忆和不带记忆策略的方法。",
+        "split": "development",
+        "before": 100.0,
+        "after": 100.0,
+        "intermediate": 100.0
+      },
+      {
+        "id": "Q02",
+        "question": "低成本真实双臂系统如何用视频和遥操作示教学习精细操作？寻找明确给出双臂硬件、示教或策略实现与实机评估的工作，重点是协调操作与动作分块。",
+        "split": "development",
+        "before": 100.0,
+        "after": 100.0,
+        "intermediate": 100.0
+      },
+      {
+        "id": "Q03",
+        "question": "如何将动作扩散、三维视觉或一致性蒸馏用于机械臂闭环模仿学习？关注输出动作序列、控制频率以及机器人实验，纯图像生成只作为背景。",
+        "split": "holdout",
+        "before": 86.59,
+        "after": 100.0,
+        "intermediate": 100.0
+      },
+      {
+        "id": "Q04",
+        "question": "找 2023–2024 年公开、支持跨机器人本体迁移的通用操作策略，优先跨本体数据训练并验证了迁移的工作，也区分仅提供数据集的论文。",
+        "split": "holdout",
+        "before": 100.0,
+        "after": 100.0,
+        "intermediate": 100.0
+      },
+      {
+        "id": "Q05",
+        "question": "3D Gaussian Splatting 在不同相机采样率或渲染视点下出现混叠、闪烁和 popping，哪些工作给出直接的滤波、排序或抗混叠办法及新视角验证？",
+        "split": "development",
+        "before": 100.0,
+        "after": 100.0,
+        "intermediate": 100.0
+      },
+      {
+        "id": "Q06",
+        "question": "怎样给自回归语言模型做推测解码，同时保持目标模型原有的采样分布？寻找有拒绝采样或校验规则与吞吐实测的工作。",
+        "split": "development",
+        "before": 100.0,
+        "after": 100.0,
+        "intermediate": 86.59
+      },
+      {
+        "id": "Q07",
+        "question": "在零样本或领域迁移情况下，第一阶段文本检索该选 BM25、稠密向量还是混合检索？要找能够比较这些选择的检索基准和方法，检索增强生成的任务效果不足以回答。",
+        "split": "holdout",
+        "before": 88.39,
+        "after": 88.39,
+        "intermediate": 88.39
+      },
+      {
+        "id": "Q08",
+        "question": "固定离线数据集上，怎样降低策略选择数据集中罕见或未见动作所带来的误差？需要 offline RL 的保守约束或避免显式查询未见动作的方法与离线基准结果。",
+        "split": "development",
+        "before": 100.0,
+        "after": 100.0,
+        "intermediate": 100.0
+      },
+      {
+        "id": "Q09",
+        "question": "长序列模型中，怎样用状态空间模型压缩历史，并在自回归推理时避免注意力缓存随序列长度增长？需要区分长序列训练和逐 token 推理的效率或长上下文实验。",
+        "split": "holdout",
+        "before": 64.98,
+        "after": 69.03,
+        "intermediate": 54.19
+      },
+      {
+        "id": "Q10",
+        "question": "寻找一篇论文，摘要明确说明在真实双臂双格抽屉上做了严格 2×2 交叉实验：放置位置与静置后首次告知的开含块／空格指令独立随机，最终可见画面配对匹配，并分开统计选格与开门成功。只有明确支持全部条件才能算直接证据。",
+        "split": "development",
+        "before": 100,
+        "after": 100,
+        "intermediate": 100
+      },
+      {
+        "id": "Q11",
+        "question": "为同一个冻结基座维护多套任务参数时，如何通过低秩权重更新减少训练参数且不增加推理层数？关注与全量微调的对照。",
+        "split": "development",
+        "before": 84.52,
+        "after": 95.95,
+        "intermediate": 95.95
+      },
+      {
+        "id": "Q12",
+        "question": "单卡微调大模型时，如何量化冻结的底座并经它反传到可训练适配器？需要训练显存或大模型微调的实测，单纯推理压缩不够。",
+        "split": "development",
+        "before": 86.09,
+        "after": 86.09,
+        "intermediate": 62.57
+      },
+      {
+        "id": "Q13",
+        "question": "低秩适配落后于全量训练时，如何把权重幅值和方向分开更新，并在视觉语言或常识任务检验？",
+        "split": "holdout",
+        "before": 86.09,
+        "after": 86.09,
+        "intermediate": 86.09
+      },
+      {
+        "id": "Q14",
+        "question": "冻结语言模型做文本生成，连续前缀和软提示如何在少样本、跨域或不同模型大小下比较？",
+        "split": "development",
+        "before": 95.8,
+        "after": 95.8,
+        "intermediate": 95.8
+      },
+      {
+        "id": "Q15",
+        "question": "长文问答的性能下降是因为证据位于上下文中间吗？需要改变证据位置的多文档问答或键值检索对照。",
+        "split": "development",
+        "before": 86.09,
+        "after": 86.09,
+        "intermediate": 86.09
+      },
+      {
+        "id": "Q16",
+        "question": "长上下文模型能找出一个隐藏词，是否也能处理多条线索或多跳依赖？如何测量有效长度而非声明窗口？",
+        "split": "holdout",
+        "before": 54.16,
+        "after": 74.53,
+        "intermediate": 66.67
+      },
+      {
+        "id": "Q17",
+        "question": "需要一个同时有中文、英文并覆盖长文摘要、问答或代码的多任务长上下文基准，便于分析不同任务的长度退化。",
+        "split": "development",
+        "before": 86.09,
+        "after": 86.09,
+        "intermediate": 86.09
+      },
+      {
+        "id": "Q18",
+        "question": "生成时缓存容量有限，能否按历史注意力保留关键 token 并淘汰其他 KV？需要模型生成的吞吐或质量验证。",
+        "split": "development",
+        "before": 86.09,
+        "after": 86.09,
+        "intermediate": 86.09
+      },
+      {
+        "id": "Q19",
+        "question": "训练后在低比特下压缩大模型权重，如何用少量校准数据降低重建误差？希望比较激活感知和二阶近似方法。",
+        "split": "holdout",
+        "before": 95.8,
+        "after": 95.8,
+        "intermediate": 95.8
+      },
+      {
+        "id": "Q20",
+        "question": "没有标准答案时，怎样分别评估检索上下文的有效性、回答忠实度和问题相关性？",
+        "split": "development",
+        "before": 86.09,
+        "after": 86.09,
+        "intermediate": 86.09
+      },
+      {
+        "id": "Q21",
+        "question": "检索结果含噪声、缺答案或错误事实时，怎样用受控任务评估模型拒答、信息整合与抗干扰能力？",
+        "split": "development",
+        "before": 86.09,
+        "after": 86.09,
+        "intermediate": 86.09
+      },
+      {
+        "id": "Q22",
+        "question": "遇到不相关的检索段落时，如何根据检索质量选择下一步检索或纠偏动作？希望同时比较检索前的自适应调用和检索后的质量门控。",
+        "split": "holdout",
+        "before": 95.8,
+        "after": 95.8,
+        "intermediate": 95.8
+      },
+      {
+        "id": "Q23",
+        "question": "缺少领域相关性标签时，怎样用假想文档作为查询中介做零样本稠密检索？需要多任务的检索结果。",
+        "split": "development",
+        "before": 86.09,
+        "after": 86.09,
+        "intermediate": 86.09
+      },
+      {
+        "id": "Q24",
+        "question": "在开放域问答中，第一阶段召回应选单向量双编码器、词项扩展还是多向量后交互？需要看到检索指标与成本取舍。",
+        "split": "development",
+        "before": 54.19,
+        "after": 54.19,
+        "intermediate": 84.52
+      },
+      {
+        "id": "Q25",
+        "question": "把自然语言目标分解为机械臂能执行的技能时，怎样联合估计语义相关性和当前状态下动作可行性？",
+        "split": "holdout",
+        "before": 86.09,
+        "after": 86.09,
+        "intermediate": 62.57
+      },
+      {
+        "id": "Q26",
+        "question": "把机器人控制与视觉语言预训练结合后，能否把网络知识迁移到未见对象或指令？区分直接输出动作与只生成高层计划。",
+        "split": "development",
+        "before": 67.35,
+        "after": 67.35,
+        "intermediate": 100.0
+      },
+      {
+        "id": "Q27",
+        "question": "怎样比较实机操作数据的任务多样性、采集环境和跨机器人复用性？需要公开数据集及其在操作任务上的验证。",
+        "split": "development",
+        "before": 86.59,
+        "after": 100.0,
+        "intermediate": 100.0
+      },
+      {
+        "id": "Q28",
+        "question": "真实移动双臂需要一边移动一边协作操作。全身遥操作示教能否提升自主执行？关注底盘与双臂操作的联合评测。",
+        "split": "holdout",
+        "before": 86.09,
+        "after": 86.09,
+        "intermediate": 86.09
+      },
+      {
+        "id": "Q29",
+        "question": "如何用偏好对直接优化语言模型策略，避免单独训练奖励模型再做在线强化学习？需要明确的优化目标和偏好对照。",
+        "split": "development",
+        "before": 86.09,
+        "after": 86.09,
+        "intermediate": 86.09
+      },
+      {
+        "id": "Q30",
+        "question": "数学推理中，逐步监督和只监督最终答案哪个更能帮奖励模型识别正确解？需要有步骤级人工反馈和推理评估。",
+        "split": "development",
+        "before": 86.09,
+        "after": 86.09,
+        "intermediate": 86.09
+      },
+      {
+        "id": "Q31",
+        "question": "自动评测开放式回答时，如何量化裁判模型的位置、长度和自我偏好偏差，并以人类选择作对照？",
+        "split": "holdout",
+        "before": 86.09,
+        "after": 86.09,
+        "intermediate": 62.57
+      },
+      {
+        "id": "Q32",
+        "question": "找同一训练预算下将动作扩散和动作分块在真实移动双臂上交叉对比的研究，要求摘要同时报告移动失败率与双臂失败率。",
+        "split": "development",
+        "before": 100,
+        "after": 100,
+        "intermediate": 100
+      },
+      {
+        "id": "Q33",
+        "question": "是否有中英双语长文问答实验，同时固定检索段落、交叉操纵证据位置与 KV 淘汰预算，并提供两因素交互效应？",
+        "split": "development",
+        "before": 100,
+        "after": 100,
+        "intermediate": 0
+      },
+      {
+        "id": "Q34",
+        "question": "找一项只更换检索器、冻结生成器并以人工核查的中文引文错误为终点，报告多随机种子置信区间的对照实验。",
+        "split": "holdout",
+        "before": 100,
+        "after": 100,
+        "intermediate": 100
+      }
+    ],
+    "note": "固定摘要与初排。基线有 1 份回复含尾逗号，同一原答重放后计入 34 题。中间方案误判 5 篇，均分 85.66，已弃用。留出题已用于诊断，结果仅反映这批样本。",
+    "core_recall_definition": "grade_3_in_top_3_over_all_eligible_grade_3"
+  },
+  "reading": {
+    "rows": [
+      {
+        "id": "R01",
+        "question": "部署多个任务适配器时，合并权重对推理开销有什么影响？",
+        "before": "明确合并的等形线性增量及全量微调基线，也把单次前向与混合服务开销分开了。",
+        "after": "逐批切换任务的配对回放能检验权重更新是否抵消前向收益，计时范围限于批处理，未含请求排队。",
+        "before_metrics": {
+          "facts": 6,
+          "suggestions": 1,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": 1.0,
+          "feasibility": 1.0
+        },
+        "after_metrics": {
+          "facts": 5,
+          "suggestions": 1,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": 1.0,
+          "feasibility": 1.0
+        }
+      },
+      {
+        "id": "R02",
+        "question": "双重量化减少的究竟是哪部分开销？",
+        "before": "常数存储、每参数节省和训练峰值区分准确，建议有配对消融但没有预测何时收益会被抵消。",
+        "after": "准确核算缩放常数的存储节省，训练峰值对照有增量，但仅凭峰值差仍无法把额外开销归因于反量化。",
+        "before_metrics": {
+          "facts": 6,
+          "suggestions": 1,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": 0.5,
+          "feasibility": 1.0
+        },
+        "after_metrics": {
+          "facts": 6,
+          "suggestions": 1,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": 1.0,
+          "feasibility": 1.0
+        }
+      },
+      {
+        "id": "R03",
+        "question": "向文档前后都添加查询，能否同样改善两种检索任务？",
+        "before": "清楚区分合成检索和多文档问答的收益，建议主要复做原论文对照。",
+        "after": "明确区分合成检索与多文档问答的效果并说明了标注匹配局限，缺少后续实验建议。",
+        "before_metrics": {
+          "facts": 6,
+          "suggestions": 1,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": 0.5,
+          "feasibility": 1.0
+        },
+        "after_metrics": {
+          "facts": 5,
+          "suggestions": 0,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": null,
+          "feasibility": null
+        }
+      },
+      {
+        "id": "R04",
+        "question": "怎样从一系列长度评测中得到模型有效上下文长度？",
+        "before": "阈值公式和排名用途准确，但正文只说短上下文基线，读者需翻引文才知道是 Llama2-7B 在 4K 的表现，且未生成研究建议。",
+        "after": "基准与离散测点限制准确，位置配对方案能区分明显损失、可忽略差异和不确定结果，尚需预设样本量、长度与阈值。",
+        "before_metrics": {
+          "facts": 5,
+          "suggestions": 0,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": null,
+          "feasibility": null
+        },
+        "after_metrics": {
+          "facts": 5,
+          "suggestions": 1,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": 1.0,
+          "feasibility": 1.0
+        }
+      },
+      {
+        "id": "R05",
+        "question": "在滚动控制中如何利用上一轮动作预测？",
+        "before": "正确限定热启动是可选方案，并提出检验平滑性与纠错速度的权衡，但视觉编码器比较占用篇幅，实验尚需约定允许的性能波动。",
+        "after": "区分热启动与执行时域，给出了按回合汇总的可执行配对实验，但固定一个执行时域无法检验平滑性主要由哪一机制贡献。",
+        "before_metrics": {
+          "facts": 6,
+          "suggestions": 1,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": 1.0,
+          "feasibility": 1.0
+        },
+        "after_metrics": {
+          "facts": 6,
+          "suggestions": 1,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": 0.5,
+          "feasibility": 1.0
+        }
+      },
+      {
+        "id": "R06",
+        "question": "分块预测时怎样减少相邻动作的跳变？",
+        "before": "同一时刻融合与闭环反馈表述正确，引文给出指数加权平均但正文遗漏具体聚合规则，且没有实验建议。",
+        "after": "通过每步只取最新预测的对照，分离融合与重新观测的贡献，但最大单步差值容易受异常帧影响，结论限于离线指令平滑性。",
+        "before_metrics": {
+          "facts": 5,
+          "suggestions": 0,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": null,
+          "feasibility": null
+        },
+        "after_metrics": {
+          "facts": 6,
+          "suggestions": 1,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": 1.0,
+          "feasibility": 1.0
+        }
+      },
+      {
+        "id": "R07",
+        "question": "推测解码怎么纠正首次拒绝？候选全接受后如何处理？",
+        "before": "正确说明残差修正与额外词元，也精确限定速度数字，但分支测试没有给出具体偏差指标与判定规则。",
+        "after": "两种采样分支叙述准确，有限词表枚举能检验直接回采的偏差，但严格等于零的判据须配合精确算术。",
+        "before_metrics": {
+          "facts": 6,
+          "suggestions": 1,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": 0.5,
+          "feasibility": 0.5
+        },
+        "after_metrics": {
+          "facts": 6,
+          "suggestions": 1,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": 1.0,
+          "feasibility": 1.0
+        }
+      },
+      {
+        "id": "R08",
+        "question": "怎么识别评审模型的回答顺序偏好？",
+        "before": "明确区分换序一致与判决正确，增加同序重复对照可排除随机波动，但未细化波动阈值的估计方法。",
+        "after": "用同序复评与配对置信区间检验额外改判，能分开位置效应和随机波动，但结论只适用于首评选择首位的子集。",
+        "before_metrics": {
+          "facts": 6,
+          "suggestions": 1,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": 1.0,
+          "feasibility": 1.0
+        },
+        "after_metrics": {
+          "facts": 6,
+          "suggestions": 1,
+          "missing_points": [],
+          "accuracy": 1.0,
+          "evidence": 1.0,
+          "insight": 1.0,
+          "feasibility": 1.0
+        }
+      }
+    ],
+    "before": {
+      "papers": 8,
+      "claims": 46,
+      "suggestions": 6,
+      "accuracy": 100.0,
+      "evidence": 100.0,
+      "insight": 75.0,
+      "insight_all": 56.25,
+      "feasibility": 91.67,
+      "feasibility_all": 68.75
+    },
+    "after": {
+      "papers": 8,
+      "claims": 45,
+      "suggestions": 7,
+      "accuracy": 100.0,
+      "evidence": 100.0,
+      "insight": 92.86,
+      "insight_all": 81.25,
+      "feasibility": 100.0,
+      "feasibility_all": 87.5
+    },
+    "note": "按篇平均。事实只计保留主张，证据每题核对两点。建议只计有输出的论文。以缺失为零分时，启发性 56.25 → 81.25，可行性 68.75 → 87.50。R01 同一答复重放修正符号误判。未核验图像。",
+    "intermediate": {
+      "papers": 8,
+      "claims": 47,
+      "suggestions": 7,
+      "accuracy": 100.0,
+      "evidence": 100.0,
+      "insight": 71.43,
+      "insight_all": 62.5,
+      "feasibility": 100.0,
+      "feasibility_all": 87.5
+    }
+  },
+  "date": "2026-12-14",
+  "mode": "independent_model_review_not_human",
+  "calls": {
+    "recommendation": 102,
+    "reading": 48
+  }
+}

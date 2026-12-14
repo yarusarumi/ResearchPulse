@@ -86,6 +86,12 @@ class RecordedRanker(RequestRanker):
         return self.rows
 
 
+class RecordedReview(ReviewedPaperFlowRanker):
+    def __call__(self, request, papers):
+        self.rows = super().__call__(request, papers)
+        return self.rows
+
+
 def eligible_labels(case, req, papers):
     return {
         "arxiv:"+pid: label for pid, label in case["labels"].items()
@@ -125,7 +131,7 @@ def run_case(case, as_of, papers, encoder, output, replay):
                                             backend=ai_backend.selected())
             reviewer = FlashAbstractReviewer(client, max_calls=1, max_input_characters=160_000,
                                              max_tokens=client.config.max_tokens)
-            ranker = ReviewedPaperFlowRanker(RecordedScorer(frozen), reviewer)
+            ranker = RecordedReview(RecordedScorer(frozen), reviewer)
         else:
             client = None
             ranker = RecordedRanker(store, encoder, revision="BAAI/bge-m3",
@@ -147,7 +153,11 @@ def run_case(case, as_of, papers, encoder, output, replay):
             "seconds": round(monotonic()-started, 1), "model_calls": result.audit["paid_model_calls"],
             "warnings": result.warnings, "review_errors": ranker.review_errors,
             "recommendations": result.recommendations, "eligible_labels": labels,
-            "ranking_audit": ranker.ranking_audit, "reviewed_rows": getattr(ranker, "rows", None),
+            "ranking_audit": ranker.ranking_audit, "reviewed_rows": ranker.rows,
+            "review_policy": ranker.policy,
+            "model": client.config.model if client else ranker.policy["review"]["model"],
+            "effort": getattr(client.config, "reasoning_effort", None) if client else
+                      ranker.policy["review"].get("reasoning_effort"),
         }
         (output / f"{case['id']}.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         return data
