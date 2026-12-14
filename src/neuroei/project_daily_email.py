@@ -118,6 +118,8 @@ def _paper_summary(report, item, analysis, error, numbers, covered):
     review = item.get("applicability_review") or {}
     claim = _highlight(analysis, ids)
     meta = [_questions(ids, numbers) if len(numbers) > 1 else ""]
+    if review.get("applicability") == "reference":
+        meta.append("补充对照 · 条件有差异" if review.get("coverage") == "complementary" else "方法借鉴 · 条件有差异")
     if claim:
         meta.append(f"深读摘选 · 共 {len(analysis['claims'])} 条结论")
     else:

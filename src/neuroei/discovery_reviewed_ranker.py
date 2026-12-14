@@ -16,7 +16,7 @@ from .llm import ModelFailure
 from .quote_locations import quote_start
 from .research import tokenize
 
-REVIEWED_SHORTLIST_POLICY = 'paperflow-reviewed-score-shortlist-v6'
+REVIEWED_SHORTLIST_POLICY = 'paperflow-reviewed-score-shortlist-v7'
 
 
 def order_reviewed_matches(request, rows, papers):

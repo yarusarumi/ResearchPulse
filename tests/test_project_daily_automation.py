@@ -330,7 +330,8 @@ def test_desktop_retries_failed_delivery_using_the_saved_event(workspace, tmp_pa
 
 def test_daily_digest_highlights_relevant_results_and_links_to_evidence(monkeypatch):
     item = {'paper_id': 'p1', 'question_ids': ['q'], 'basis': 'abstract', 'reason': '适用性',
-            'applicability_review': {'applicability_reason': '可做对照', 'condition_differences': '仅仿真'}}
+            'applicability_review': {'applicability': 'reference', 'coverage': 'complementary',
+                                     'applicability_reason': '可做对照', 'condition_differences': '仅仿真'}}
     paper = {'paper_id': 'p1', 'paper_version': 'v2', 'title': 'A & B <img>',
              'original_links': ['javascript:bad'], 'fulltext_links': ['https://example.invalid/p.pdf#page=2']}
     quote = '冗长的逐字引文' * 500
@@ -352,6 +353,7 @@ def test_daily_digest_highlights_relevant_results_and_links_to_evidence(monkeypa
     plain, html = project_daily_email._body(*args)
     for body in (plain, html):
         assert body.index('交换位置') < body.index('选对率提高')
+        assert '补充对照 · 条件有差异' in body
         assert '推断' in body and '仅仿真' in body and '固定指令' in body
         assert 'p.pdf#page=7' in body and '#reading?event=event' in body
         for unwanted in ('冗长', '无关结果', '搜索提示', '重复的建议', 'javascript:'):

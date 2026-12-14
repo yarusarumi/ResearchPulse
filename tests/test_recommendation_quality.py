@@ -107,3 +107,30 @@ def test_review_rejects_cut_numbers_locally_and_locates_the_valid_occurrence(bad
     assert [row['paper_id'] for row in selected] == [papers[1].paper_id]
     assert rank.decisions[papers[0].paper_id] == 'review_evidence_invalid'
     assert selected[0]['matched_evidence'][0]['start'] == len(text)+1
+
+
+@pytest.mark.parametrize(('limit', 'expected'), [(1, ['a']), (2, ['a', 'b']), (3, ['a', 'b', 'c']), (5, ['a', 'b', 'c'])])
+def test_add_one_evidenced_comparison_after_primary_results_only(limit, expected):
+    req = RecommendationRequest.model_validate({**request(), 'max_recommendations': limit})
+    def match(pid, kind, coverage, decision='对比是否需要重训'):
+        return {'paper_id': pid, 'question_ids': ['q1'], 'applicability_review': {
+            'applicability': kind, 'coverage': coverage, 'decision': decision, 'experiment_quote': 'Measured contrast.'}}
+
+    rows = [match('background', 'reference', None), match('a', 'direct', 'core'),
+            match('weak', 'reference', 'complementary', '  '), match('c', 'reference', 'complementary'),
+            match('b', 'direct', 'core'), match('d', 'reference', 'complementary')]
+    assert [r['paper_id'] for r in select_recommendations(req, rows)] == expected
+    assert rows[3]['applicability_review']['applicability'] == 'reference'
+
+
+@pytest.mark.parametrize('fault', ['covered', 'wrong_question', 'no_experiment'])
+def test_do_not_add_background_where_it_cannot_fill_an_evidence_gap(fault):
+    req = RecommendationRequest.model_validate({**request(), 'max_recommendations': 3})
+    core = {'question_ids': ['q1'], 'applicability_review': {'applicability': 'direct', 'coverage': 'core'}}
+    ref = {'question_ids': ['q2' if fault == 'wrong_question' else 'q1'], 'applicability_review': {
+        'applicability': 'reference', 'coverage': 'complementary', 'decision': '选择控制组',
+        'experiment_quote': None if fault == 'no_experiment' else 'Measured contrast.'}}
+    direct = [core]
+    if fault == 'covered':
+        direct.append({'question_ids': ['q1'], 'applicability_review': {'applicability': 'direct', 'coverage': 'partial'}})
+    assert select_recommendations(req, [ref, *direct]) == direct

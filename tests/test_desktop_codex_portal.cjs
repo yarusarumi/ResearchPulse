@@ -193,6 +193,8 @@ async function checkQuestionOverview(page) {
         applicability_review:{applicability:'direct'}},
         scoreRecommendation = {paper_id:abstractOnly.paper_id, question_ids:['scoring'], basis:'abstract',
             reason:'基于原摘要；可单独记录选格正确率；未读全文。',
+            applicability_review:{applicability:'reference',coverage:'complementary',decision:'分别评估选格和动作完成',
+                condition_differences:'原文只验证了首次选格，未检验后续动作。'},
             matched_evidence:[{scope:'abstract',text:'We score the first selection.'}]};
     const input = {research_questions:[
         {id:'state', description:'怎样排除当前画面泄露放置位置？'},
@@ -244,6 +246,9 @@ async function checkQuestionOverview(page) {
         await carousel.getByRole('button',{name:'下一篇',exact:true}).click();
         await carousel.getByRole('heading',{name:abstractOnly.title,exact:true}).waitFor();
         const abstractCard = carousel.locator('.paper-card').filter({visible:true});
+        await abstractCard.getByText('补充对照 · 条件有差异',{exact:true}).waitFor();
+        await abstractCard.getByText(/原文只验证了首次选格/).first().waitFor();
+        await captureLayouts(page, 'complementary-evidence', abstractCard);
         await abstractCard.getByText('论文原摘要',{exact:true}).click();
         await abstractCard.getByText(abstractOnly.abstract,{exact:true}).waitFor();
         assert.equal(await abstractCard.getByRole('link',{name:/打开 PDF/}).count(),0);

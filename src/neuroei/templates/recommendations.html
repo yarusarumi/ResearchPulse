@@ -1435,7 +1435,8 @@ function paperCardHTML(recommendation, paper, analysis, input, versionUnresolved
         publishedVersion:'出版版'}[openCopy?.metadata_verification?.version_kind] ||
         (paper?.arxiv_id && /^v[1-9]\d*$/.test(paper.paper_version) ? 'arXiv '+paper.paper_version : '公开版本');
     const fit = recommendation.applicability_review?.applicability;
-    const fitLabel = fit==='reference' ? '<span class="paper-fit transfer">方法借鉴 · 条件有差异</span>' :
+    const transfer = recommendation.applicability_review?.coverage === 'complementary' ? '补充对照' : '方法借鉴';
+    const fitLabel = fit==='reference' ? `<span class="paper-fit transfer">${transfer} · 条件有差异</span>` :
         fit==='direct' ? '<span class="paper-fit">直接相关</span>' : '';
     const questions = linkedPaperQuestions(recommendation,analysis,input);
     const readingStatus = analysis ? readingStatusLabel(analysis) :

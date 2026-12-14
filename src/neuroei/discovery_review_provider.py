@@ -90,13 +90,13 @@ Keep representative_roles empty. Do not rank or fill a minimum number.'''
         return review
 
 
-REVIEW_PROVIDER_POLICY = 'abstract-applicability-provider-v5-question-coverage'
+REVIEW_PROVIDER_POLICY = 'abstract-applicability-provider-v7-structured-comparisons'
 
 
 class ReviewItem(StrictModel):
     paper_id: str
     applicability: Literal['direct', 'reference', 'unrelated', 'insufficient']
-    coverage: Literal['core', 'partial'] | None = None
+    coverage: Literal['core', 'partial', 'complementary'] | None = None
     applicability_reason: str
     decision: str | None = None
     question_ids: list[str] = Field(default_factory=list)
@@ -173,9 +173,14 @@ class FlashAbstractReviewer:
             'Identify the intervention, outcome and decisive conditions that separate this question from a '
             'neighboring one. For alternatives, evidence for one alternative is useful; for an explicitly '
             'required joint test, never combine separate results as if they were a joint test. '
-            'Mark coverage=core for a direct paper whose main contribution answers the central question, '
-            'partial only when it tests an explicitly requested outcome under the defining conditions '
-            'but covers fewer cases or outcomes. Otherwise use null. '
+            'Separate independently requested lines of evidence from conditions of a single test. '
+            'A separately requested comparator, mechanism or theoretical limit can answer its own subquestion. '
+            'For direct evidence use coverage=core for the central answer and partial for a narrower requested '
+            'answer meeting its own defining conditions. Do not require one paper to answer all subquestions. '
+            'For references only, mark coverage=complementary for at most one paper that supplies a distinct '
+            'tested control, failure mode or boundary needed to interpret a direct answer. Identify the specific '
+            'decision it changes and the missing condition. Generic background, adjacent methods, and isolated '
+            'components of a required joint test do not qualify. Otherwise leave coverage null. '
             'Before marking direct, check whether the result would still hold if the defining intervention '
             'were removed from the question. If the abstract tests only a component in isolation, a '
             'confounder, or a prerequisite without that intervention, use reference. '
@@ -200,9 +205,10 @@ class FlashAbstractReviewer:
             'unless the abstract supports a concrete transferable method. If evidence is inadequate, abstain. '
             'Do not invent versions, expand undefined acronyms, infer unseen images, or claim full-text reading. '
             'Explain reasons, transfer suggestions and differences in plain Chinese; evidence quotes stay original. '
-            'Do not fill recommendation counts. For bootstrap references alone do not establish representativeness. '
-            'Return JSON matching this schema: '+json.dumps(ReviewBatch.model_json_schema()))
-        if len(prompt)+len(system) > self.max_input_characters:
+            'Do not fill recommendation counts. For bootstrap references alone do not establish representativeness. ')
+        schema = json.dumps(ReviewBatch.model_json_schema())
+        instruction = 'Return JSON matching this schema: ' + schema
+        if len(prompt)+len(system)+len(instruction) > self.max_input_characters:
             raise ValueError('Abstract review input budget exceeded; no call attempted')
         before = self.client.calls
         self.attempts += 1
@@ -215,7 +221,15 @@ class FlashAbstractReviewer:
             'provider_policy': self.policy}
         self.audit.append(audit)
         try:
-            self.raw_output = self.client.complete(prompt, system=system, json_mode=True, max_tokens=self.max_tokens)
+            config = self.client.config
+            # Codex can constrain generation itself. Keep the explicit one-call and output limits.
+            if (config.base_url == 'codex-cli' and not config.schema_repair_attempts
+                    and config.max_tokens <= self.max_tokens):
+                batch = self.client.structured(prompt, ReviewBatch, system)
+                self.raw_output = batch.model_dump_json()
+            else:
+                self.raw_output = self.client.complete(prompt, system=system+instruction, json_mode=True,
+                                                       max_tokens=self.max_tokens)
             review = replay_abstract_review(request, papers, {**audit, 'raw_output': self.raw_output})
             self.decision = review
             audit.update(status=review['status'], paper_errors=review['paper_errors'])

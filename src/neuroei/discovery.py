@@ -199,11 +199,24 @@ def select_recommendations(request, rows):
     limit = request.max_recommendations
     if request.mode != 'direction_bootstrap':
         primary = [row for row in rows if row.get('applicability_review', {}).get('applicability') != 'reference']
-        # A transfer from different conditions should not displace a directly
-        # relevant result or fill empty positions in the recommendation list.
         if not primary:
             return rows[:min(1, limit)]
-        if len(primary) <= limit or limit <= 1 or len(request.research_questions) == 1:
+        # Add a measured comparison only where a narrower answer is still missing.
+        if len(primary) < limit:
+            core, partial = set(), set()
+            for row in primary:
+                review = row.get('applicability_review', {})
+                if review.get('applicability') == 'direct':
+                    (core if review.get('coverage') == 'core' else partial).update(row['question_ids'])
+            missing = core - partial
+            for row in rows:
+                review = row.get('applicability_review', {})
+                if (review.get('applicability') == 'reference' and review.get('coverage') == 'complementary'
+                        and (review.get('decision') or '').strip() and (review.get('experiment_quote') or '').strip()
+                        and missing.intersection(row['question_ids'])):
+                    return [*primary, row]
+            return primary
+        if len(primary) == limit or limit <= 1 or len(request.research_questions) == 1:
             return primary[:limit]
         # Keep the top result. Prefer the next direct match covering a new question,
         # then fill in the original order. Do not infer relevance from keywords.

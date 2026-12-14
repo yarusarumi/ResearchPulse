@@ -187,3 +187,34 @@ def test_codex_long_paper_adds_only_requested_material_that_fits(tmp_path, monke
         selected = reading_materials(blocks, initial, client=client, questions=questions, max_characters=80)
         assert selected['records'] == blocks[:2] and client.calls == 1
         assert selected['material_strategy']['routing']['locators'] == {'q1': ['f1', 's3']}
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_codex_review_uses_strict_output_once_and_never_executes_json_expressions(tmp_path, monkeypatch, malformed):
+    from neuroei.recommendation_worker import discovery_review_config
+
+    papers = synthetic_papers()
+    def run(prompt, schema, images):
+        assert not images and 'complementary' in prompt
+        assert schema['required'] == ['papers'] and not schema['additionalProperties']
+        item = schema['$defs']['ReviewItem']
+        assert set(item['required']) == set(item['properties'])
+        if malformed:
+            return '{"papers": ["text".replace("x", "y")]}', {}
+        return json.dumps({'papers': [{'paper_id': p.paper_id, 'applicability': 'insufficient',
+                                       'applicability_reason': '需要更多信息'} for p in papers]}), {}
+
+    monkeypatch.setattr(codex_model_client, 'codex_login_ready', lambda _: True)
+    with closing(Store(tmp_path)) as store:
+        client = codex_model_client.CodexModelClient(discovery_review_config(), store, 'review',
+                                                      runner=tmp_path / 'offline.exe')
+        monkeypatch.setattr(client, '_run', run)
+        reviewer = FlashAbstractReviewer(client, max_calls=1, max_tokens=client.config.max_tokens)
+        req = RecommendationRequest.model_validate(request())
+        if malformed:
+            with pytest.raises(ModelFailure, match='Invalid Codex response'):
+                reviewer(req, papers)
+            assert reviewer.decision is None
+        else:
+            assert reviewer(req, papers) == replay_abstract_review(req, papers, reviewer.audit[0])
+        assert client.calls == 1

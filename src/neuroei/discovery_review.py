@@ -130,8 +130,9 @@ def apply_abstract_review(request, papers, rows, review):
         if scope in ('unrelated', 'insufficient') or (request.mode == 'direction_bootstrap' and scope == 'reference'):
             decisions[pid] = 'applicability_'+scope
             continue
+        label = '补充对照（仅供参考）' if scope == 'reference' and item.get('coverage') == 'complementary' else '适用性'
         output.append({**row, 'question_ids': item['question_ids'], 'basis': 'abstract',
-            'reason': '基于原摘要；适用性：'+item['applicability_reason']+
+            'reason': '基于原摘要；'+label+'：'+item['applicability_reason']+
                 '；可借鉴建议（非论文结论）：'+item['transfer_suggestion']+
                 '；条件差异/未核实项：'+item['condition_differences']+'；未读全文。',
             'applicability_review': {**item, 'audit_ref': review['audit_ref']},
