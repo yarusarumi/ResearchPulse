@@ -345,10 +345,10 @@ def _concept_groups_valid(groups):
 def _validate_extraction(extraction, records, prior, *, originals=None, locate=None):
     """Repair imperfect model output instead of failing the whole run.
 
-    Only an extraction with no usable item and no usable need is fatal; individual
+    Each supplied journal needs a review before the batch can be marked read. Individual
     items, citations, needs, and optional proposals are dropped or downgraded with
     a persisted warning. This keeps the user's research state moving even when the
-    model mislabels tense, attaches one bad citation, or omits a review.
+    model mislabels tense or attaches one bad citation.
     """
     warnings = []
     extraction = extraction.model_copy(deep=True)
@@ -362,11 +362,8 @@ def _validate_extraction(extraction, records, prior, *, originals=None, locate=N
             warnings.append(f"duplicate_review:{review.source_id}")
             continue
         reviews[review.source_id] = review
-    for source_id in sources:
-        if source_id not in reviews:
-            reviews[source_id] = RecordReview(source_id=source_id, decision="no_research_change",
-                                              reason="Missing review treated as no change")
-            warnings.append(f"missing_review:{source_id}")
+    if missing := sources.keys() - reviews.keys():
+        raise ValueError("; ".join(f"missing_review:{source_id}" for source_id in sorted(missing)))
     needs_context = set()
     for review in reviews.values():
         if review.decision == "needs_context":
@@ -551,13 +548,15 @@ def current_items(state):
     # historical retirement; only an explicit new sourced item can re-establish it.
     corrected = {target for item in state["items"] if item["epistemic"] == "recorded"
                  and item["relation"] == "corrects" for target in item["target_ids"]}
+    retired = superseded | corrected
     contested = set()
     for item in state["items"]:
-        if item["id"] in superseded | corrected or item["epistemic"] != "recorded":
+        if item["id"] in retired or item["epistemic"] != "recorded":
             continue
-        if item["relation"] == "contradicts":
-            contested.update([item["id"], *(t for t in item["target_ids"] if t not in superseded | corrected)])
-    return [{**i, "state_status": "superseded" if i["id"] in superseded | corrected else
+        if item["relation"] == "contradicts" and (targets := set(item["target_ids"]) - retired):
+            contested.add(item["id"])
+            contested.update(targets)
+    return [{**i, "state_status": "superseded" if i["id"] in retired else
              "contested" if i["id"] in contested else "recorded_candidate"}
             for i in state["items"]]
 
@@ -654,17 +653,24 @@ def _legacy_source_chunks(eligible, chunk_chars):
     return chunks, None
 
 
+def _unread_blocks(record, prior):
+    previous = {b["block_id"]: (b["text"], b.get("section")) for b in prior.get("record", {}).get("blocks", [])}
+    pending = set(prior.get("pending_block_ids", [])) | set(prior.get("deferred_dated_blocks", []))
+    return [b for b in record.blocks if b.block_id in pending or previous.get(b.block_id) != (b.text, b.section)]
+
+
 def _slice_manual_record(record, line_start, line_end):
     """Keep the selected lines for the model while the full record remains the source of truth."""
     selected, number = [], 0
     for block in record.blocks:
-        parts = []
-        for line in block.text.splitlines() or [""]:
-            number += 1
-            if line_start <= number <= line_end:
-                parts.append(line)
-        if parts:
-            selected.append(block.model_copy(update={"text": "\n".join(parts)}))
+        lines = block.text.splitlines(keepends=True) or [""]
+        start, end = max(0, line_start - 1 - number), min(len(lines), line_end - number)
+        if start < end:
+            text = "".join(lines[start:end])
+            if end < len(lines):
+                text = text.rstrip("\r\n")
+            selected.append(block.model_copy(update={"text": text}))
+        number += len(lines)
     return record.model_copy(update={"blocks": selected})
 
 
@@ -771,15 +777,12 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
         model_records = []
         for record in eligible:
             if incomplete := incomplete_sources.get(record.source_id):
-                prior_text = {b["block_id"]: b["text"] for b in incomplete["record"]["blocks"]}
-                pending = set(incomplete["pending_block_ids"]) | set(incomplete.get("deferred_dated_blocks", []))
-                blocks = [b for b in record.blocks if b.block_id in pending or prior_text.get(b.block_id) != b.text]
+                blocks = _unread_blocks(record, incomplete)
                 if not blocks:
+                    # Deleted pending blocks still require retiring stale evidence in the source snapshot.
                     continue
                 record = record.model_copy(update={"blocks": blocks})
             model_records.append(record)
-        selected_ids = {record.source_id for record in model_records}
-        eligible = [record for record in eligible if record.source_id in selected_ids]
     if manual_selection is not None:
         target = next((record for record in eligible if record.source_id == manual_source), None)
         if target is None:
@@ -861,7 +864,9 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
         return chunks
 
     plan_chunks = getattr(extractor, "plan_chunks", None)
-    if plan_chunks is not None:
+    if not model_records:
+        chunks = []
+    elif plan_chunks is not None:
         try:
             chunks = plan_chunks(model_records, current_items(state), chunk_chars)
         except UnderstandingContextBudgetExceeded as exc:
@@ -878,7 +883,7 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
     if len(chunks) > max_calls and not can_continue:
         return {**base, "status": "failed", "reason": "model_budget_insufficient",
                 "required_calls": len(chunks), "allowed_calls": max_calls}
-    if extractor is None:
+    if chunks and extractor is None:
         return {**base, "status": "failed", "reason": "model_not_configured"}
     if retry_of:
         store.put("understanding_retry", retry_key, {"retry_of": retry_of, "run_id": run,
@@ -1162,11 +1167,15 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
         old = incomplete or state["sources"].get(source_id)
         current_text = {b.block_id: b.text for b in record.blocks}
         finished = {b.block_id for b in accepted_blocks.get(source_id, []) if current_text.get(b.block_id) == b.text}
-        if imported_at is not None:
+        if imported_at is not None and manual_selection is None:
             # Imports can clear a split block when none of its fragments failed.
             finished.update(b.block_id for r in model_records if r.source_id == source_id for b in r.blocks)
         failed = failed_blocks.get(source_id, set())
         pending = ((set(incomplete.get("pending_block_ids", [])) & current_text.keys()) - finished) | failed
+        if source_id == manual_source:
+            # Reading selected lines is not a full import. Retry new or changed blocks
+            # on the next complete pass, without reopening previously reviewed ones.
+            pending.update(b.block_id for b in _unread_blocks(record, old or {}) if b.block_id not in finished)
         source_items = [i["id"] for i in new_state["items"][len(state["items"]):] if any(
             c["source_id"] == record.source_id for c in i["source_refs"])]
         if old:

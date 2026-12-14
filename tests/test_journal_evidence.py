@@ -173,6 +173,8 @@ def test_published_request_is_replayed_until_durable_receipt(tmp_path):
     scope = {'user_id': 'u', 'project_id': 'p'}
     request = result['request']['request_id']
     with closing(Store(tmp_path)) as store:
+        with pytest.raises(ValueError, match='durable'):
+            state.acknowledge_recommendation_request(store, **scope, request_id=request, event_id='  ')
         run, = state.pending_recommendation_requests(store, **scope)
         assert run['request']['request_id'] == request
         assert not state.pending_recommendation_requests(store, user_id='other', project_id='p')
@@ -295,7 +297,7 @@ def test_revising_a_table_header_rechecks_the_meaning_of_unchanged_rows(tmp_path
 
 
 @pytest.mark.parametrize('change,why', [
-    ({'revision': 'old'}, 'stale'), ({'source_id': 'other'}, 'source_missing'),
+    ({'source_id': ''}, 'invalid'), ({'revision': 'old'}, 'stale'), ({'source_id': 'other'}, 'source_missing'),
     ({'line_start': True}, 'invalid'), ({'line_end': 3}, 'out_of_range'),
 ])
 def test_manual_selection_rejects_stale_or_ambiguous_input_before_extraction(tmp_path, change, why):
@@ -317,3 +319,74 @@ def test_failed_extraction_retry_binds_the_input_and_replays_only_one_success(tm
     assert again['run_id'] == done['run_id']
     with pytest.raises(ValueError, match='original retry input'):
         replay(tmp_path, [record('另一个版本')], lambda _: pytest.fail('unexpected call'), retry_of=key)
+
+
+def test_manual_excerpt_preserves_original_line_breaks_and_leaves_other_blocks_for_import(tmp_path):
+    entry = record('实验条件\r\n完成采集\r\n')
+    other = entry.blocks[0].model_copy(update={'block_id': 'other', 'text': '未核对数据'})
+    entry.blocks.append(other)
+    selection = {'source_id': 's', 'revision': '1', 'line_start': 1, 'line_end': 2}
+    result = replay(tmp_path, [entry], lambda _: draft(item('a', '完成采集')), manual_selection=selection)
+    assert result['status'] == 'completed'
+
+    def inspect(payload):
+        block, = payload['journals'][0]['blocks']
+        assert block['block_id'] == 'other'
+        return draft(item('b', '未核对数据', citations=[{'block_id': 'other', 'source_id': 's', 'quote': '未核对数据'}]))
+
+    updated = replay(tmp_path, [entry], inspect)
+    assert updated['status'] == 'completed'
+    with closing(Store(tmp_path)) as store:
+        saved = store.get('understanding_state', updated['state_version'])
+    assert len(saved['coverage']['result']) == 2 and not saved.get('incomplete_sources')
+
+
+def test_manual_partial_block_cannot_hide_the_rest_of_the_same_document(tmp_path):
+    entry = record('对照完成\n另一组还需核验')
+    selection = {'source_id': 's', 'revision': '1', 'line_start': 1, 'line_end': 1}
+    replay(tmp_path, [entry], lambda _: draft(item('a', '对照完成')), manual_selection=selection)
+    updated = replay(tmp_path, [entry], lambda _: draft(item('b', '另一组还需核验', kind='plan')))
+    assert updated['status'] == 'completed'
+    with closing(Store(tmp_path)) as store:
+        current = store.get('understanding_state', updated['state_version'])
+        assert current['coverage']['result'] and current['coverage']['plan']
+    replay(tmp_path, [entry], lambda _: draft(review='no_research_change'), manual_selection=selection)
+    stable = replay(tmp_path, [entry], lambda _: pytest.fail('previously reviewed lines were reset'))
+    assert stable['reason'] == 'no_changed_imported_journals'
+
+
+def test_withdrawn_evidence_resolves_only_the_related_dispute():
+    rows = [item('a', '甲'), item('b', '乙'), item('c', '丙', relation='contradicts', target_ids=['a', 'b'])]
+    data = {'items': [{**row, 'relation': row.get('relation', 'add')} for row in rows], 'superseded_ids': ['a']}
+    assert [row['state_status'] for row in state.current_items(data)] == ['superseded', 'contested', 'contested']
+    data['superseded_ids'].append('b')
+    assert state.current_items(data)[2]['state_status'] == 'recorded_candidate'
+
+
+def test_incomplete_review_cannot_hide_a_source_or_confirm_a_result(tmp_path):
+    def extract(_):
+        raw = draft(item('a', '结论'))
+        raw.reviews[0].source_id = 'wrong'
+        return raw
+
+    result = replay(tmp_path, [record('结论')], extract)
+    assert result['status'] == 'failed' and 'missing_review:s' in result['validation_error']
+    with closing(Store(tmp_path)) as store:
+        assert not store.items('understanding_head')
+
+
+def test_review_validation_keeps_only_in_scope_items_with_consistent_dates():
+    source = record('本轮准确率')
+    shadow = source.model_copy(update={'source_id': 'shadow'})
+    extra = {'source_id': 'shadow', 'block_id': 'b', 'quote': '本轮准确率'}
+    invalid = dict(extra, source_id='wrong')
+    raw = draft(item('a', '本轮准确率', occurred_on='2026-12-10', target_ids=['old']),
+                item('a', '本轮准确率'), item('b', '本轮准确率', citations=[extra, invalid]))
+    raw.reviews.extend([raw.reviews[0], raw.reviews[0].model_copy(update={
+        'source_id': 'shadow', 'decision': 'no_research_change'})])
+    resolved, audit = state._resolve_source_quotes(raw, [source, shadow], [source, shadow])
+    assert audit[0]['reason'] == 'source_or_block_not_supplied'
+    checked = state._validate_extraction(resolved, [source, shadow], [])
+    valid, = checked.items
+    assert valid.id == 'a' and not valid.target_ids and valid.occurred_on is None
+    assert {'duplicate_review:s', 'duplicate_item_dropped:a', 'future_observation_cleared:a'} <= set(checked.warnings)
