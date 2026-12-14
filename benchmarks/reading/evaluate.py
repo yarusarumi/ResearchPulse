@@ -7,7 +7,7 @@ from neuroei.paper_analysis import Claim, Reading, check_reading, digest
 
 
 def suite(version):
-    if version not in ("v1", "v2"):
+    if version not in ("v1", "v2", "v3"):
         raise ValueError("Unknown reading suite")
     return json.loads(Path(__file__).with_name(f"cases-{version}.json").read_text(encoding="utf8"))
 
@@ -114,7 +114,7 @@ def evaluate(inputs, reviews=None, *, cases=CASES):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("v1", "v2"), default="v1")
+    parser.add_argument("--suite", choices=("v1", "v2", "v3"), default="v1")
     parser.add_argument("--analyses", type=Path)
     parser.add_argument("--review", type=Path)
     parser.add_argument("--output", type=Path, required=True)

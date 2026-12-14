@@ -15,7 +15,8 @@ else:
 
 def evaluate_titles(version="v2"):
     data = suite(version)
-    titles = read(Path(__file__).with_name(f"titles-{version}.json"))
+    pool = "v3" if version == "v4" else version
+    titles = read(Path(__file__).with_name(f"titles-{pool}.json"))
     if titles.keys() != data["papers"].keys():
         raise ValueError("Title pool does not match version manifest")
     papers = {pid: {"published": row[0]} for pid, row in titles.items()}
@@ -46,7 +47,7 @@ def evaluate_titles(version="v2"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--suite", choices=["v2", "v3"], default="v2")
+    parser.add_argument("--suite", choices=["v2", "v3", "v4"], default="v2")
     args = parser.parse_args()
     report = evaluate_titles(args.suite)
     if args.output:

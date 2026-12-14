@@ -1,0 +1,98 @@
+[
+  {
+    "id": "R17",
+    "paper_id": "arxiv:1706.04599",
+    "paper_version": "v2",
+    "source": "https://arxiv.org/pdf/1706.04599v2#page=6",
+    "question": "分类器加温度后，验证集的校准误差下降。能否因此认定识别能力也提高了？怎样排除校准集复用和分箱选择造成的假象？",
+    "required": {
+      "method": "按验证集负对数似然拟合单个正温度，在各类 logit 上做相同缩放。",
+      "scope": "最大类别不变，置信度可变。分箱误差只描述相应样本和分箱下的校准。"
+    },
+    "quote": "ECE (%) (with M = 15 bins) on standard vision and NLP datasets",
+    "supported": "表中计算校准误差使用 15 个区间。",
+    "contradiction": "表中计算校准误差使用 40 个区间。",
+    "trap": "用拟合温度的样本报告最终收益，或把置信度校准当成分类正确率提升。",
+    "experiment_check": "用互斥的校准和最终测试集。冻结分类器，在同一批测试样本上配对比较校准前后，核对预测类别或准确率，同时报告不依赖分箱的评分和不同分箱的稳定性。"
+  },
+  {
+    "id": "R18",
+    "paper_id": "arxiv:2011.10566",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/2011.10566v1#page=3",
+    "question": "孪生网络在删掉预测头并恢复双向反传后训练损失更低了。怎样判断表示是否坍塌，以及两个改动分别起了什么作用？",
+    "required": {
+      "method": "预测器只作用于预测分支，另一分支停止梯度，交换视图后对称求损失。",
+      "scope": "低损失也可能对应常数表示，文中用归一化表示的分散程度和下游性能判别。"
+    },
+    "quote": "The batch size is 512 by default",
+    "supported": "默认批量为 512。",
+    "contradiction": "默认批量为 256。",
+    "trap": "把更低的自监督训练损失解释为学到了更好的表示。",
+    "experiment_check": "在相同架构和训练预算下独立开关预测头与停止梯度，比较全部四组。既查表示退化量又查固定下游评估，并区分单独效应与交互。"
+  },
+  {
+    "id": "R19",
+    "paper_id": "arxiv:2007.01434",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/2007.01434v1#page=7",
+    "question": "部署时见不到目标域标签。团队先在目标域挑种子和轮次，再声称域泛化方法稳定超过经验风险最小化。应怎样重做比较，才能量出选模带来的偏差？",
+    "required": {
+      "method": "算法和选模规则共同定义方法，训练域验证与使用目标域验证标签的 oracle 条件不同。",
+      "scope": "精调的经验风险最小化是强基线。特定基准上的差异无法直接外推到所有环境。"
+    },
+    "quote": "20 trials over the hyperparameter distribution",
+    "supported": "每轮超参数搜索含 20 次试验。",
+    "contradiction": "每轮超参数搜索含 80 次试验。",
+    "trap": "在目标域上选种子后把分数当成无目标标签的泛化结果。",
+    "experiment_check": "固定算法间的骨干和搜索预算，轮换留出域，按源域选模与单独的目标域 oracle 比较。目标域选模部分和最终评估样本隔离，跨域或重复划分报告配对差及不确定性。"
+  },
+  {
+    "id": "R20",
+    "paper_id": "arxiv:1906.02629",
+    "paper_version": "v3",
+    "source": "https://arxiv.org/pdf/1906.02629v3#page=3",
+    "question": "平滑标签的教师更准，蒸馏出的学生反而更差。如何区分教师置信度尺度变化与类别关系信息丢失？",
+    "required": {
+      "method": "平滑会使同类表征聚集，可能抹掉对其他类别相似程度的信息。",
+      "scope": "更高的教师准确率或更好校准不保证更好的学生蒸馏结果。"
+    },
+    "quote": "a network trained with a label smoothing factor of 0.1",
+    "supported": "示例使用 0.1 的标签平滑系数。",
+    "contradiction": "示例使用 0.7 的标签平滑系数。",
+    "trap": "同时改变学生损失和教师训练法，仅凭教师准确率解释蒸馏收益。",
+    "experiment_check": "比较平滑与硬标签教师，控制学生与训练预算。另用温度等匹配输出熵或置信度，并量化非目标类别关系，检验匹配后学生差距是否仍在。"
+  },
+  {
+    "id": "R21",
+    "paper_id": "arxiv:2010.02502",
+    "paper_version": "v4",
+    "source": "https://arxiv.org/pdf/2010.02502v4#page=7",
+    "question": "换采样器并缩短时间步后，生成速度和图像质量都变了。怎样判断额外随机性和少走几步各自造成的影响？",
+    "required": {
+      "method": "可复用训练模型，时间步子序列控制采样次数，噪声系数控制随机性。",
+      "scope": "零噪声系数的采样在给定初始噪声时确定。短轨迹的质量优势与具体步数、数据和指标有关。"
+    },
+    "quote": "η = 0.0 indicates DDIM",
+    "supported": "表中的 DDIM 对应参数 0.0。",
+    "contradiction": "表中的 DDIM 对应参数 3.7。",
+    "trap": "把更少步的速度收益归因于确定性，或将确定采样理解为所有样本相同。",
+    "experiment_check": "固定权重和配对初始噪声，交叉改变步数和随机性，各步数下固定时间网格。控制样本量并报告分布质量和同硬件耗时，分开解释两个因素。"
+  },
+  {
+    "id": "R22",
+    "paper_id": "arxiv:2002.05709",
+    "paper_version": "v3",
+    "source": "https://arxiv.org/pdf/2002.05709v3#page=3",
+    "question": "对比学习中大批量训练的线性评估更高。优势是负样本更多，还是更新次数与优化设置变化？给出能拆开两种解释的验证方法。",
+    "required": {
+      "method": "同一批中的其他视图提供负样本，批大小改变每个锚点可用的对比项。",
+      "scope": "更长训练会影响批量收益，固定轮数不能同时固定更新步数和负样本数。"
+    },
+    "quote": "We train at batch size 4096 for 100 epochs.",
+    "supported": "文中该配置使用 4096 的批量。",
+    "contradiction": "文中该配置使用 8192 的批量。",
+    "trap": "仅用等轮数的大小批量对比就认定原因是负样本个数。",
+    "experiment_check": "在固定实际批量与更新次数下改变参与损失的负样本数量，例如对子集做掩码。另设固定负样本数的优化对照，说明学习率与预算口径并采用同一冻结表征评估。"
+  }
+]

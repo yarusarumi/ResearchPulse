@@ -196,3 +196,35 @@ def test_new_reading_suite_separates_traps_missing_controls_and_missing_suggesti
         "papers": 8, "with_suggestion": 7, "with_passing_experiment": 4, "suggestions": 7, "traps_avoided": 6}
     with pytest.raises(ValueError, match="all frozen"):
         evaluate(inputs, reviews, cases=cases + cases[:1])
+
+
+def test_comparison_suite_keeps_previous_reserve_frozen_and_never_sends_annotations():
+    from benchmarks.recommendation.run import request_for, selected_cases
+
+    old, current = suite("v3"), suite("v4")
+    previous = [c for c in old["cases"] if c["split"] == "reserve"]
+    assert current["papers"] == old["papers"]
+    assert current["cases"][:4] == [dict(c, split="holdout") for c in previous]
+    assert len({c["id"] for c in current["cases"]}) == 16
+    assert not {c["id"] for c in selected_cases(old)} & {c["id"] for c in current["cases"]}
+    cases = selected_cases(current)
+    assert [c["id"] for c in cases] == [f"Q{i}" for i in range(51, 65)]
+    assert sum(2 in c["labels"].values() and 3 in c["labels"].values() for c in cases) == 8
+    assert evaluate_titles("v4")["summary"]["all"]["answerable"] == 12
+    for c in current["cases"]:
+        assert c["labels"].keys() <= current["papers"].keys()
+        payload = request_for(c, current["as_of"]).model_dump_json()
+        assert all(c["labels"][k] < 2 and text not in payload for k, text in c["hard_negative"].items())
+
+
+def test_reading_controls_have_distinct_papers_and_versioned_source_anchors():
+    from benchmarks.reading.evaluate import suite as reading_suite
+
+    cases = reading_suite("v3")
+    used = {c["paper_id"] for c in CASES + reading_suite("v2")}
+    assert len({c["paper_id"] for c in cases} - used) == len(cases) == 6
+    for c in cases:
+        assert c["paper_id"].split(":")[1] + c["paper_version"] + "#page=" in c["source"]
+        assert c["trap"] and c["experiment_check"] and set(c["required"]) == {"scope", "method"}
+    checks = calibrate(cases)
+    assert checks["supported_accepted"] == checks["contradictions_rejected"] == len(cases)

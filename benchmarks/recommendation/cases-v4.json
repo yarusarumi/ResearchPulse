@@ -1,0 +1,244 @@
+{
+  "version": "v4",
+  "cases": [
+    {
+      "id": "Q55",
+      "split": "holdout",
+      "question": "部署后出现了分布漂移。想比较多种不确定性估计的校准退化，尤其是后处理法与多个模型预测的组合。请以跨方法评测为主，并保留能独立核对组合方法在分布外样本表现的研究。",
+      "queries": [
+        "predictive uncertainty benchmark dataset shift calibration",
+        "deep ensembles out of distribution uncertainty"
+      ],
+      "labels": {
+        "1906.02530": 3,
+        "1612.01474": 2,
+        "1706.04599": 1,
+        "1506.02142": 1,
+        "1906.02629": 1,
+        "1708.02002": 0
+      },
+      "hard_negative": {
+        "1706.04599": "常规校准结果不证明漂移下能维持校准。"
+      }
+    },
+    {
+      "id": "Q56",
+      "split": "holdout",
+      "question": "相同预训练扩散网络上，哪些工作单靠推理变化就改善质量或效率？优先能拆分设计因素并复用现有评分网络的论文，也需要无需改变训练目标的短路径采样依据。",
+      "queries": [
+        "diffusion design space pre-trained score networks",
+        "non Markovian implicit faster sampling"
+      ],
+      "labels": {
+        "2206.00364": 3,
+        "2010.02502": 2,
+        "2102.09672": 1,
+        "2210.03142": 1,
+        "2303.01469": 1,
+        "2102.12092": 0
+      },
+      "hard_negative": {
+        "2210.03142": "指导模型蒸馏涉及训练。"
+      }
+    },
+    {
+      "id": "Q57",
+      "split": "holdout",
+      "question": "想建设跨环境泛化评测，主要要有自然发生的分布变迁、数据与标准化工具。还要另一项能直接指导如何公平地选模、比较经验风险最小化基线的工作。",
+      "queries": [
+        "real world distribution shifts benchmark datasets",
+        "domain generalization model selection ERM evaluation"
+      ],
+      "labels": {
+        "2012.07421": 3,
+        "2007.01434": 2,
+        "1907.02893": 1,
+        "1906.02530": 1,
+        "1904.06019": 1,
+        "1904.09237": 0
+      },
+      "hard_negative": {
+        "1907.02893": "学习不变表示的算法不能代替标准化基准或选模对照。"
+      }
+    },
+    {
+      "id": "Q58",
+      "split": "holdout",
+      "question": "请查能说明在线网络预测缓慢更新目标表征的自监督方法，同时提供一项取消动量网络、研究孪生网络停止梯度机制的对照。区分目标更新和负样本字典。",
+      "queries": [
+        "predict slow moving target network self supervised learning",
+        "siamese representation stop gradient no momentum"
+      ],
+      "labels": {
+        "2006.07733": 3,
+        "2011.10566": 2,
+        "1911.05722": 1,
+        "2006.09882": 1,
+        "2002.05709": 1,
+        "1706.04599": 0
+      },
+      "hard_negative": {
+        "1911.05722": "动量更新负样本字典与预测目标表征不同。"
+      }
+    },
+    {
+      "id": "Q59",
+      "split": "holdout",
+      "question": "开发异方差预测区间，主方法要适应局部噪声并有覆盖证明，同时需要理论工作解释为什么这不等于任意输入点上的条件覆盖。",
+      "queries": [
+        "conformalized quantile regression heteroscedasticity",
+        "limits distribution free conditional coverage"
+      ],
+      "labels": {
+        "1905.03222": 3,
+        "1903.04684": 2,
+        "2107.07511": 1,
+        "1904.06019": 1,
+        "2106.00170": 1,
+        "1703.04977": 1
+      },
+      "hard_negative": {
+        "2106.00170": "在线误覆盖频率没有回答逐点条件保证的限制。"
+      }
+    },
+    {
+      "id": "Q60",
+      "split": "holdout",
+      "question": "优化器实测排名与收敛理论看似矛盾。想先找能构造自适应优化不收敛情形并改算法的工作，另找研究调参空间怎样影响经验排名的论文，不能用一个代替另一个。",
+      "queries": [
+        "Adam convergence counterexample long term gradient memory",
+        "empirical optimization comparisons tuning protocol"
+      ],
+      "labels": {
+        "1904.09237": 3,
+        "1910.05446": 2,
+        "1412.6980": 1,
+        "1711.05101": 1,
+        "2007.01434": 1,
+        "1806.07366": 0
+      },
+      "hard_negative": {
+        "1711.05101": "解耦权重衰减不能证明修复不收敛或排名对调参协议的敏感性。"
+      }
+    },
+    {
+      "id": "Q61",
+      "split": "holdout",
+      "question": "如何用后处理法校准已有模型而不重训？还需要一个从训练期改变目标分布、同时讨论校准与蒸馏代价的独立对照。",
+      "queries": [
+        "temperature scaling modern neural network calibration",
+        "label smoothing knowledge distillation calibration"
+      ],
+      "labels": {
+        "1706.04599": 3,
+        "1906.02629": 2,
+        "1906.02530": 1,
+        "1708.02002": 1,
+        "2007.08199": 1,
+        "2010.02502": 0
+      },
+      "hard_negative": {
+        "1708.02002": "处理类别不平衡的损失没有验证所需的校准与蒸馏权衡。"
+      }
+    },
+    {
+      "id": "Q62",
+      "split": "holdout",
+      "question": "在线漂移下想要长期误覆盖频率保证，并以协变量漂移下依赖密度比的加权方法作为假设不同的对照。请分别保留两种路线的原始工作。",
+      "queries": [
+        "adaptive conformal long run coverage distribution shift",
+        "weighted covariate shift likelihood ratio conformal"
+      ],
+      "labels": {
+        "2106.00170": 3,
+        "1904.06019": 2,
+        "1905.03222": 1,
+        "1903.04684": 1,
+        "2107.07511": 1,
+        "2012.07421": 0
+      },
+      "hard_negative": {
+        "1905.03222": "适配异方差的区间宽度不代表在线漂移适应。"
+      }
+    },
+    {
+      "id": "Q63",
+      "split": "holdout",
+      "question": "有没有在同一无标签目标流中，以同一报警延迟预算直接比较密度比加权与在线自适应校准的实验？必须报告逐子群漏报率和漂移后恢复时间，两种独立保证都不够。",
+      "queries": [
+        "online drift adaptive weighted conformal calibration comparison",
+        "subgroup missed alarms recovery time"
+      ],
+      "labels": {
+        "1904.06019": 1,
+        "2106.00170": 1,
+        "1903.04684": 1,
+        "1905.03222": 1,
+        "2107.07511": 1,
+        "2007.01434": 0
+      },
+      "hard_negative": {
+        "2106.00170": "仅有自适应方法的长期覆盖与实证，不构成指定的联合实验。"
+      }
+    },
+    {
+      "id": "Q64",
+      "split": "holdout",
+      "question": "只接受同一学生、同一教师权重和采样预算下，交叉测试可学习方差与指导蒸馏的因子实验，且要给出交互效应的置信区间。有这样的证据吗？",
+      "queries": [
+        "guided diffusion distillation learned variance factorial interaction",
+        "denoising sampling controlled ablation confidence interval"
+      ],
+      "labels": {
+        "2102.09672": 1,
+        "2210.03142": 1,
+        "2206.00364": 1,
+        "2010.02502": 1,
+        "2303.01469": 1,
+        "2002.05709": 0
+      },
+      "hard_negative": {
+        "2210.03142": "单独报告蒸馏加速不能支持方差和蒸馏的交互。"
+      }
+    },
+    {
+      "id": "Q65",
+      "split": "reserve",
+      "question": "如何区分数据自身的观测噪声和模型认知不确定性？重点寻找视觉任务中的联合建模与衰减损失，另找随机失活估计模型不确定性的理论依据。",
+      "queries": [
+        "aleatoric epistemic uncertainty vision loss",
+        "Bayesian dropout approximation uncertainty"
+      ],
+      "labels": {
+        "1703.04977": 3,
+        "1506.02142": 2,
+        "1612.01474": 1,
+        "1906.02530": 1,
+        "1806.03335": 1,
+        "1706.04599": 1
+      },
+      "hard_negative": {
+        "1706.04599": "置信度校准不等于噪声分解。"
+      }
+    },
+    {
+      "id": "Q66",
+      "split": "reserve",
+      "question": "研究密集检测中的样本不均衡。哪些论文直接改变容易样本在损失中的权重，用单阶段目标检测作验证？",
+      "queries": [
+        "focal loss dense object detection easy examples",
+        "class imbalance one stage detector"
+      ],
+      "labels": {
+        "1708.02002": 3,
+        "1906.02629": 1,
+        "2007.08199": 1,
+        "1706.04599": 0,
+        "1911.05722": 1
+      },
+      "hard_negative": {
+        "2007.08199": "噪声标签问题与容易背景样本支配训练不同。"
+      }
+    }
+  ]
+}
