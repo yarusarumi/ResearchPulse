@@ -317,3 +317,14 @@ def test_replay_starts_before_fusion_and_checks_the_actual_abstract():
     papers["a"].abstract = "Changed on the source."
     with pytest.raises(ValueError, match="document"):
         original_order({"reviewed_rows": rows}, papers)
+
+
+def test_partial_recall_and_background_filler_stay_visible_even_with_a_perfect_score():
+    ref = {"paper_id": "a", "applicability_review": {"applicability": "reference"}}
+    empty = grade([], {"a": 1})
+    filled = grade([ref], {"a": 1})
+    assert empty["score"] == filled["score"] == 100
+    assert empty["nonempty_on_no_answer"] is False and filled["nonempty_on_no_answer"] is True
+    partial = grade([ref], {"a": 2, "b": 3, "c": 1})
+    assert partial["nonempty_on_no_answer"] is None
+    assert (partial["relevant_hits"], partial["relevant_total"], partial["direct_at_3"]) == (1, 2, 0)

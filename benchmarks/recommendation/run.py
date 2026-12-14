@@ -67,14 +67,19 @@ def grade(recommendations, labels):
         if (row.get("applicability_review") or {}).get("applicability") == "direct"
         and labels.get(row["paper_id"], 0) < 2
     ]
-    if max(labels.values(), default=0) < 2:
-        return {"ndcg_at_3": None, "direct_at_3": 0, "false_direct": false_direct,
+    # Keep the historic score comparable. Track misses and unwanted filler separately:
+    # a background-only answer can score 100 even for a direct-evidence-only request.
+    relevant = {pid for pid, value in labels.items() if value >= 2}
+    coverage = {"relevant_total": len(relevant), "relevant_hits": len(relevant.intersection(ids)),
+                "nonempty_on_no_answer": bool(ids) if not relevant else None}
+    if not relevant:
+        return {**coverage, "ndcg_at_3": None, "direct_at_3": 0, "false_direct": false_direct,
                 "score": 100 if not false_direct and all(labels.get(pid, 0) == 1 for pid in ids) else 0}
     metrics = relevance_metrics(ids, labels, k=K)["metrics"] if ids else {"ndcg_at_3": 0.0}
     ndcg = metrics["ndcg_at_3"]
     # False direct claims hurt beyond their lower graded relevance.
     score = 100 * ndcg * (1 - len(false_direct) / K)
-    return {"ndcg_at_3": round(ndcg, 4), "direct_at_3": sum(
+    return {**coverage, "ndcg_at_3": round(ndcg, 4), "direct_at_3": sum(
                 labels[row["paper_id"]] >= 2 and (row.get("applicability_review") or {}).get("applicability") == "direct"
                 for row in recommendations),
             "false_direct": false_direct, "score": round(score, 2)}
@@ -220,7 +225,7 @@ def main():
                 errors[case_id] = str(exc)
                 print(case_id, "ERROR", errors[case_id], flush=True)
     summary = {"cases_version": data["version"], "backend": ai_backend.selected(),
-               "snapshot_fetched_at": snapshot["fetched_at"],
+               "snapshot_fetched_at": snapshot.get("fetched_at"),
                "asked": len(cases), "completed": len(all_results), "errors": errors}
     grouped = {"all": all_results, **{split: [row for row in all_results if row["split"] == split]
                                     for split in ("development", "holdout", "reserve")}}
@@ -228,6 +233,7 @@ def main():
         if rows and not errors:
             summary[split] = round(sum(row["score"] for row in rows) / len(rows), 2)
     summary["questions"] = [{key: row[key] for key in ("id", "score", "ndcg_at_3", "direct_at_3", "false_direct",
+                                                       "relevant_hits", "relevant_total", "nonempty_on_no_answer",
                                                        "seconds", "model_calls")}
                             for row in sorted(all_results, key=lambda row: row["id"])]
     (args.output / "scores.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")

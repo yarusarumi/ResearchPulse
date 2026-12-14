@@ -25,7 +25,7 @@
 | 命令行采集、证据导出、项目导入与周报边界 | `test_cli_inspection.py`、`test_cli_replay.py` |
 | Linux 控制器配置、启动条件与子进程环境 | `test_controller_replay.py` |
 | 飞书授权、目录分页、跨年日报、异常文件和图片缓存 | `test_feishu_user_auth.py`、`test_feishu_folders.py`、`test_feishu_image_progress.py` |
-| 项目背景生成、批次续跑、问题合并、图片与正文证据 | `test_project_brief.py`、`test_project_understanding_resume.py`、`test_journal_evidence.py` |
+| 项目背景生成、批次纠错、冲突双方保留、问题合并、图文证据 | `test_project_brief.py`、`test_project_understanding_resume.py`、`test_journal_evidence.py` |
 | 项目编辑、导入修订、方向停启和排程、删除保护及历史 | `test_workspace_replay.py` |
 | Markdown、手工媒体、公众号正文、视频字幕及版本关联 | `test_import_replay.py`、`test_media_sources.py` |
 | 方向生成、检索词缓存、日报日期、手动选段和图片转写 | `test_workflow_replay.py` |
@@ -33,7 +33,7 @@
 | 内置期刊与会议索引、arXiv、PubMed 精确补查 | `test_source_replay.py` |
 | 独立索引验证、重查、来源身份、限流和停机 | `test_source_fallback.py` |
 | 网页检索范围、订阅解析、出版版本和论文标识核对 | `test_web_replay.py`、`test_metadata_replay.py` |
-| 同文去重、摘要审查隔离、多问题推荐与综述覆盖 | `test_recommendation_quality.py` |
+| 同文去重、摘要审查隔离、明确的证据要求、多问题优先级与综述覆盖 | `test_recommendation_quality.py` |
 | 原始索引回包、时间窗、媒体标识去重、PubMed 原文补查、跨源引用、排序故障与缓存重试 | `test_discovery_integration.py` |
 | 引文与数字边界、表格编号和跨版本证据 | `test_reading_integrity.py`、`test_cached_selection.py` |
 | 本地读取和排序的派发、输入校验及超时 | `test_local_inference.py` |
@@ -41,7 +41,7 @@
 | 摘要审查、模型异常、PaperQA 本机转发、长文选段、PDF 页码、跨论文综合 | `test_model_replay.py` |
 | HTML 表格、PMC、补充材料、证据溯源与数字核验 | `test_readers_replay.py` |
 | 原始 HTML、PDF 传输完整性、页码、公式与正文解析 | `test_raw_readers.py` |
-| 深读选段、阅读缓存、图表定位与实验建议 | `test_deep_reading_replay.py`、`test_visual_proposal_replay.py` |
+| 深读选段、图表与方法段去重补查、阅读缓存与实验建议 | `test_deep_reading_replay.py`、`test_visual_proposal_replay.py` |
 | 跨论文综合的证据归属、训练种子数、反证数值和评测标签 | `test_quality_evaluation.py` |
 | 任务运行记录、异常分类和恢复诊断 | `test_run_diagnostics.py` |
 | 任务取消、重新提交、补读中断与历史时间窗 | `test_job_lifecycle.py` |
@@ -77,7 +77,7 @@ $env:NEUROEI_QA_SCREENSHOTS = Join-Path $env:RP_STAGE ("images-" + (Get-Date -Fo
 python -m pytest -q --durations=6
 ```
 
-浏览器测试使用隔离的临时研究台。运行前把 `RP_STAGE` 设为本机归档目录，或直接指定独立的 `NEUROEI_QA_SCREENSHOTS` 目录。每轮保留工作台、飞书两种回调的桌面及窄屏截图，失败后保留现场，复跑换目录。截图、测试日志与覆盖率结果一起存放在仓库外，不收录真实用户信息。模拟回归不验证第三方服务当日是否可用。固定题与留出集完整性、图表定位和评审计分在 `tests/test_benchmark_replay.py` 中回归。推荐与深读评测口径见 `benchmarks/recommendation/README.md`。
+浏览器测试使用隔离的临时研究台。运行前把 `RP_STAGE` 设为本机归档目录，或直接指定独立的 `NEUROEI_QA_SCREENSHOTS` 目录。每轮保留工作台、飞书两种回调的桌面及窄屏截图，失败后保留现场，复跑换目录。截图、测试日志与覆盖率结果一起存放在仓库外，不收录真实用户信息。模拟回归不验证第三方服务当日是否可用。固定题与留出集完整性、无直接答案时的参考补位、关键论文漏荐、图表定位和评审计分在 `tests/test_benchmark_replay.py` 中回归。推荐与深读评测口径见 `benchmarks/recommendation/README.md`。
 
 ## 来源样本维护
 

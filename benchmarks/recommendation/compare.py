@@ -45,16 +45,19 @@ def main():
     parser.add_argument("--baseline", type=Path, action="append", required=True)
     parser.add_argument("--prompt", type=Path, action="append", default=[])
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--case", action="append", help="Explicit frozen subset, repeated for each case")
     args = parser.parse_args()
     fixture = suite(args.suite)
     snapshot = read(args.snapshot)
     validate_snapshot(fixture, snapshot)
     source = snapshot["papers"]
     baseline, prompt = results(args.baseline), results(args.prompt)
-    cases = selected_cases(fixture)
+    cases = selected_cases(fixture, args.case)
     required = {case["id"] for case in cases}
+    if args.case and (set(args.case) != required or len(args.case) != len(cases)):
+        parser.error("Unknown or repeated case in subset")
     if set(baseline) != required or (args.prompt and set(prompt) != required):
-        parser.error("Each supplied run must cover the entire suite exactly once")
+        parser.error("Each supplied run must cover the selected cases exactly once")
     rows = []
     for case in cases:
         case_id = case["id"]
@@ -100,6 +103,10 @@ def main():
                     "cases": len(values),
                     "score": round(sum(row["score"] for row in values) / len(values), 2),
                     "direct_papers": sum(row["direct_at_3"] for row in values),
+                    "relevant_hits": sum(row["relevant_hits"] for row in values),
+                    "relevant_total": sum(row["relevant_total"] for row in values),
+                    "no_answer_cases": sum(row["nonempty_on_no_answer"] is not None for row in values),
+                    "nonempty_on_no_answer": sum(row["nonempty_on_no_answer"] is True for row in values),
                     "false_direct": sum(len(row["false_direct"]) for row in values),
                 }
     with args.output.open("x", encoding="utf8") as output:

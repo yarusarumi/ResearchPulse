@@ -1,0 +1,399 @@
+{
+  "date": "2026-12-14",
+  "ai": {
+    "model": "gpt-6.3-astra",
+    "effort": "high",
+    "fast": false,
+    "calls": 9,
+    "by_stage": {
+      "abstract": 4,
+      "reading": 2,
+      "semantic_review": 2,
+      "paired_rater": 1
+    },
+    "usage": {
+      "total_tokens": 183820,
+      "input_tokens": 163332,
+      "cached_input_tokens": 29696,
+      "output_tokens": 20488
+    }
+  },
+  "recommendation": {
+    "frozen_reviews": {
+      "v1": {
+        "before": {
+          "score": 94.0,
+          "direct": 26,
+          "false_direct": 0,
+          "hard_hits": [],
+          "empty": []
+        },
+        "after": {
+          "score": 94.0,
+          "direct": 26,
+          "false_direct": 0,
+          "hard_hits": [],
+          "empty": [],
+          "relevant_hits": 26,
+          "relevant_total": 40,
+          "no_answer_cases": 1,
+          "nonempty_on_no_answer": 1
+        },
+        "changed": [],
+        "cases": 10
+      },
+      "v3": {
+        "before": {
+          "score": 87.79,
+          "direct": 16,
+          "false_direct": 0,
+          "hard_hits": [
+            "Q49"
+          ],
+          "empty": []
+        },
+        "after": {
+          "score": 87.79,
+          "direct": 16,
+          "false_direct": 0,
+          "hard_hits": [],
+          "empty": [
+            "Q49",
+            "Q50"
+          ],
+          "relevant_hits": 16,
+          "relevant_total": 18,
+          "no_answer_cases": 2,
+          "nonempty_on_no_answer": 0
+        },
+        "changed": [
+          {
+            "id": "Q49",
+            "before": [
+              "arxiv:2104.14294"
+            ],
+            "after": []
+          },
+          {
+            "id": "Q50",
+            "before": [
+              "arxiv:2007.08199"
+            ],
+            "after": []
+          }
+        ],
+        "cases": 16
+      },
+      "v4": {
+        "before": {
+          "score": 92.24,
+          "direct": 20,
+          "false_direct": 0,
+          "hard_hits": [
+            "Q60",
+            "Q63",
+            "Q64"
+          ],
+          "empty": []
+        },
+        "after": {
+          "score": 93.37,
+          "direct": 20,
+          "false_direct": 0,
+          "hard_hits": [
+            "Q60"
+          ],
+          "empty": [
+            "Q63",
+            "Q64"
+          ],
+          "relevant_hits": 20,
+          "relevant_total": 20,
+          "no_answer_cases": 2,
+          "nonempty_on_no_answer": 0
+        },
+        "changed": [
+          {
+            "id": "Q60",
+            "before": [
+              "arxiv:1910.05446",
+              "arxiv:1904.09237",
+              "arxiv:1711.05101"
+            ],
+            "after": [
+              "arxiv:1904.09237",
+              "arxiv:1910.05446",
+              "arxiv:1711.05101"
+            ]
+          },
+          {
+            "id": "Q63",
+            "before": [
+              "arxiv:2106.00170"
+            ],
+            "after": []
+          },
+          {
+            "id": "Q64",
+            "before": [
+              "arxiv:2210.03142"
+            ],
+            "after": []
+          }
+        ],
+        "cases": 14
+      }
+    },
+    "complementary_rechecks": {
+      "Q42": [
+        {
+          "id": "arxiv:2006.09882",
+          "coverage": "core"
+        },
+        {
+          "id": "arxiv:2006.07733",
+          "coverage": "core"
+        },
+        {
+          "id": "arxiv:2011.10566",
+          "coverage": "complementary"
+        }
+      ],
+      "Q45": [
+        {
+          "id": "arxiv:2010.02502",
+          "coverage": "core"
+        },
+        {
+          "id": "arxiv:2206.00364",
+          "coverage": "complementary"
+        }
+      ]
+    },
+    "new_fixed_pool": {
+      "cases": [
+        "Q67",
+        "Q72",
+        "Q75",
+        "Q80"
+      ],
+      "before": {
+        "cases": 4,
+        "score": 97.34,
+        "direct_papers": 4,
+        "relevant_hits": 4,
+        "relevant_total": 4,
+        "no_answer_cases": 2,
+        "nonempty_on_no_answer": 2,
+        "false_direct": 0
+      },
+      "initial_blind": {
+        "cases": 4,
+        "score": 97.34,
+        "direct_papers": 4,
+        "relevant_hits": 4,
+        "relevant_total": 4,
+        "no_answer_cases": 2,
+        "nonempty_on_no_answer": 2,
+        "false_direct": 0
+      },
+      "after_diagnosis": {
+        "cases": 4,
+        "score": 97.34,
+        "direct_papers": 4,
+        "relevant_hits": 4,
+        "relevant_total": 4,
+        "no_answer_cases": 2,
+        "nonempty_on_no_answer": 0,
+        "false_direct": 0
+      },
+      "changes": [
+        {
+          "id": "Q67",
+          "baseline_ids": [
+            "arxiv:2309.06180",
+            "arxiv:2402.02750"
+          ],
+          "hybrid_ids": [
+            "arxiv:2309.06180",
+            "arxiv:2402.02750"
+          ]
+        },
+        {
+          "id": "Q72",
+          "baseline_ids": [
+            "arxiv:2309.06180"
+          ],
+          "hybrid_ids": []
+        },
+        {
+          "id": "Q75",
+          "baseline_ids": [
+            "arxiv:1806.08295",
+            "arxiv:2108.13264"
+          ],
+          "hybrid_ids": [
+            "arxiv:1806.08295",
+            "arxiv:2108.13264"
+          ]
+        },
+        {
+          "id": "Q80",
+          "baseline_ids": [
+            "arxiv:1511.06581"
+          ],
+          "hybrid_ids": []
+        }
+      ]
+    }
+  },
+  "reading": {
+    "after": {
+      "mode": "reviewed",
+      "summary": {
+        "accuracy": {
+          "papers": 2,
+          "mean": 1.0
+        },
+        "evidence": {
+          "papers": 2,
+          "mean": 0.5
+        },
+        "insight": {
+          "papers": 2,
+          "mean": 1.0
+        },
+        "feasibility": {
+          "papers": 2,
+          "mean": 1.0
+        },
+        "experiments": {
+          "papers": 2,
+          "with_suggestion": 2,
+          "with_passing_experiment": 2,
+          "suggestions": 2,
+          "traps_avoided": 2
+        }
+      },
+      "rows": [
+        {
+          "id": "R09",
+          "facts": 6,
+          "suggestions": 1,
+          "traps_avoided": 1,
+          "experiments_passed": 1,
+          "missing_points": [
+            "scope"
+          ],
+          "accuracy": 1.0,
+          "evidence": 0.5,
+          "insight": 1.0,
+          "feasibility": 1.0
+        },
+        {
+          "id": "R16",
+          "facts": 6,
+          "suggestions": 1,
+          "traps_avoided": 1,
+          "experiments_passed": 1,
+          "missing_points": [
+            "scope"
+          ],
+          "accuracy": 1.0,
+          "evidence": 0.5,
+          "insight": 1.0,
+          "feasibility": 1.0
+        }
+      ]
+    },
+    "before": {
+      "mode": "reviewed",
+      "summary": {
+        "accuracy": {
+          "papers": 2,
+          "mean": 1.0
+        },
+        "evidence": {
+          "papers": 2,
+          "mean": 0.25
+        },
+        "insight": {
+          "papers": 2,
+          "mean": 1.0
+        },
+        "feasibility": {
+          "papers": 2,
+          "mean": 1.0
+        },
+        "experiments": {
+          "papers": 2,
+          "with_suggestion": 2,
+          "with_passing_experiment": 1,
+          "suggestions": 2,
+          "traps_avoided": 2
+        }
+      },
+      "rows": [
+        {
+          "id": "R09",
+          "facts": 6,
+          "suggestions": 1,
+          "traps_avoided": 1,
+          "experiments_passed": 0,
+          "missing_points": [
+            "scope"
+          ],
+          "accuracy": 1.0,
+          "evidence": 0.5,
+          "insight": 1.0,
+          "feasibility": 1.0
+        },
+        {
+          "id": "R16",
+          "facts": 6,
+          "suggestions": 1,
+          "traps_avoided": 1,
+          "experiments_passed": 1,
+          "missing_points": [
+            "method",
+            "scope"
+          ],
+          "accuracy": 1.0,
+          "evidence": 0.0,
+          "insight": 1.0,
+          "feasibility": 1.0
+        }
+      ]
+    }
+  },
+  "synthetic_context": {
+    "days": 87,
+    "history_size": 2000,
+    "before": {
+      "conflicts_in_brief": 0,
+      "stale_in_request": 3,
+      "stale_in_updated_state": 1,
+      "old_snapshot_immutable": true,
+      "question_priority": 3,
+      "old_goal_sent": false,
+      "open_hypothesis_sent": true,
+      "unresolved_conflicts_sent": 0
+    },
+    "after": {
+      "conflicts_in_brief": 2,
+      "stale_in_request": 0,
+      "stale_in_updated_state": 0,
+      "old_snapshot_immutable": true,
+      "question_priority": 2,
+      "old_goal_sent": true,
+      "open_hypothesis_sent": true,
+      "unresolved_conflicts_sent": 2
+    }
+  },
+  "limitations": [
+    "Frozen candidates. No estimate of open-search recall.",
+    "Q72 and Q80 used for diagnosis after initial blind run.",
+    "R09 and R16 are historical challenge cases. One shuffled same-model judge. A complete evidence point must be covered by one claim.",
+    "Simulated journal extraction. No live project data."
+  ]
+}
