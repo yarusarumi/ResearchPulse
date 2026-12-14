@@ -17,7 +17,7 @@ from .models import SourceBlock
 from .quote_locations import contains_quote, quote_start
 
 TZ = ZoneInfo("Asia/Shanghai")
-POLICY = "project-understanding-v1.6.13"
+POLICY = "project-understanding-v1.6.14"
 QUOTE_RESOLUTION_POLICY = "unique-source-span-nbsp-space-v1"
 MANUAL_SELECTION_POLICY = "feishu-manual-lines-v1"
 MAX_UNDERSTANDING_INPUT_CHARS = 180_000
@@ -335,10 +335,8 @@ def _concept_groups_valid(groups):
         for term in group:
             if not term.strip() or len(term) > 200:
                 return False
-            if term.strip().casefold() in {"success rate", "neural network"}:
-                return False
             normalized = " ".join(term.split()).casefold()
-            if normalized in seen:
+            if normalized in {"success rate", "neural network"} or normalized in seen:
                 return False
             seen.add(normalized)
     return True
@@ -379,7 +377,7 @@ def _validate_extraction(extraction, records, prior, *, originals=None, locate=N
             warnings.append(f"source_needs_context:{review.source_id}")
     extraction.reviews = list(reviews.values())
 
-    previous = {i["id"] for i in prior}
+    previous = {i["id"]: i.get("kind") for i in prior}
     items = []
     item_ids = set()
     cited = set()
@@ -464,6 +462,12 @@ def _validate_extraction(extraction, records, prior, *, originals=None, locate=N
                 and not _completed_disposal(wording)):
             item.kind = "plan"
             warnings.append(f"planned_result_downgraded:{item.id}")
+        if item.kind == "plan" and item.relation in ("corrects", "contradicts"):
+            # Planning a recheck does not itself invalidate a recorded result.
+            item.target_ids = [target for target in item.target_ids if previous[target] != "result"]
+            if not item.target_ids:
+                item.relation = "add"
+                warnings.append(f"relation_downgraded:{item.id}")
         items.append(item)
     extraction.items = items
 
@@ -523,6 +527,21 @@ def _table_header_for_quote(text, quote, offset):
         if all(re.fullmatch(r'\s*:?-{3,}:?\s*', mark) for mark in marks) and '|' in lines[index - 1]:
             return lines[index - 1] + '\n' + lines[index]
     return None
+
+
+def _still_supported(ref, text):
+    if not ref.get("table_header"):
+        return contains_quote(ref["quote"], text)
+    # Identical cells can mean different things after a column label changes.
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        row = line.rstrip("\r\n")
+        if row.split() == ref["quote"].split():
+            header = _table_header_for_quote(text, row, offset)
+            if header and header.split() == ref["table_header"].split():
+                return True
+        offset += len(line)
+    return False
 
 
 def current_items(state):
@@ -1154,7 +1173,7 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
             # Preserve whitespace edits. A no-change review cannot keep a deleted
             # quotation or make a previous number part of a different result.
             retained = [iid for iid in old["item_ids"] if all(
-                contains_quote(ref["quote"], current_text.get(ref["block_id"], ""))
+                _still_supported(ref, current_text.get(ref["block_id"], ""))
                 for ref in prior_items_by_id[iid]["source_refs"] if ref["source_id"] == source_id)]
             source_items = list(dict.fromkeys([*retained, *source_items]))
             new_state["superseded_ids"].extend(iid for iid in old["item_ids"] if iid not in retained)

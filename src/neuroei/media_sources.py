@@ -154,7 +154,7 @@ class MediaSegment(StrictModel):
             raise ValueError("seconds must be a finite nonnegative number")  # noqa: TRY004 - Pydantic validation
         try:
             seconds = float(value)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError("seconds must be a finite nonnegative number") from exc
         if not math.isfinite(seconds) or seconds < 0:
             raise ValueError("seconds must be a finite nonnegative number")
@@ -325,8 +325,8 @@ def parse_timed_transcript(text: str) -> list[MediaSegment]:
     body = lines[first:]
     if is_vtt:
         header_end = next((index for index, line in enumerate(body) if not line.strip()), None)
-        if header_end is None:
-            raise ValueError("WebVTT header has no cues")
+        if header_end is None or any("-->" in line for line in body[:header_end]):
+            raise ValueError("WebVTT header must end before the first cue")
         body = body[header_end + 1 :]
     segments: list[MediaSegment] = []
     for block in _caption_blocks(body):
@@ -394,10 +394,13 @@ def _author_name(element) -> str:
 def _channel_marker_from_uri(uri: str) -> str:
     if not uri:
         return ""
-    path = urlsplit(uri).path.rstrip("/")
-    if "/channel/" not in path:
+    parts = urlsplit(uri)
+    path = parts.path.rstrip("/")
+    if not path.startswith("/channel/"):
         return ""
-    return path.rsplit("/", 1)[-1]
+    if parts.scheme not in ("http", "https") or parts.hostname not in ("youtube.com", "www.youtube.com"):
+        raise ValueError("invalid channel URI")
+    return path.removeprefix("/channel/")
 
 
 def _channel_matches_request(marker: str, channel_id: str) -> bool:
@@ -447,7 +450,10 @@ def _entry_video_id(entry) -> str:
         if host == "youtu.be":
             candidate = parts.path.strip("/").split("/")[0]
         elif host in ("www.youtube.com", "youtube.com"):
-            candidate = (parse_qs(parts.query).get("v") or [""])[0]
+            candidates.extend(parse_qs(parts.query).get("v", []))
+            if not parts.path.startswith(("/shorts/", "/live/", "/embed/")):
+                continue
+            candidate = parts.path.split("/", 2)[-1].rstrip("/")
         else:
             raise ValueError("entry link host is not YouTube")
         if candidate:
@@ -508,12 +514,12 @@ def _parse_youtube_feed(content: bytes, channel_id: str) -> tuple[list[dict], bo
         raise ValueError("feed content must be bytes")  # noqa: TRY004 - consistent parse error contract
     if len(content) > _MAX_FEED_BYTES:
         raise ValueError("feed exceeds 1 MiB")
-    lowered = content.lower()
+    lowered = content.replace(b"\0", b"").lower()
     if any(marker in lowered for marker in _FORBIDDEN_XML):
         raise ValueError("DTD and entity declarations are not allowed")
     try:
         root = ET.fromstring(content)
-    except (ET.ParseError, ValueError) as exc:
+    except (ET.ParseError, ValueError, LookupError) as exc:
         raise ValueError("feed is not well-formed XML") from exc
     if not _is_atom_feed(root):
         raise ValueError("feed root is not an Atom feed")
@@ -527,11 +533,14 @@ def _parse_youtube_feed(content: bytes, channel_id: str) -> tuple[list[dict], bo
     default_author = _author_name(root)
     items: list[dict] = []
     for entry in entries[:_MAX_FEED_ENTRIES]:
-        entry_channel = _text(entry, _YT, "channelId")
-        if entry_channel and not _channel_matches_request(entry_channel, channel_id):
-            raise ValueError("entry channel does not match channel_id")
-        items.append(_feed_entry(entry, default_author))
-    return items, len(entries) > _MAX_FEED_ENTRIES
+        try:
+            if all(_channel_matches_request(m, channel_id) for m in _feed_identity_markers(entry)):
+                items.append(_feed_entry(entry, default_author))
+        except ValueError:
+            continue  # A bad video must not discard valid siblings from this verified channel.
+    if entries and not items:
+        raise ValueError("feed has no valid video entries")
+    return items, len(items) < len(entries)
 
 
 def parse_youtube_feed(content: bytes, channel_id: str) -> list[dict]:
@@ -587,6 +596,9 @@ def fetch_youtube_feed(channel_id: str, *, transport=None) -> dict:
 class _WechatArticle(HTMLParser):
     """Read article text only inside WeChat's explicit article container."""
 
+    _void = ('area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param',
+             'source', 'track', 'wbr')
+
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.depth = 0
@@ -597,22 +609,22 @@ class _WechatArticle(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag == 'meta':
-            self.meta[attrs.get('property', attrs.get('name', ''))] = attrs.get('content', '')
-        if tag in ('br', 'hr', 'img', 'meta', 'link', 'input', 'source', 'wbr'):
-            if self.body_depth is not None and tag == 'br':
+        if tag == 'meta' and self.skip_depth is None:
+            self.meta[attrs.get('property', attrs.get('name', ''))] = attrs.get('content') or ''
+        if tag in self._void:
+            if self.body_depth is not None and self.skip_depth is None and tag == 'br':
                 self.parts.append('\n')
             return
         self.depth += 1
         if attrs.get('id') == 'js_content':
             self.body_depth = self.depth
-        if self.body_depth is not None and tag in ('script', 'style'):
+        if self.body_depth is not None and self.skip_depth is None and tag in ('script', 'style', 'template'):
             self.skip_depth = self.depth
 
     def handle_endtag(self, tag):
-        if tag in ('br', 'hr', 'img', 'meta', 'link', 'input', 'source', 'wbr'):
+        if tag in self._void:
             return
-        if self.body_depth is not None and tag in ('p', 'section', 'div', 'h2', 'h3', 'li'):
+        if self.body_depth is not None and self.skip_depth is None and tag in ('p', 'section', 'div', 'h2', 'h3', 'li'):
             self.parts.append('\n\n')
         if self.depth == self.skip_depth:
             self.skip_depth = None
@@ -649,16 +661,17 @@ def fetch_wechat_article(url: str, *, transport=None) -> dict:
                 chunks.append(chunk)
         parser = _WechatArticle()
         parser.feed(b''.join(chunks).decode('utf-8', errors='replace'))
+        parser.close()
         text = '\n\n'.join(p.strip() for p in re.split(r'\n\s*\n', ''.join(parser.parts)) if p.strip())
-        title = parser.meta.get('og:title', '').strip()
-        if not title or not text:
+        title = parser.meta.get('og:title', '').strip()[:_MAX_TITLE]
+        if parser.body_depth is not None or not title or not text:
             result.update(status='blocked', error='未取得可确认的文章正文，可能需要微信验证')
             return result
         if len(text) > _MAX_INPUT_TEXT:
             result.update(error='正文超过导入上限，未导入', truncated=True)
             return result
         result.update(status='ok', items=[{'platform': 'wechat', 'kind': 'article', 'url': url,
-            'title': title, 'author': parser.meta.get('author', ''), 'published_at': None,
+            'title': title, 'author': parser.meta.get('author', '')[:_MAX_AUTHOR], 'published_at': None,
             'description': parser.meta.get('og:description', '')[:_MAX_DESCRIPTION],
             'content_scope': 'article_text', 'text': text, 'segments': []}])
     except (httpx.HTTPError, ValueError, TypeError) as exc:

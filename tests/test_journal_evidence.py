@@ -233,3 +233,87 @@ def test_model_context_accepts_history_with_only_persisted_refs_and_keeps_source
     assert row['state_status'] == 'superseded' and row['citations'][0]['record_date'] == '2025-01-10'
     assert payload['project_context'] == '原始研究背景' and 'instruction' not in payload
     assert 'private' not in str(payload)
+
+
+@pytest.mark.parametrize('groups', [
+    [['retrieval']], [[''], ['calibration']], [['long context'], ['LONG   context']],
+    [['Neural   Network'], ['ablation']], [['success\trate'], ['variance']],
+    [['a', 'b', 'c', 'd', 'e'], ['metric']],
+])
+def test_invalid_concepts_drop_only_the_optional_proposal(groups):
+    need = {'question_id': 'q', 'description': '如何复测？', 'priority': 'high', 'queries': ['repeatability'],
+            'change_item_ids': ['a'], 'constraints': [], 'next_decision': '复测', 'evidence_concept_groups': groups}
+    raw = draft(item('a', '性能下降'), needs=[need, need, {**need, 'question_id': 'r', 'queries': [' ']}])
+    checked = state._validate_extraction(raw, [record('性能下降')], [])
+    only, = checked.needs
+    assert only.evidence_concept_groups is None and only.queries == ['repeatability']
+    assert {'invalid_evidence_gate_proposal:q', 'duplicate_question_dropped:q',
+            'need_dropped_without_queries:r'} <= set(checked.warnings)
+
+
+def test_concept_proposals_remain_auditable_and_cannot_silently_restrict_search(tmp_path):
+    quote = '准备比较分段边界对模型长文检索准确率估计的影响。'
+    groups = [['segment boundary', 'chunking'], ['long context']]
+    need = {'question_id': 'q', 'description': quote, 'priority': 'high', 'queries': ['context', ' context '],
+            'change_item_ids': ['a'], 'constraints': [], 'next_decision': '复核', 'method_needed': '滑窗对照',
+            'evidence_concept_groups': groups}
+    result = replay(tmp_path, [record(quote)], lambda _: draft(item('a', quote), needs=[need]))
+    proposal = result['need_details'][0]['evidence_gate_proposal']
+    assert not proposal['automatic_gate'] and proposal['query_refs'] == ['context']
+    assert proposal['all_of'] == [{'any_of': group} for group in groups]
+    assert proposal['source_refs'] == list(result['source_refs'])
+    assert 'question_evidence_gates' not in result['request']['constraints']
+    assert 'need_copies_source:q' in result['warnings']
+
+
+@pytest.mark.parametrize('relation', ['corrects', 'contradicts'])
+def test_planned_recheck_cannot_retire_a_recorded_result(tmp_path, relation):
+    initial = replay(tmp_path, [record('实验通过。')], lambda _: draft(item('a', '实验通过。')))
+    with closing(Store(tmp_path)) as store:
+        old, = store.get('understanding_state', initial['run_id'])['items']
+    quote = '计划重新验证实验结论。'
+    result = replay(tmp_path, [record('实验通过。\n' + quote)], lambda _: draft(
+        item('b', quote, relation=relation, target_ids=[old['id'], 'unknown'])))
+    with closing(Store(tmp_path)) as store:
+        before, after = state.current_items(store.get('understanding_state', result['run_id']))
+    assert before['state_status'] == 'recorded_candidate'
+    assert after['kind'] == 'plan' and after['relation'] == 'add' and not after['target_ids']
+
+
+@pytest.mark.parametrize('new_header,retained', [
+    ('|组别|准确率|', True), ('|组别|错误率|', False), ('|组别|准确率|\n|---|---|\n注释', False)])
+def test_revising_a_table_header_rechecks_the_meaning_of_unchanged_rows(tmp_path, new_header, retained):
+    row = '|对照组|85%|'
+    body = '\n|---|---|\n' + row
+    initial = replay(tmp_path, [record('|组别|准确率|' + body)], lambda _: draft(item('a', row)))
+    changed = replay(tmp_path, [record(new_header + body + '\n修订')], lambda _: draft(review='no_research_change'))
+    with closing(Store(tmp_path)) as store:
+        old, = store.get('understanding_state', initial['run_id'])['items']
+        updated = store.get('understanding_state', changed['run_id'])
+    assert old['source_refs'][0]['table_header'] == '|组别|准确率|\n|---|---|'
+    assert (old['id'] in updated['coverage']['result']) == retained
+
+
+@pytest.mark.parametrize('change,why', [
+    ({'revision': 'old'}, 'stale'), ({'source_id': 'other'}, 'source_missing'),
+    ({'line_start': True}, 'invalid'), ({'line_end': 3}, 'out_of_range'),
+])
+def test_manual_selection_rejects_stale_or_ambiguous_input_before_extraction(tmp_path, change, why):
+    selection = {'source_id': 's', 'line_start': 1, 'line_end': 1, 'revision': '1', **change}
+    result = replay(tmp_path, [record('一行')], lambda _: pytest.fail('unexpected call'), manual_selection=selection)
+    assert result['reason'] == 'manual_selection_' + why
+
+
+def test_failed_extraction_retry_binds_the_input_and_replays_only_one_success(tmp_path):
+    source = record('校准通过。')
+    failed = replay(tmp_path, [source], lambda _: draft(item('a', '错引原文')))
+    assert failed['status'] == 'failed'
+    key = failed['run_id']
+    with pytest.raises(ValueError, match='Retry source'):
+        replay(tmp_path, [record('内容变更')], lambda _: pytest.fail('unexpected call'), retry_of=key)
+    done = replay(tmp_path, [source], lambda _: draft(item('a', '校准通过。')), retry_of=key)
+    again = replay(tmp_path, [source], lambda _: pytest.fail('duplicate extraction'), retry_of=key)
+    assert done['status'] == 'completed' and again['reused'] and not again['dispatch_recommendation']
+    assert again['run_id'] == done['run_id']
+    with pytest.raises(ValueError, match='original retry input'):
+        replay(tmp_path, [record('另一个版本')], lambda _: pytest.fail('unexpected call'), retry_of=key)
