@@ -1,9 +1,19 @@
 """Exercise the portable updater against a tiny isolated installation."""
 import os
+from zipfile import ZipFile
 
 import pytest
 
 from deployment.desktop import apply_update as updater
+from scripts import build_update_patch
+
+
+def test_patch_includes_all_desktop_and_report_templates(tmp_path):
+    templates = build_update_patch.ROOT / 'src/neuroei/templates'
+    with ZipFile(build_update_patch.build(tmp_path / 'patch.zip')) as patch:
+        for path in templates.iterdir():
+            if path.is_file():
+                assert patch.read(f'payload/app/neuroei/templates/{path.name}') == path.read_bytes()
 
 
 @pytest.mark.parametrize('fault', ['none', 'invalid_source', 'replace_failed'])

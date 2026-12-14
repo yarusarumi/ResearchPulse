@@ -23,7 +23,7 @@ def build(output):
         source = ROOT / 'src/neuroei'
         for file in sorted(source.rglob('*')):
             relative = file.relative_to(source)
-            if file.is_file() and '__pycache__' not in relative.parts and file.suffix in {'.py', '.html', '.md', '.json'}:
+            if file.is_file() and '__pycache__' not in relative.parts and file.suffix in {'.py', '.html', '.md', '.json', '.j2'}:
                 archive.write(file, 'payload/app/neuroei/' + relative.as_posix())
     return output
 

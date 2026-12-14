@@ -62,7 +62,7 @@
 | 推荐留出题与保留题、深读引文校准、逐篇实验检查及评分 | `test_benchmark_replay.py` |
 | 补充对照筛选、严格格式与证据身份、卡片与日报中的适用条件 | `test_recommendation_quality.py`、`test_model_replay.py`、`test_desktop_codex_portal.cjs`、`test_project_daily_automation.py` |
 | 飞书首次配置与本机回调 | `test_feishu_onboarding.py` 和 `feishu_onboarding.cjs` |
-| 便携更新、备份、出错回滚和用户数据保留 | `test_desktop_update.py` |
+| 便携补丁的界面与报告模板、更新备份、出错回滚和用户数据保留 | `test_desktop_update.py` |
 
 ## 运行
 
