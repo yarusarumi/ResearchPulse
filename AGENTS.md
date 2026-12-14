@@ -48,6 +48,9 @@
 | 命令行项目导入、事实变更、审批和反馈隔离 | `test_profile_replay.py` |
 | 命令行日期统计、补跑识别、启动配置与候选池检查 | `test_cli_replay.py`、`test_cli_inspection.py` |
 | 工作台接口与浏览器、历史检索、原文加载和窄屏操作 | `test_desktop_codex_portal.py` 及同名 `.cjs` |
+| 账号管理、报告与资料归属、工作区历史异常 | `test_portal_replay.py` |
+| 远程排序的版本匹配、中断恢复和结果接收 | `test_remote_ranking.py` |
+| 推荐题库、深读引文校准、评审表与评分 | `test_benchmark_replay.py` |
 | 飞书首次配置与本机回调 | `test_feishu_onboarding.py` 和 `feishu_onboarding.cjs` |
 | 便携更新、备份、出错回滚和用户数据保留 | `test_desktop_update.py` |
 
@@ -60,10 +63,11 @@
 ```powershell
 $env:NEUROEI_BROWSER_TESTS = '1'
 $env:NEUROEI_BROWSER_CHANNEL = 'msedge'
+$env:NEUROEI_QA_SCREENSHOTS = Join-Path $env:RP_STAGE ("images-" + (Get-Date -Format 'yyyyMMdd-HHmmss-fff'))
 python -m pytest -q --durations=6
 ```
 
-浏览器测试使用隔离的临时研究台。可选设置 `NEUROEI_QA_SCREENSHOTS` 指向本机的截图目录。模拟回归不验证第三方服务当日是否可用，也不评价推荐论文的科研价值。检索质量另见 `benchmarks/recommendation/`。
+浏览器测试使用隔离的临时研究台。运行前把 `RP_STAGE` 设为本机归档目录，或直接指定独立的 `NEUROEI_QA_SCREENSHOTS` 目录。每轮保留工作台、飞书两种回调的桌面及窄屏截图，失败后保留现场，复跑换目录。截图、测试日志与覆盖率结果一起存放在仓库外，不收录真实用户信息。模拟回归不验证第三方服务当日是否可用。推荐与深读评测口径见 `benchmarks/recommendation/README.md`。
 
 ## 来源样本维护
 

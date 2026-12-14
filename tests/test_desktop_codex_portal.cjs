@@ -1,14 +1,10 @@
 const assert = require('node:assert/strict');
-const path = require('node:path');
+const {screenshot, failureScreenshot} = require('./browser_wait.cjs');
 const {chromium} = require('playwright');
 
 const screenshotRoot = process.env.NEUROEI_QA_SCREENSHOTS;
 const testNow = screenshotRoot ? new Date('2026-12-07T13:15:00Z') : new Date();
 const screenshotSizes = [{width:1360,height:900},{width:390,height:800}];
-
-async function screenshot(page, name) {
-    if (screenshotRoot) await page.screenshot({path:path.join(screenshotRoot,name+'.png')});
-}
 
 async function captureLayouts(page, name, view) {
     if (!screenshotRoot) return;
@@ -545,8 +541,9 @@ async function checkScopedSourceSettings(page) {
 
 async function run() {
     const browser = await chromium.launch({channel:process.env.NEUROEI_BROWSER_CHANNEL || 'msedge'});
+    let page;
     try {
-        const page = await browser.newPage();
+        page = await browser.newPage();
         const pageErrors = [];
         page.on('pageerror', error => pageErrors.push(error.message));
         if (screenshotRoot) await page.clock.setFixedTime(testNow);
@@ -638,6 +635,9 @@ async function run() {
         assert.equal(await page.getByLabel('邮箱地址').inputValue(), 'owner@example.invalid');
         assert.equal(await code.inputValue(), '');
         assert.deepEqual(pageErrors, []);
+    } catch (error) {
+        await failureScreenshot(page, 'desktop-portal');
+        throw error;
     } finally {
         await browser.close();
     }

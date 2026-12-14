@@ -1,18 +1,19 @@
 const assert = require('node:assert/strict');
-const {waitForPageState} = require('./browser_wait.cjs');
-const path = require('node:path');
+const {waitForPageState, screenshot, failureScreenshot} = require('./browser_wait.cjs');
 const {chromium} = require('playwright');
 const root = process.argv[2];
 const loopback = process.argv[3] === 'loopback';
+const evidence = loopback ? 'feishu-loopback' : 'feishu-hosted';
 
 async function run() {
     const browser = await chromium.launch({
         channel: process.env.NEUROEI_BROWSER_CHANNEL,
         args: ['--disable-gpu'],
     });
+    let page;
     try {
         for (const [width, username] of [[375,'mobile-onboarding'],[1440,'desktop-onboarding']]) {
-            const page = await browser.newPage({viewport:{width,height:800}});
+            page = await browser.newPage({viewport:{width,height:800}});
             page.setDefaultTimeout(10000);
             const errors = [];
             page.on('pageerror',error=>errors.push(error.message));
@@ -111,11 +112,12 @@ async function run() {
             await page.locator('#research-feishu-browse').click();
             await expectStep('确认要分析的日报范围','#research-feishu-choices');
             if (process.env.NEUROEI_ONBOARDING_PREVIEW) {
-                await page.screenshot({path:path.join(process.env.NEUROEI_ONBOARDING_PREVIEW,'feishu-onboarding-'+width+'.png')});
+                await screenshot(page, 'feishu-onboarding-'+width, process.env.NEUROEI_ONBOARDING_PREVIEW);
             }
             await page.getByRole('checkbox',{name:'近期日报'}).check();
             await page.getByRole('checkbox',{name:'历史日报'}).check();
             assert.ok(await page.getByRole('checkbox',{name:/旧快捷方式/}).isDisabled());
+            await screenshot(page, evidence+'-selection-'+width);
             await card.getByRole('button',{name:'确认范围',exact:true}).click();
             await expectStep('补充研究背景','#research-body');
             assert.equal(await page.locator('#research-body').getAttribute('required'), null);
@@ -124,12 +126,16 @@ async function run() {
             await expectStep('保存项目和日报范围','#research-save');
             await page.locator('#research-save').click();
             await expectStep('飞书日报已接入','.project-flow [data-action="project_understanding"][data-analysis-mode="imported"]');
+            await screenshot(page, evidence+'-connected-'+width);
             await card.getByRole('button',{name:'完成',exact:true}).click();
             await card.waitFor({state:'hidden'});
             assert.deepEqual(errors,[]);
             console.log(width+'px: exit, relaunch, consent retry, denied folder, two-file preview and saving passed');
             await page.close();
         }
+    } catch (error) {
+        await failureScreenshot(page, evidence);
+        throw error;
     } finally {await browser.close();}
 }
 
