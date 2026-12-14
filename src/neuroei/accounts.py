@@ -14,6 +14,7 @@ import secrets
 import time
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
+from threading import Lock
 
 from .models import now
 
@@ -225,7 +226,11 @@ def resolve(store, token):
         session = store.get('session', _token_digest(token))
     except ValueError:
         return None
-    if session['expires_at'] <= now():
+    try:
+        valid = datetime.fromisoformat(session.get('expires_at')) > datetime.fromisoformat(now())
+    except (TypeError, ValueError):
+        valid = False
+    if not valid:
         revoke_session(store, token)
         return None
     account = find(store, session['user_id'])
@@ -281,6 +286,7 @@ class LoginThrottle:
     def __init__(self, window_seconds=15 * 60):
         self._window = window_seconds
         self._failures = {}
+        self._lock = Lock()
 
     def _recent(self, login, now):
         attempts = [stamp for stamp in self._failures.get(login, ()) if now - stamp < self._window]
@@ -292,17 +298,18 @@ class LoginThrottle:
 
     def allowed(self, username):
         login = (username or '').strip().lower()
-        now = time.monotonic()
-        if len(self._failures) > 1000:
-            for key in [k for k in self._failures if not self._recent(k, now)]:
-                self._failures.pop(key, None)
-        return len(self._recent(login, now)) < _FAILED_LOGIN_LIMIT
+        with self._lock:
+            now = time.monotonic()
+            if len(self._failures) > 1000:
+                for key in list(self._failures):
+                    self._recent(key, now)
+            return len(self._recent(login, now)) < _FAILED_LOGIN_LIMIT
 
     def record(self, username, ok):
         login = (username or '').strip().lower()
-        if ok:
-            self._failures.pop(login, None)
-            return
-        now = time.monotonic()
-        self._failures.setdefault(login, []).append(now)
-        self._failures[login] = self._recent(login, now)
+        with self._lock:
+            if ok:
+                self._failures.pop(login, None)
+                return
+            now = time.monotonic()
+            self._failures[login] = [*self._recent(login, now), now]

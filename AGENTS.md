@@ -34,15 +34,16 @@
 | 独立索引验证、重查、来源身份、限流和停机 | `test_source_fallback.py` |
 | 网页检索范围、订阅解析、出版版本和论文标识核对 | `test_web_replay.py`、`test_metadata_replay.py` |
 | 同文去重、摘要审查隔离、多问题推荐与综述覆盖 | `test_recommendation_quality.py` |
-| 原始索引回包、时间窗、跨源引用、排序故障与缓存重试 | `test_discovery_integration.py` |
+| 原始索引回包、时间窗、媒体标识去重、PubMed 原文补查、跨源引用、排序故障与缓存重试 | `test_discovery_integration.py` |
 | 引文与数字边界、表格编号和跨版本证据 | `test_reading_integrity.py`、`test_cached_selection.py` |
 | 本地读取和排序的派发、输入校验及超时 | `test_local_inference.py` |
 | 扩展检索词、一跳引文补查、阅读缓存身份和预算 | `test_search_replay.py` |
-| 摘要审查、模型异常、长文选段、PDF 页码、跨论文综合 | `test_model_replay.py` |
+| 摘要审查、模型异常、PaperQA 本机转发、长文选段、PDF 页码、跨论文综合 | `test_model_replay.py` |
 | HTML 表格、PMC、补充材料、证据溯源与数字核验 | `test_readers_replay.py` |
 | 原始 HTML、PDF 传输完整性、页码、公式与正文解析 | `test_raw_readers.py` |
 | 深读选段、阅读缓存、图表定位与实验建议 | `test_deep_reading_replay.py`、`test_visual_proposal_replay.py` |
-| 跨论文综合的版本和数字边界、评测标签 | `test_quality_evaluation.py` |
+| 跨论文综合的证据归属、训练种子数、反证数值和评测标签 | `test_quality_evaluation.py` |
+| 任务运行记录、异常分类和恢复诊断 | `test_run_diagnostics.py` |
 | 任务取消、重新提交、补读中断与历史时间窗 | `test_job_lifecycle.py` |
 | 推荐任务交接、确认中断、项目归属与候选子集 | `test_job_handoff.py` |
 | 推荐任务续跑、并发写入、原文版本与断传 | `test_worker_replay.py`、`test_recommendation_reader.py` |
@@ -54,7 +55,7 @@
 | 命令行项目导入、事实变更、审批和反馈隔离 | `test_profile_replay.py` |
 | 命令行日期统计、补跑识别、启动配置与候选池检查 | `test_cli_replay.py`、`test_cli_inspection.py` |
 | 工作台接口与浏览器、历史检索、原文加载和窄屏操作 | `test_desktop_codex_portal.py` 及同名 `.cjs` |
-| 账号管理、报告与资料归属、工作区历史异常 | `test_portal_replay.py` |
+| 账号管理、会话过期和撤销、报告与资料归属、工作区历史异常 | `test_portal_replay.py` |
 | 远程排序的版本匹配、中断恢复和结果接收 | `test_remote_ranking.py` |
 | 远程阅读的版本、断传、原子写入与超时 | `test_remote_reader.py`、`remote_samples.py` |
 | 远程评审连接、转发中断与关闭 | `test_review_tunnel.py` |

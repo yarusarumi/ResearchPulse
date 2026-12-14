@@ -323,3 +323,74 @@ def test_fulltext_recovery_distinguishes_unverified_unavailable_and_model_errors
     reviewer = discovery_fulltext_review.FulltextCandidateReviewer(None, SimpleNamespace(structured=timeout),
                                                                     should_stop=lambda: problem == 'canceled')
     assert reviewer(req, paper, {'q1'}) == ({}, expected)
+
+
+def test_paperqa_bridge_shares_the_client_budget_and_restores_environment(tmp_path, monkeypatch):
+    import os
+
+    from neuroei.bridge import paperqa_bridge
+
+    url, key = 'NEUROEI_PQA_BRIDGE_URL', 'NEUROEI_PQA_BRIDGE_KEY'
+    monkeypatch.setenv(url, 'previous')
+    monkeypatch.delenv(key, raising=False)
+
+    def reply(system, payload):
+        assert system == 'read text' and payload == {'page': 3}
+        return {'ok': True}
+
+    body = {'model': 'openai/deepseek-flash', 'messages': [
+        {'role': 'system', 'content': 'read text'}, {'role': 'user', 'content': '{"page": 3}'}],
+        'response_format': {'type': 'json_object'}, 'max_tokens': 512}
+    with (
+        closing(Store(tmp_path)) as store, closing(replay_client(store, reply, calls=1)) as client,
+        paperqa_bridge(client), httpx.Client(trust_env=False) as http,
+    ):
+        endpoint = os.environ[url] + '/chat/completions'
+        assert http.post(endpoint, json=body).status_code == 401
+        http.headers['Authorization'] = 'Bearer ' + os.environ[key]
+        response = http.post(endpoint, json=body)
+        assert json.loads(response.json()['choices'][0]['message']['content']) == {'ok': True}
+        assert response.json()['usage'] == client.last_usage
+        exhausted = http.post(endpoint, json=body)
+        assert exhausted.status_code == 400 and client.calls == 1
+        assert 'read text' not in exhausted.text and os.environ[key] not in exhausted.text
+    assert os.environ[url] == 'previous' and key not in os.environ
+
+
+def test_paperqa_rejects_out_of_contract_inputs_before_spending_budget():
+    import os
+
+    from neuroei.bridge import paperqa_bridge
+
+    attempted = []
+    client = SimpleNamespace(config=SimpleNamespace(max_tokens=2048),
+                             complete=lambda *a, **kw: attempted.append(kw))
+    body = {'model': 'deepseek-flash', 'messages': [{'role': 'user', 'content': 'sample'}]}
+    with paperqa_bridge(client), httpx.Client(trust_env=False) as http:
+        url = os.environ['NEUROEI_PQA_BRIDGE_URL']
+        http.headers['Authorization'] = 'Bearer ' + os.environ['NEUROEI_PQA_BRIDGE_KEY']
+        assert http.post(url + '/other', json=body).status_code == 400
+        assert http.post(url + '/chat/completions', content=b'').status_code == 400
+        for bad in [{'stream': True}, {'model': 'other'}, {'tools': ['search']}, {'messages': []},
+                    {'max_tokens': -1}, {'max_tokens': False}, {'max_tokens': 0},
+                    {'messages': [{'role': 'assistant', 'content': '', 'tool_calls': [{'id': 'x'}]}]}]:
+            assert http.post(url + '/chat/completions', json={**body, **bad}).status_code == 400
+    assert not attempted
+
+
+def test_failed_bridge_start_does_not_leave_a_stale_route(monkeypatch):
+    import os
+    import threading
+
+    from neuroei.bridge import paperqa_bridge
+
+    def fail(_):
+        raise RuntimeError('thread unavailable')
+
+    monkeypatch.setenv('NEUROEI_PQA_BRIDGE_KEY', 'original')
+    monkeypatch.delenv('NEUROEI_PQA_BRIDGE_URL', raising=False)
+    monkeypatch.setattr(threading.Thread, 'start', fail)
+    with pytest.raises(RuntimeError, match='thread unavailable'), paperqa_bridge(None):
+        pytest.fail('bridge did not start')
+    assert 'NEUROEI_PQA_BRIDGE_URL' not in os.environ
+    assert os.environ['NEUROEI_PQA_BRIDGE_KEY'] == 'original'

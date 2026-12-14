@@ -13,7 +13,6 @@ from threading import Lock
 
 import httpx
 
-
 PROFILE_ENV = 'NEUROEI_DESKTOP_PROFILE'
 BACKENDS = ('sol-high', 'deepseek')
 _FILE_NAME = 'model-settings.json'
@@ -197,11 +196,9 @@ def save(profile: Path, payload: dict) -> dict:
     if type(requested_workers) is not int or not 1 <= requested_workers <= 4:
         raise ValueError('Codex 图片并发请选择 1–4 路。')
     new_key = payload.get('deepseek_api_key', '')
-    if not isinstance(new_key, str):
-        raise ValueError('请输入有效的 DeepSeek API Key。')
-    new_key = new_key.strip()
+    new_key = new_key.strip() if isinstance(new_key, str) else None
     remove_key = payload.get('remove_deepseek', False)
-    if (remove_key and new_key) or len(new_key) > 512 or any(not 33 <= ord(c) <= 126 for c in new_key):
+    if new_key is None or (remove_key and new_key) or len(new_key) > 512 or any(not 33 <= ord(c) <= 126 for c in new_key):
         raise ValueError('请输入有效的 DeepSeek API Key。')
     choice = None
     if set(payload) & {'codex_model', 'codex_effort', 'codex_fast'}:
@@ -290,6 +287,9 @@ def _probe_deepseek(key: str | None) -> str:
             return 'deepseek_key_invalid'
         response.raise_for_status()
         models = response.json()['data']
-        return 'ready' if any(row['id'] == 'deepseek-flash' for row in models) else 'deepseek_model_unavailable'
+        if not isinstance(models, list):
+            return 'deepseek_unreachable'
+        available = any(isinstance(row, dict) and row.get('id') == 'deepseek-flash' for row in models)
+        return 'ready' if available else 'deepseek_model_unavailable'
     except (httpx.HTTPError, ValueError, TypeError, KeyError):
         return 'deepseek_unreachable'

@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event, Lock
+from typing import ClassVar
 
 import pytest
 
@@ -34,7 +35,7 @@ def test_sol_fallback_is_only_used_after_quota(monkeypatch):
         calls = 0
         held = 0
         last_model = 'gpt-6.2-sol'
-        last_usage = {}
+        last_usage: ClassVar[dict] = {}
         last_finish_reason = None
         should_stop = None
 
@@ -59,7 +60,7 @@ def test_sol_fallback_is_only_used_after_quota(monkeypatch):
         calls = 0
         held = 0
         last_model = 'deepseek-flash'
-        last_usage = {}
+        last_usage: ClassVar[dict] = {}
         last_finish_reason = 'stop'
         should_stop = None
 
@@ -90,7 +91,22 @@ def test_sol_fallback_is_only_used_after_quota(monkeypatch):
     monkeypatch.delenv('NEUROEI_AI_BACKEND_FILE', raising=False)
     with ai_backend.task_selection(lambda: reported.append(True)):
         wrapped = ai_backend.SolFallbackClient(Client(), LLMConfig(), Store(), 'fallback-test')
+        assert wrapped.backend == 'sol-high' and wrapped.supports_images
+        wrapped.hold(1)
+        assert wrapped.remaining() == 2
         assert wrapped.complete('prompt', system='role') == '{}'
+        assert wrapped.held == deepseek.held == 1
+        wrapped.hold(1)
+        assert wrapped.held == deepseek.held == 2
+        wrapped.release(2)
+        assert wrapped.backend == 'deepseek' and not wrapped.supports_images
+        assert wrapped.remaining() == 2 and wrapped.held == deepseek.held == 0
+        assert wrapped.last_usage == {} and wrapped.last_finish_reason == 'stop'
+        wrapped.should_stop = lambda: False
+        assert wrapped.should_stop is deepseek.should_stop
+        with pytest.raises(ModelFailure, match='image quota'):
+            wrapped.structured('caption', None, 'image', images=['image'])
+        assert wrapped.calls == 2
         assert wrapped.complete('next', system='role') == '{}'
         next_stage = ai_backend.SolFallbackClient(Client(), LLMConfig(), Store(), 'fallback-later-stage')
         assert next_stage.complete('later stage', system='role') == '{}'
@@ -189,3 +205,54 @@ def test_journal_quota_is_latched_for_waiting_images_and_text_fallback(monkeypat
         assert client.primary.calls == 1
         assert ai_backend._task.get()['quota'] == 'model_quota_exhausted'
     assert ai_backend.selected() == 'sol-high'
+
+
+@pytest.mark.parametrize('problem', ['no_key', 'held', 'image_quota', 'timeout'])
+def test_quota_switch_does_not_send_images_or_overspend_reserved_capacity(problem, monkeypatch):
+    from unittest.mock import Mock
+
+    def fail(*args, **kwargs):
+        if problem == 'image_quota':
+            assert kwargs['images'] == ('figure',)
+        primary.calls += 1
+        raise ModelFailure('failed', reason='model_timeout' if problem == 'timeout' else 'model_quota_exhausted')
+
+    config = LLMConfig(max_calls_per_run=2)
+    primary = Mock(config=config, calls=1, held=int(problem == 'held'), structured=fail)
+    monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
+    wrapped = ai_backend.SolFallbackClient(primary, config, None, 'replay')
+    with pytest.raises(ModelFailure) as error:
+        wrapped.structured('input', None, 'reader', images=('figure',) if problem == 'image_quota' else ())
+    assert error.value.reason == {'image_quota': 'model_quota_exhausted', 'timeout': 'model_timeout',
+                                  'held': 'model_budget_insufficient', 'no_key': 'model_not_configured'}[problem]
+    assert not wrapped.fallback_used
+
+
+@pytest.mark.parametrize('value', ['relative', 'invalid_model', 'not_ascii'])
+def test_invalid_model_selection_is_not_silently_overwritten(tmp_path, monkeypatch, value):
+    monkeypatch.delenv('NEUROEI_DESKTOP_PROFILE', raising=False)
+    path = tmp_path / 'choice'
+    path.write_bytes(b'unknown' if value == 'invalid_model' else b'\xff')
+    monkeypatch.setenv('NEUROEI_AI_BACKEND_FILE', 'choice' if value == 'relative' else str(path))
+    with pytest.raises(ModelFailure) as error:
+        ai_backend.selected()
+    assert error.value.reason == 'model_backend_unavailable'
+    if value == 'relative':
+        with pytest.raises(ModelFailure):
+            ai_backend.set_selected('sol-high')
+
+
+def test_server_runner_requires_absolute_path_and_login(tmp_path, monkeypatch):
+    monkeypatch.delenv('NEUROEI_DESKTOP_PROFILE', raising=False)
+    monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
+    monkeypatch.setenv('NEUROEI_AI_CODEX_RUNNER', 'runner')
+    assert not ai_backend.runner_ready() and not ai_backend.deepseek_available()
+    with pytest.raises(ValueError):
+        ai_backend.set_selected('other')
+    with pytest.raises(ModelFailure):
+        ai_backend.set_selected('deepseek')
+    path = tmp_path / 'runner'
+    path.touch()
+    monkeypatch.setenv('NEUROEI_AI_CODEX_RUNNER', str(path))
+    monkeypatch.setattr('neuroei.codex_model_client.codex_login_ready', lambda supplied: supplied == path)
+    assert ai_backend.runner_ready()

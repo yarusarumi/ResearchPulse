@@ -179,3 +179,61 @@ def test_codex_native_binary_resolved_from_a_custom_npm_prefix(tmp_path, monkeyp
     monkeypatch.delenv('APPDATA', raising=False)
     monkeypatch.setattr('shutil.which', lambda name: str(prefix / 'codex.cmd') if name == 'codex.cmd' else None)
     assert desktop_models.local_codex_runner() == executable
+
+
+@pytest.mark.parametrize('invalid', [
+    {'extra': True}, {'codex_fast': 1}, {'deepseek_api_key': 0}, {'deepseek_api_key': 'two keys'},
+    {'codex_model': 'only'}, {'codex_model': [], 'codex_effort': 'high'}, {'backend': 'unknown'},
+    {'fallback_enabled': True}, {'backend': 'deepseek'},
+])
+def test_bad_preferences_leave_the_saved_choice_intact(profile, invalid):
+    before = desktop_models.save(profile, {'codex_image_workers': 2})
+    with pytest.raises(ValueError):
+        desktop_models.save(profile, invalid)
+    assert desktop_models.load(profile) == before
+
+
+@pytest.mark.parametrize(('status', 'response', 'reason'), [
+    (401, {}, 'deepseek_key_invalid'), (503, {}, 'deepseek_unreachable'),
+    (200, {'data': {}}, 'deepseek_unreachable'),
+    (200, {'data': []}, 'deepseek_model_unavailable'), (200, {'bad': 1}, 'deepseek_unreachable'),
+    (200, {'data': [{'id': 'deepseek-flash'}]}, 'ready'),
+    (200, {'data': [{}, {'id': 'deepseek-flash'}]}, 'ready'),
+])
+def test_connection_check_reads_model_list_only(profile, monkeypatch, status, response, reason):
+    assert desktop_models.probe(profile, 'deepseek')['reason'] == 'deepseek_missing'
+    desktop_models.save(profile, {'deepseek_api_key': 'test-value'})
+
+    def fake(url, *, headers, timeout, follow_redirects):
+        assert not follow_redirects and headers['Authorization'] == 'Bearer test-value'
+        assert url.endswith('/models')
+        return httpx.Response(status, json=response, request=httpx.Request('GET', url))
+
+    monkeypatch.setattr(httpx, 'get', fake)
+    result = desktop_models.probe(profile, 'deepseek')
+    assert result['reason'] == reason and result['ready'] == (reason == 'ready')
+    assert 'test-value' not in str(result)
+
+
+def test_probe_does_not_report_an_obsolete_account_choice_as_ready(profile, monkeypatch):
+    assert desktop_models.probe(profile, 'sol-high')['reason'] == 'codex_missing'
+    monkeypatch.setattr(desktop_models, 'local_codex_runner', lambda: profile / 'fixture.exe')
+    monkeypatch.setattr('neuroei.codex_model_client.codex_login_ready', lambda _: True)
+    models = [{'id': 'test', 'efforts': ['high'], 'default_effort': 'high', 'supports_images': True}]
+    monkeypatch.setattr('neuroei.desktop_codex.catalog', lambda _: {'models': models})
+    choice = {'codex_model': 'test', 'codex_effort': 'high'}
+    with pytest.raises(ValueError, match='Fast'):
+        desktop_models.save(profile, {**choice, 'codex_fast': True})
+    desktop_models.save(profile, choice)
+    assert desktop_models.probe(profile, 'sol-high')['ready']
+    models.clear()
+    assert desktop_models.probe(profile, 'sol-high')['reason'] == 'codex_model_unavailable'
+
+
+@pytest.mark.parametrize('damaged', ['{', '[]', '{"backend":"sol-high","fallback_enabled":0}'])
+def test_damaged_preferences_are_preserved_for_recovery(profile, damaged):
+    path = profile / 'model-settings.json'
+    path.write_text(damaged, encoding='utf8')
+    with pytest.raises(ValueError, match='无法读取'):
+        desktop_models.save(profile, {'codex_image_workers': 2})
+    assert path.read_text(encoding='utf8') == damaged

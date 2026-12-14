@@ -390,3 +390,93 @@ def test_review_validation_keeps_only_in_scope_items_with_consistent_dates():
     valid, = checked.items
     assert valid.id == 'a' and not valid.target_ids and valid.occurred_on is None
     assert {'duplicate_review:s', 'duplicate_item_dropped:a', 'future_observation_cleared:a'} <= set(checked.warnings)
+
+
+def span_reader(**options):
+    return spans.SpanSelectingUnderstandingExtractor(SimpleNamespace(
+        config=SimpleNamespace(request_attempts=1, schema_repair_attempts=0), **options))
+
+
+def test_image_transcript_chunks_keep_independent_locations_and_obey_span_limit(monkeypatch):
+    def image(source):
+        row = record('单位为毫秒\n \n')
+        return row.model_copy(update={'source_id': source, 'blocks': [row.blocks[0].model_copy(update={
+            'document_id': source, 'section': OCR_SECTION + ' / table.png'})]})
+
+    reader = span_reader()
+    pictures = [image(key) for key in ('A', 'B')]
+    notes = record('结论尚待验证')
+    assert reader.plan_chunks([*pictures, notes], [], 3000) == [[notes], pictures]
+    table, unread = spans.build_span_table(pictures, pictures)
+    assert not unread and {s['source_id'] for s in table} == {'A', 'B'}
+    assert len({s['evidence_span_id'] for s in table}) == 2
+    with pytest.raises(ValueError, match='ambiguous IDs'):
+        spans.build_span_table([pictures[0]] * 2, pictures)
+    monkeypatch.setattr(spans, 'MAX_SPANS', 1)
+    assert reader.plan_chunks(pictures, [], None) == [[pictures[0]], [pictures[1]]]
+    with pytest.raises(ValueError, match='bounded'):
+        spans.build_span_table(pictures, pictures)
+    row = notes.model_copy(update={'blocks': [notes.blocks[0], *[notes.blocks[0].model_copy(
+        update={'block_id': key, 'text': text}) for key, text in [('b2', '第二条'), ('b3', '三\n四')]]]})
+    chunks = reader.plan_chunks([row], [], None)
+    assert [group[0].blocks[0].text.strip() for group in chunks] == ['结论尚待验证', '第二条', '三', '四']
+
+
+def test_span_selection_one_repair_preserves_exact_occurrence_and_provenance():
+    entry = record('结论不确定\n结论不确定')
+    calls = []
+
+    def complete(payload, **options):
+        calls.append((payload, options))
+        if len(calls) == 1:
+            raise spans.ModelFailure('partial', reason='output_truncated')
+        result = draft(item('new', '结论不确定')).model_dump(mode='json')
+        result['items'][0]['citations'] = [{'span_id': 's002'}]
+        return json.dumps(result)
+
+    reader = span_reader(complete=complete, remaining=lambda: 1)
+    payload = {'prior_items': []}
+    with pytest.raises(ValueError, match='preparation'):
+        reader.extract(payload)
+    reader.prepare_sources([entry], [entry])
+    selected = reader.extract(payload).items[0]
+    assert len(calls) == 2 and calls[0][0] == calls[1][0] and calls[1][1]['thinking_enabled'] is False
+    audit = reader.provider_audit
+    assert audit['provider_repair_attempts'][0]['rejection'] == 'output_truncated'
+    citation = selected.citations[0]
+    locate = reader.citation_location
+    assert locate(selected.id, citation, entry)['quote_char_start'] == 6
+    with pytest.raises(ValueError, match='citation location'):
+        locate('other', citation, entry)
+    with pytest.raises(ValueError, match='source/version'):
+        locate(selected.id, citation, record('不同的后续版本'))
+    audit['conversions'][0]['source_char_start'] = 0
+    with pytest.raises(ValueError, match='provenance'):
+        locate(selected.id, citation, entry)
+    audit['span_table'].pop()
+    with pytest.raises(ValueError, match='source span'):
+        locate(selected.id, citation, entry)
+    for originals in ([entry], []):
+        with pytest.raises(ValueError):
+            reader.prepare_sources([record('结论不确定')], originals)
+        assert reader.provider_audit['status'] == 'source_table_rejected' and reader.model_journals is None
+
+
+@pytest.mark.parametrize(('failure', 'remaining', 'status'), [
+    ('model_empty_content', 0, 'provider_failed'), ('model_timeout', 1, 'provider_failed'),
+    (None, 0, 'provider_schema_rejected')])
+def test_invalid_or_failed_selection_stops_at_budget_and_preserves_status(failure, remaining, status):
+    entry = record('记录')
+    calls = []
+
+    def complete(payload, **_):
+        calls.append(payload)
+        if failure:
+            raise spans.ModelFailure('unavailable', reason=failure)
+        return 'invalid'
+
+    reader = span_reader(complete=complete, remaining=lambda: remaining)
+    reader.prepare_sources([entry], [entry])
+    with pytest.raises(spans.ModelFailure if failure else ValueError):
+        reader.extract({'prior_items': []})
+    assert len(calls) == 1 and reader.provider_audit['status'] == status

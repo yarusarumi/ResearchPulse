@@ -3,6 +3,7 @@ import json
 import re
 import threading
 from contextlib import closing
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -692,3 +693,64 @@ def test_lab_startup_reports_missing_accounts_and_releases_store(tmp_path, monke
     assert accounts_hint['accounts'] == 0 and launch['review_url'] == 'http://127.0.0.1:9000/'
     assert 'HTTPS' in notice['notice']
     assert closed == ['server', 'store']
+
+
+def test_login_history_expires_without_discarding_recent_failures(monkeypatch):
+    clock = iter([0] * 1001 + [30] * 5 + [61, 61, 90])
+    monkeypatch.setattr(accounts, 'time', SimpleNamespace(monotonic=clock.__next__))
+    throttle = accounts.LoginThrottle(window_seconds=60)
+    for i in range(1001):
+        throttle.record(f'member{i}', False)
+    for _ in range(5):
+        throttle.record('reader', False)
+    assert throttle.allowed('member0')
+    assert not throttle.allowed(' Reader ')
+    assert throttle.allowed('reader')
+
+
+def test_session_expiration_uses_absolute_time_and_revocation_is_scoped(tmp_path, monkeypatch):
+    with closing(Store(tmp_path)) as store:
+        owner = accounts.create(store, **MEMBER)
+        token = accounts.create_session(store, owner)
+        digest = accounts._token_digest(token)
+        session = store.get('session', digest)
+        monkeypatch.setattr(accounts, 'now', lambda: '2026-12-14T12:00:00+00:00')
+        for expiry, valid in [('2026-12-14T08:01:00-04:00', True), ('2026-12-14T20:00:00+08:00', False),
+                              ('unknown', False), (None, False), ('2026-12-15T00:00:00', False)]:
+            store.put('session', digest, {**session, 'expires_at': expiry})
+            assert accounts.resolve(store, token) == (owner if valid else None)
+            assert bool(store.list('session')) == valid
+        for overrides in ({'credential': 'old'}, {'user_id': 'removed'}):
+            store.put('session', digest, {**session, 'expires_at': '2026-12-16T00:00:00Z', **overrides})
+            assert accounts.resolve(store, token) is None
+        accounts.create_session(store, owner)
+        accounts.revoke_all(store, owner['user_id'])
+        assert accounts.resolve(store, token) is None
+        assert len(store.list('session')) == 1
+
+
+def test_member_removal_clears_only_their_grants_and_reserves_old_name(tmp_path):
+    with closing(Store(tmp_path)) as store:
+        store.put('direction_version', 'previous', {'user_id': MEMBER['display_name']})
+        with pytest.raises(ValueError, match='历史方向'):
+            accounts.create(store, **MEMBER)
+        reader = accounts.create(store, adopt_legacy=True, **MEMBER)
+        other = accounts.create(store, 'other', '保留', MEMBER['password'])
+        for account in (reader, other):
+            accounts.grant(store, 'p', account['user_id'])
+            accounts.create_session(store, account)
+        uid = reader['user_id']
+        accounts.set_disabled(store, uid, True)
+        with pytest.raises(ValueError, match='停用'):
+            accounts.authenticate(store, 'reader', MEMBER['password'])
+        accounts.set_disabled(store, uid, False)
+        accounts.create_session(store, reader)
+        assert accounts.delete(store, uid)
+        for kind in ('project_access', 'session'):
+            assert [s['user_id'] for s in store.list(kind)] == [other['user_id']]
+        with pytest.raises(ValueError, match='已删除'):
+            accounts.create(store, **MEMBER)
+        with pytest.raises(ValueError, match='账号不存在'):
+            accounts.set_disabled(store, uid, True)
+        with pytest.raises(ValueError, match='账号不存在'):
+            accounts.set_password(store, uid, MEMBER['password'])

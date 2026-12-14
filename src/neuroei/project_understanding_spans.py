@@ -251,7 +251,9 @@ def _project_sources(records, originals):
         by_section = {section: i for i, section in enumerate(sections)}
         blocks = []
         for block in rec.blocks:
-            full_block = full[(rec.source_id, block.block_id)]
+            full_block = full.get((rec.source_id, block.block_id))
+            if full_block is None:
+                raise ValueError("Supplied excerpt has no matching original block")
             offset = full_block.text.find(block.text)
             if offset < 0 or full_block.text.find(block.text, offset + 1) >= 0:
                 raise ValueError("Supplied excerpt has no unique position in its original block")
@@ -413,6 +415,7 @@ class SpanSelectingUnderstandingExtractor(FlashUnderstandingExtractor):
         return _plan_journal_chunks(records, source_budget)
 
     def prepare_sources(self, records, originals):
+        self.model_journals = None
         images = any(is_image_transcript(block.section)
                      for record in records for block in record.blocks)
         self.provider_audit = {"provider_protocol": SPAN_PROVIDER, "status": "preparing",
@@ -494,6 +497,7 @@ class SpanSelectingUnderstandingExtractor(FlashUnderstandingExtractor):
             except ModelFailure as error:
                 if (attempt or error.reason not in ("model_empty_content", "output_truncated")
                         or self.client.remaining() <= 0):
+                    self.provider_audit.update(status="provider_failed", failure_reason=error.reason)
                     raise
                 self.provider_audit.setdefault("provider_repair_attempts", []).append({
                     "rejection": error.reason, "finish_reason": getattr(self.client, "last_finish_reason", None)})
@@ -517,7 +521,7 @@ class SpanSelectingUnderstandingExtractor(FlashUnderstandingExtractor):
                 if attempt or remaining <= 0:
                     raise
                 errors = [{"path": ".".join(map(str, row["loc"])), "type": row["type"]}
-                          for row in getattr(error, "errors", lambda: [])()[:12]]
+                          for row in getattr(error, "errors", list)()[:12]]
                 self.provider_audit.setdefault("provider_repair_attempts", []).append({
                     "raw_provider_output": content, "rejection": rejection, "errors": errors})
                 # Correct the response using the same source payload. Identity and quotations
