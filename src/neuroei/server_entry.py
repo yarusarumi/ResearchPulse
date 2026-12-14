@@ -252,6 +252,8 @@ def dispatch(payload, password):
             stdin.channel.shutdown_write()
             out, err = _drain(stdout.channel, deadline)
             code = stdout.channel.recv_exit_status()
+            if code == -1:
+                raise EOFError("Missing remote exit status")
         except TimeoutError:
             _fail(
                 "ObservationTimeout",
@@ -290,9 +292,8 @@ def main(argv=None):
     if args.mode == "plan":
         sys.stdout.write(json.dumps(render_plan(payload), ensure_ascii=False, indent=2) + "\n")
         return 0
-    try:
-        password = os.environ["NEUROEI_SSH_PASSWORD"]
-    except KeyError:
+    password = os.environ.get("NEUROEI_SSH_PASSWORD")
+    if not password:
         sys.stderr.write("server_entry: NEUROEI_SSH_PASSWORD is not set; nothing was dispatched\n")
         return 2
     return dispatch(payload, password)

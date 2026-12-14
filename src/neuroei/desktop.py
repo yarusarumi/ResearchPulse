@@ -1,9 +1,12 @@
 """Launch a private Windows research workspace and its local worker."""
 import argparse
 import json
+import logging
+import math
 import os
 import secrets
 import site
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -52,7 +55,7 @@ class Desktop:
             if accounts.accounts(store):
                 raise ValueError('请选择全新的本机数据目录。')
             owner = accounts.create(store, LOCAL_ACCOUNT, '本机研究者', secrets.token_urlsafe(40), 'member')
-        if not self.instance_file.exists():
+        if not self.instance_file.exists() or not self.instance():
             self.instance_file.write_text(secrets.token_urlsafe(32), encoding='ascii')
         return owner
 
@@ -63,7 +66,10 @@ class Desktop:
         opener = build_opener(ProxyHandler({}))
         try:
             with opener.open(self.origin + '/api/desktop/instance', timeout=2) as response:
-                return secrets.compare_digest(json.load(response).get('instance', ''), self.instance())
+                reply = json.load(response)
+                instance = self.instance()
+                return (bool(instance) and isinstance(reply, dict)
+                        and secrets.compare_digest(reply.get('instance', ''), instance))
         except (OSError, TypeError, ValueError, URLError):
             return False
 
@@ -75,14 +81,16 @@ class Desktop:
         webbrowser.open(self.origin + '/desktop/open#' + token)
 
     def redeem(self, token):
-        if not isinstance(token, str) or not 40 <= len(token) <= 80:
+        if not isinstance(token, str) or not 40 <= len(token) <= 80 or not token.isascii():
             return False
         with self._token_lock:
             try:
                 saved = json.loads(self.open_file.read_text(encoding='ascii'))
-            except (FileNotFoundError, ValueError):
-                return False
-            if saved['expires'] < time.time() or not secrets.compare_digest(saved['token'], token):
+                expires = saved['expires']
+                if not (math.isfinite(expires) and expires > time.time()
+                        and secrets.compare_digest(saved['token'], token)):
+                    return False
+            except (FileNotFoundError, ValueError, KeyError, TypeError, OverflowError):
                 return False
             self.open_file.unlink()
             return True
@@ -171,11 +179,16 @@ class Desktop:
         try:
             while not shutdown.is_set():
                 timestamp = (datetime.now(BEIJING) - timedelta(hours=5)).replace(hour=5, minute=0, second=0, microsecond=0)
-                worker = worker_status(store)
-                if (timestamp.date() != checked_day and self.model_configured()
-                        and worker['status'] == 'ready' and worker.get('recommendations_enabled', True)):
-                    run(store, as_of=timestamp.isoformat(), email=None)
-                    checked_day = timestamp.date()
+                if timestamp.date() != checked_day:
+                    try:
+                        worker = worker_status(store)
+                        if (self.model_configured() and worker['status'] == 'ready'
+                                and worker.get('recommendations_enabled', True)):
+                            run(store, as_of=timestamp.isoformat(), email=None)
+                            checked_day = timestamp.date()
+                    except (sqlite3.OperationalError, OSError) as exc:
+                        store.close()
+                        logging.getLogger(__name__).warning('每日调度暂时失败，将在下次检查时重试 (%s)', type(exc).__name__)
                 shutdown.wait(30)
         finally:
             store.close()

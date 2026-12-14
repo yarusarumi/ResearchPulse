@@ -1,8 +1,10 @@
 """Local command boundaries with temporary projects and no model or remote dispatch."""
+import base64
 import json
 from contextlib import closing
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -94,7 +96,8 @@ def test_server_plan_checks_combination_without_dispatch(monkeypatch, capsys):
         assert server_entry.main(['plan', '--project', 'lab', '--date', '2024-02-29', *extra]) == 0
         plan = json.loads(capsys.readouterr().out)
         assert plan['task'] == expected and plan['date'] == '2024-02-29'
-    for invalid in (['--date', '2025-02-29'], ['--read-limit', '0'], ['--mode', 'run'],
+    for invalid in (['--project', '../lab'], ['--date', '20250120'], ['--interest-mapping', 'lab/v2'],
+                    ['--date', '2025-02-29'], ['--read-limit', '0'], ['--mode', 'run'],
                     ['--ranking-strategy', 'paperflow-experimental'],
                     ['--ranking-strategy', 'paperflow-experimental', '--weekly', '--interest-mapping', 'lab:v1']):
         assert server_entry.main(['plan', *invalid]) == 2
@@ -548,3 +551,51 @@ def test_weekly_cli_returns_only_metadata_and_reuses_explicit_window(saved, monk
     monkeypatch.setattr(workflow, 'run_weekly', weekly)
     command('weekly', '--project', 'lab', '--since', '2026-11-01', '--until', '2026-11-05', '--new-version')
     assert json.loads(capsys.readouterr().out) == {'report_id': 'example'}
+
+
+@pytest.mark.parametrize('password', [None, ''])
+def test_dispatch_requires_a_configured_secret(monkeypatch, password):
+    monkeypatch.setattr(server_entry, 'dispatch', lambda *_: pytest.fail('unexpected dispatch'))
+    if password is None:
+        monkeypatch.delenv('NEUROEI_SSH_PASSWORD', raising=False)
+    else:
+        monkeypatch.setenv('NEUROEI_SSH_PASSWORD', password)
+    assert server_entry.main([]) == 2
+
+
+@pytest.mark.parametrize('outcome,expected,error', [
+    ('connect', 3, 'SSHConnectionFailed'), ('timeout', 4, 'ObservationTimeout'),
+    ('disconnect', 3, 'RemoteObservationFailed'), ('missing_exit', 3, 'RemoteObservationFailed'),
+    ('complete', 7, None),
+])
+def test_server_dispatch_observes_once_and_closes_transport(monkeypatch, capsys, outcome, expected, error):
+    client, stdin, channel = Mock(), Mock(), Mock()
+    monkeypatch.setattr(server_entry.paramiko, 'SSHClient', lambda: client)
+    monkeypatch.setenv('NEUROEI_SSH_PASSWORD', 'fixture-secret')
+    client.exec_command.return_value = (stdin, SimpleNamespace(channel=channel), None)
+    if outcome == 'connect':
+        client.connect.side_effect = OSError('fixture-secret')
+    if outcome == 'disconnect':
+        stdin.write.side_effect = EOFError('fixture-secret')
+    if outcome == 'timeout':
+        monkeypatch.setattr(server_entry, 'OBSERVATION_TIMEOUT', 0)
+    channel.recv_ready.side_effect = [False, True, True, False]
+    channel.recv.side_effect = [b'don', b'e']
+    channel.recv_stderr_ready.side_effect = [False, True, False, False]
+    channel.recv_stderr.return_value = b'notice'
+    channel.exit_status_ready.side_effect = [False, False, True]
+    channel.recv_exit_status.return_value = -1 if outcome == 'missing_exit' else 7
+    assert server_entry.main(['--mode', 'run', '--project', 'lab', '--weekly']) == expected
+    logged = capsys.readouterr()
+    assert 'fixture-secret' not in logged.err + logged.out
+    client.close.assert_called_once()
+    assert client.exec_command.call_count == int(outcome != 'connect')
+    if error:
+        assert json.loads(logged.err)['error_type'] == error
+        return
+    assert (logged.out, logged.err) == ('done', 'notice')
+    stdin.channel.shutdown_write.assert_called_once()
+    packet = stdin.write.call_args.args[0].split('printf %s ')[1].split()[0]
+    program = base64.b64decode(packet).decode()
+    assert 'fixture-secret' not in program
+    assert '"project": "lab"' in program and '"weekly": true' in program
