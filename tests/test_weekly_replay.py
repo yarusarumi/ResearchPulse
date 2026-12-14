@@ -88,3 +88,78 @@ def test_daily_feedback_is_bound_to_displayed_report_and_paper_version(daily):
     assert save_direction_feedback(store, payload)['reused']
     feedback, = direction_feedback_state(store, 'reader', did)['feedback']
     assert feedback['report_id'] == view['report_id'] and feedback['action'] == 'later'
+
+
+@pytest.mark.parametrize(('entity', 'changes', 'error'), [
+    ('direction_report', {'user_id': 'another'}, 'owner'),
+    ('direction_report', {'run_id': 'not-selected'}, 'another run'),
+    ('direction_report', {'report_id': 'different'}, 'identity'),
+    ('direction_analysis', {'run_id': 'foreign'}, 'identity'),
+    ('direction_analysis', {'profile_version': 'stale'}, 'context version'),
+    ('direction_analysis', {'direction_id': 'other'}, 'another direction'),
+    ('direction_analysis', {'paper_version': 'v2'}, 'version substitution'),
+    ('direction_analysis', {'evidence': []}, 'evidence'),
+    ('direction_analysis', {'evidence': [{'evidence_id': 'e', 'paper_version': 'v2'}]}, 'evidence'),
+])
+def test_weekly_rejects_mismatched_sources_before_reusing_a_judgment(daily, entity, changes, error):
+    store, did = daily
+    key = 'report-2026-11-08' if entity == 'direction_report' else 'read'
+    store.put(entity, key, {**store.get(entity, key), **changes})
+    with pytest.raises(ValueError, match=error):
+        run_direction_weekly(Config(), 'reader', did, '2026-11-08', allow_model=False)
+    assert not store.list('direction_weekly_run')
+
+
+def test_weekly_rechecks_settings_after_progress_callback_before_publishing(daily):
+    store, did = daily
+
+    def pause(event):
+        if event['phase'] == 'publish':
+            direction = store.get('direction_run', '2026-11-08')
+            save_direction(store, {'direction_id': did, 'user_id': 'reader', 'title': '新主题',
+                                   'expected_version': direction['direction_version'], 'enabled': False})
+
+    report = run_direction_weekly(Config(), 'reader', did, '2026-11-08', allow_model=False, progress=pause)
+    assert report['status'] == 'cancelled' and report['error_type'] == 'DirectionChanged'
+    assert not store.list('direction_weekly') and not list(store.root.rglob('directionweekly-*.md'))
+
+
+@pytest.mark.parametrize(('finish', 'expected', 'calls'), [
+    ('length', 'partial', 2), ('invalid', 'failed', 1), ('busy', 'failed', 1)])
+def test_weekly_retries_only_a_truncated_response_and_never_redispatches_on_read(
+        daily, monkeypatch, finish, expected, calls):
+    import httpx
+    from model_samples import replay_client
+
+    from neuroei import direction_weekly
+
+    store, did = daily
+    for run in store.list('direction_run'):
+        store.put('direction_run', run['run_id'], {**run, 'synthesis': {}})
+    seen = []
+
+    def respond(system, payload):
+        assert 'read#claim-0' in payload['claims']
+        seen.append(payload)
+        if finish == 'busy':
+            return httpx.Response(429, text='internal-detail')
+        if finish == 'invalid':
+            return {'insights': [{'claim_refs': ['foreign']}], 'evidence_gaps': []}
+        if len(seen) == 1:
+            return httpx.Response(200, json={'choices': [{'finish_reason': 'length', 'message': {'content': '{'}}]})
+        return {'insights': [], 'evidence_gaps': ['缺少跨场景测试。']}
+
+    monkeypatch.setattr(direction_weekly, 'DirectionWeeklyClient',
+                        lambda config, *_: replay_client(store, respond, calls=config.max_calls_per_run))
+    args = Config(), 'reader', did, '2026-11-08'
+    with pytest.raises(ValueError, match='reuse-only'):
+        run_direction_weekly(*args, allow_model=False)
+    report = run_direction_weekly(*args)
+    assert report['status'] == expected and report['llm_requests'] == calls
+    assert 'internal-detail' not in report['content']
+    if expected == 'failed':
+        assert report['period']['synthesis_failure'] and not report['synthesis']['insights']
+    else:
+        assert report['period']['compact_retry'] and '缺少跨场景测试' in report['content']
+    assert run_direction_weekly(*args, allow_model=False) == {**report, 'reused': True}
+    assert len(seen) == calls

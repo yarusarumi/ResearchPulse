@@ -34,7 +34,7 @@ from .run_diagnostics import analysis_assurance
 from .sources import Sources, deduplicate
 from .store import Store
 from .synthesis import render_synthesis, synthesize
-from .workflow import latest_papers
+from .workflow import cached_analysis_usable, latest_papers
 
 ZONE = ZoneInfo('Asia/Shanghai')
 
@@ -91,24 +91,6 @@ def keep_renderable_entries(context, day, run_id, entries):
     return kept
 
 
-def cached_analysis_usable(analysis, paper, context):
-    """A cached reading may be stale after a direction/profile change; drop it instead of failing the report."""
-    if (analysis.get('paper_id'), analysis.get('paper_version'), analysis.get('profile_version')) != (
-            paper.paper_id, paper.version, context.version):
-        return False
-    questions = {f.id for f in context.facts if f.kind == 'question'}
-    evidence = {e.get('evidence_id') for e in analysis.get('evidence') or []}
-    for accepted in analysis.get('accepted_claims') or []:
-        claim = accepted.get('claim') or {}
-        if not set(claim.get('evidence_ids') or []) <= evidence:
-            return False
-        if not set(claim.get('question_ids') or []) <= questions:
-            return False
-        if accepted.get('parser_quality_flags'):
-            return False
-    return True
-
-
 def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id=None, read_limit=1,
                         run_id=None, progress=print, rerun_of=None):
     if not 0 <= read_limit <= MAX_READS_PER_RUN:
@@ -130,7 +112,7 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
         same = [r for r in prior_runs if (r['date'], r['direction_version']) == (day, direction['version'])
                 and r.get('search_policy_version') == SEARCH_POLICY_VERSION]
         if same:
-            prior = max(same, key=lambda r: r['started_at'])
+            prior = max(same, key=lambda r: datetime.fromisoformat(r['started_at']).timestamp())
             if project_context and prior.get('context_version') != context.version:
                 raise ValueError('Linked project profile changed since this daily run; inspect before paid rerun')
             if prior['status'] not in ('completed', 'partial'):
@@ -272,12 +254,13 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
                 if item['new_to_direction']:
                     record['new_papers'].append({'paper_id': paper.paper_id, 'version': paper.version})
                 cached = [a for a in store.list('direction_analysis')
-                          if (a['paper_id'], a['paper_version'], a['profile_version'], a.get('direction_id')) ==
+                          if (a.get('paper_id'), a.get('paper_version'), a.get('profile_version'), a.get('direction_id')) ==
                              (paper.paper_id, paper.version, context.version, did)
                           and a.get('retrieval', {}).get('strategy') in
                               {'bm25-section-coverage-v2', 'bm25-section-coverage-v3'}]
                 superseded = {a.get('supersedes_analysis_id') for a in cached}
-                cached = [a for a in cached if a['run_id'] not in superseded
+                cached = [a for a in cached if a.get('run_id') and a['run_id'] not in superseded
+                          and cached_analysis_usable(a, paper, context)
                           and (a.get('accepted_claims') or a.get('extraction_version') == EXTRACTION_VERSION)]
                 run_times = {r['run_id']: r['started_at'] for r in prior_runs}
                 analysis = max(cached, key=lambda a: (
@@ -309,8 +292,7 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
                     except Exception as exc:  # noqa: BLE001 - preserve a draft with explicit reading gaps
                         item.update(status='unavailable', error_type=type(exc).__name__,
                                     reading_skip_reason='reading_error')
-                        record.setdefault('reading_errors', {})[paper.paper_id] = (
-                            type(exc).__name__ + ': ' + str(exc)[:160])
+                        record.setdefault('reading_errors', {})[paper.paper_id] = type(exc).__name__
                 elif analysis is None:
                     item['reading_skip_reason'] = ('read_limit' if attempted >= read_limit else 'model_budget')
                 if analysis:
@@ -389,6 +371,7 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
                 content += render_media_digest(social)
             if media_links:
                 content += render_media_links(media_links)
+            current()
             folder = store.root / 'directions' / did
             folder.mkdir(parents=True, exist_ok=True)
             target = folder / (record['run_id'] + '.md')

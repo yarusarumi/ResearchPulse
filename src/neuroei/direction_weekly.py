@@ -15,6 +15,7 @@ from .models import PaperRecord, now
 from .run_diagnostics import describe_run
 from .store import Store
 from .synthesis import render_synthesis, synthesize
+from .workflow import cached_analysis_usable
 
 ZONE = ZoneInfo('Asia/Shanghai')
 STRATEGY = 'direction-weekly-v2'
@@ -299,6 +300,8 @@ def _resolve_entry(store, run, analysis_id, recommended, did, context):
         raise ValueError('A selected daily report references a missing analysis; weekly report not generated') \
             from None
     paper_id, paper_version = analysis.get('paper_id'), analysis.get('paper_version')
+    if analysis.get('run_id') != analysis_id:
+        raise ValueError('Direction analysis identity does not match the daily report')
     if not paper_id or not paper_version:
         raise ValueError('Direction analysis lacks a paper identity; exact version cannot be resolved')
     if analysis.get('profile_version') != context.version:
@@ -318,9 +321,12 @@ def _resolve_entry(store, run, analysis_id, recommended, did, context):
              if item.get('paper_id') == paper_id and item.get('version') == paper_version]
     if not match:
         raise ValueError('Paper pool does not contain the analysed paper version; no version substitution')
+    paper = PaperRecord.model_validate(match[0])
+    if not cached_analysis_usable(analysis, paper, context):
+        raise ValueError('Direction analysis contains stale or unbound evidence')
     source_run_id = str(analysis.get('run_id') or '').split(':', 1)[0]
     source_run = optional(store, 'direction_run', source_run_id) if source_run_id else None
-    return {'paper': PaperRecord.model_validate(match[0]), 'analysis': analysis, 'run_id': run['run_id'],
+    return {'paper': paper, 'analysis': analysis, 'run_id': run['run_id'],
             'date': run['date'], 'started': _moment(run), 'reading_reused': True,
             'analysis_date': (source_run or {}).get('date')}
 
@@ -549,9 +555,6 @@ def _run_locked(store, config, user, direction, since, until, window, progress, 
     if not entries:
         raise ValueError('No completed paper analyses in the eligible daily reports; '
                          'weekly report not generated')
-    reusable = _reusable_judgments(selected, entries)
-    if not reusable and not allow_model:
-        raise ValueError('No matching saved judgments for reuse-only weekly report; no model call made')
     analysis_ids = [entry['analysis']['run_id'] for entry in entries]
     identity = {'strategy': STRATEGY, 'user_id': user, 'direction_id': did,
                 'direction_version': version, 'context_version': context.version,
@@ -562,6 +565,9 @@ def _run_locked(store, config, user, direction, since, until, window, progress, 
     existing = optional(store, 'direction_weekly', report_id)
     if existing:
         return {**existing, 'reused': True}
+    reusable = _reusable_judgments(selected, entries)
+    if not reusable and not allow_model:
+        raise ValueError('No matching saved judgments for reuse-only weekly report; no model call made')
     target = store.root / 'directions' / did / (report_id + '.md')
     if target.exists():
         raise ValueError('Weekly markdown exists without a stored direction_weekly report; '
@@ -684,6 +690,7 @@ def _run_locked(store, config, user, direction, since, until, window, progress, 
                         + (project_context['source_date'] or '未知')
                         + '。历史实验记录不代表当前状态；只合并同一档案版本的日报证据。\n')
         save(phase='publish')
+        current()
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open('x', encoding='utf-8') as stream:
             stream.write(content)

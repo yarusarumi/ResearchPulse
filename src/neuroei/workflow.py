@@ -78,9 +78,32 @@ def latest_papers(pool):
     return [row[1] for row in latest.values()]
 
 
+def cached_analysis_usable(analysis, paper, context):
+    """Reject stale evidence and question links before using a saved reading."""
+    if (analysis.get('paper_id'), analysis.get('paper_version'), analysis.get('profile_version')) != (
+            paper.paper_id, paper.version, context.version):
+        return False
+    questions = {f.id for f in context.facts if f.kind == 'question'}
+    records = analysis.get('evidence') or []
+    evidence = {e['evidence_id'] for e in records if e.get('evidence_id')
+                and e.get('paper_id', paper.paper_id) == paper.paper_id
+                and e.get('paper_version', paper.version) == paper.version}
+    if len(evidence) != len(records):
+        return False
+    for accepted in analysis.get('accepted_claims') or []:
+        claim = accepted.get('claim') or {}
+        if not claim.get('evidence_ids') or not set(claim['evidence_ids']) <= evidence:
+            return False
+        if not set(claim.get('question_ids') or []) <= questions:
+            return False
+        if accepted.get('parser_quality_flags'):
+            return False
+    return True
+
+
 def cached_analysis(store, profile, paper):
-    candidates=[a for a in store.list('analysis') if (a.get('paper_id'),a.get('paper_version'),a.get('profile_version'))==
-        (paper.paper_id,paper.version,profile.version) and a.get('verification_method')==CACHED_ANALYSIS_METHOD]
+    candidates=[a for a in store.list('analysis') if a.get('verification_method')==CACHED_ANALYSIS_METHOD
+                and cached_analysis_usable(a, paper, profile)]
     # Preserve implementation-review exclusions when a reviewed derivative is available.
     return max(candidates,key=lambda a:('implementation_review_exclusions' in a,a['run_id'])) if candidates else None
 
@@ -114,7 +137,7 @@ def _frozen_analysis(store, profile, paper, planned):
         raise ValueError('Frozen reading-plan analysis is missing; inspection required') from None
     expected={'paper_id':paper.paper_id,'paper_version':paper.version,'profile_version':profile.version,
               'verification_method':CACHED_ANALYSIS_METHOD,'run_id':planned.get('analysis_id')}
-    if any(analysis.get(key)!=value for key,value in expected.items()):
+    if any(analysis.get(key)!=value for key,value in expected.items()) or not cached_analysis_usable(analysis, paper, profile):
         raise ValueError('Frozen reading-plan analysis identity mismatch; inspection required')
     return analysis
 
@@ -294,6 +317,9 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
         for planned in planned_items:
             if planned['paper_id'] not in lookup:
                 raise ValueError('Reading plan paper is missing from the frozen pool; inspection required')
+            if allocation and (planned.get('kind') not in ('cached_analysis', 'new_read')
+                               or planned.get('version') != lookup[planned['paper_id']].version):
+                raise ValueError('Reading plan kind or version mismatch; inspection required')
             frozen=None
             if planned.get('kind')=='cached_analysis':
                 frozen=_frozen_analysis(store,profile,lookup[planned['paper_id']],planned)
@@ -312,8 +338,6 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
                 record.update(status='awaiting_remote_read',phase='read')
                 return record
             paper=lookup[planned['paper_id']]
-            if planned.get('version') not in (None,paper.version):
-                raise ValueError('Reading plan paper version changed; inspection required')
             record['current_paper']=paper.paper_id
             save()
             if item is None:
