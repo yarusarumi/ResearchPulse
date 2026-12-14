@@ -19,7 +19,6 @@ from .sources import (
     paper_title_text,
 )
 
-NS = {'a': 'http://www.w3.org/2005/Atom', 'o': 'http://a9.com/-/spec/opensearch/1.1/'}
 PROVIDER_ERRORS = (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, ET.ParseError)
 INDEX_HOSTS = {'api.crossref.org', 'api.openalex.org', 'www.ebi.ac.uk'}
 
@@ -321,27 +320,6 @@ class DiscoverySources(Sources):
         content = self.get('https://export.arxiv.org/api/query', params=params).content
         return self.parse_arxiv(content)
 
-    def parse_arxiv(self, content):
-        root = ET.fromstring(content)
-        ns = {**NS, 'x': 'http://arxiv.org/schemas/atom'}
-        papers = []
-        for entry in root.findall('a:entry', ns):
-            url = entry.findtext('a:id', '', ns)
-            if '/abs/' not in url:
-                raise ValueError('arXiv error entry')
-            raw = url.split('/abs/')[-1]
-            match = re.fullmatch(r'(.+)v(\d+)', raw)
-            pid, version = (match[1], 'v'+match[2]) if match else (raw, 'unversioned')
-            papers.append(PaperRecord(paper_id='arxiv:'+pid, version=version,
-                title=' '.join(entry.findtext('a:title', '', ns).split()),
-                abstract=' '.join(entry.findtext('a:summary', '', ns).split()),
-                authors=[a.findtext('a:name', '', ns) for a in entry.findall('a:author', ns)],
-                doi=normalize_doi(entry.findtext('x:doi', None, ns)),
-                published=entry.findtext('a:published', '', ns),
-                updated=entry.findtext('a:updated', None, ns), sources=['arxiv'], url=url,
-                is_preprint=True))
-        return papers, int(root.findtext('o:totalResults', str(len(papers)), ns))
-
     def arxiv(self, query, since, until):
         if re.search(r'\b(?:all|ti|abs|au|cat):', query):
             expressions = [query]
@@ -388,13 +366,14 @@ class DiscoverySources(Sources):
 
     def resolve(self, kind, value):
         if kind == 'arxiv':
-            value = re.sub(r'v\d+$', '', value)
-            if not re.fullmatch(r'(?:\d{4}\.\d{4,5}|[a-z-]+/\d{7})', value):
+            match = re.fullmatch(r'(\d{4}\.\d{4,5}|[a-z-]+/\d{7})(v[1-9]\d*)?', value)
+            if not match:
                 raise ValueError('Invalid arXiv identifier')
             content = self.get('https://export.arxiv.org/api/query',
                                params={'id_list': value, 'max_results': 1}).content
             papers, _ = self.parse_arxiv(content)
-            return papers
+            return [paper for paper in papers if paper.paper_id == 'arxiv:'+match[1]
+                    and (not match[2] or paper.version == match[2])]
         if kind != 'doi':
             raise ValueError('Only declared DOI/arXiv identifiers are resolvable')
         doi = normalize_doi(value)
@@ -412,7 +391,6 @@ class DiscoverySources(Sources):
     @staticmethod
     def crossref_item(item):
         from .journals import clean
-        from .models import PaperRecord
         preprint = item.get('type') == 'posted-content' and item.get('subtype') == 'preprint'
         venue = ' '.join(item.get('container-title', []))
         if preprint:

@@ -95,7 +95,7 @@ def paper_page_url(url):
 
 
 def _publisher_scope(url, site):
-    if site not in PUBLISHER_HOSTS:
+    if not site:
         return True
     parsed = urlsplit(url)
     host = site.removeprefix('www.')
@@ -113,8 +113,9 @@ class DeepSeekWeb:
                  max_usd=.02, transport=None, recall_variant=False, site='', audit_callback=None, source_scoped=False):
         if not api_key or not enabled:
             raise ValueError('Explicit enabled=True and API key required for paid web tools')
-        if (not 0 <= search_limit <= MAX_WEB_SEARCHES or not 0 <= fetch_limit <= MAX_WEB_FETCHES
-                or not math.isfinite(max_usd) or max_usd <= 0):
+        if (type(search_limit) is not int or not 0 <= search_limit <= MAX_WEB_SEARCHES
+                or type(fetch_limit) is not int or not 0 <= fetch_limit <= MAX_WEB_FETCHES
+                or type(max_usd) not in (float, int) or not math.isfinite(max_usd) or max_usd <= 0):
             raise ValueError('Explicit bounded web-tool limits required')
         self.limits = {'search': search_limit, 'fetch': fetch_limit}
         self.used = {'search': 0, 'fetch': 0}
@@ -125,7 +126,7 @@ class DeepSeekWeb:
             raise ValueError('Only explicit supported site restrictions may be configured')
         self.recall_variant, self.site = recall_variant, site
         self.source_scoped = source_scoped
-        self.policy = {'provider': 'deepseek-web-v5-canonical-publisher-links', 'limits': self.limits, 'max_usd': max_usd,
+        self.policy = {'provider': 'deepseek-web-v6-scoped-originals', 'limits': self.limits, 'max_usd': max_usd,
                        'unit_reservation_usd': UNIT_USD, 'response_byte_limit': 2_000_000,
                        'source_scoped': source_scoped, 'site_mapping_policy': 'official-single-site-v1',
                        'query_policy': 'recall-variant-v1' if recall_variant else 'literal-v1', 'site': site}
@@ -197,7 +198,7 @@ class DeepSeekWeb:
                 self.audit_callback({**copy.deepcopy(entry), 'phase': 'after'})
 
     def search(self, query, *, count=10):
-        if not isinstance(query, str) or not query.strip() or len(query) > 128 or not 1 <= count <= 50:
+        if not isinstance(query, str) or not query.strip() or len(query) > 128 or type(count) is not int or not 1 <= count <= 50:
             raise ValueError('Search query/count outside official API bounds')
         return self._call('search', {'query': query, 'count': count, 'need_content': False})
 
@@ -223,7 +224,7 @@ class DeepSeekWeb:
         return self._call('fetch', {'url': url})
 
     def collect(self, query, *, max_fetches=2, site=None):
-        if not 0 <= max_fetches <= 5:
+        if type(max_fetches) is not int or not 0 <= max_fetches <= 5:
             raise ValueError('max_fetches=0..5 required')
         effective_site = self.site if site is None else site
         if effective_site and effective_site not in SEARCH_SITES:
@@ -244,6 +245,9 @@ class DeepSeekWeb:
                   'original_query': query, 'site': site,
                   'status': 'failed', 'leads': [], 'documents': [], 'warnings': [], 'fetch_limit_truncated': False,
                   'original_abstracts_verified': False, 'publication_dates_verified': False}
+        if self.should_stop and self.should_stop():
+            result['warnings'].append('canceled_by_user')
+            return result
         try:
             from .discovery_queries import recall_variant
             plan = recall_variant(query) if self.recall_variant else None
@@ -312,8 +316,15 @@ def original_page_record(document):
     if not paper_page_url(url) or document.get('status') != 'completed' or not content.strip() or not title:
         return None
     arxiv = re.search(r'^https://(?:export\.)?arxiv\.org/(?:abs|html)/(\d{4}\.\d{4,5})(v\d+)?(?:[/?#]|$)', url)
-    if arxiv:
-        title = re.sub(r'^\[\d{4}\.\d{4,5}(?:v\d+)?\]\s*', '', title)
+    # Cited papers can have their own DOI, dates and abstracts.
+    content = re.split(r'^(?:#{1,6}\s+)?(?:References|Bibliography)\s*:?\s*$', content,
+                       maxsplit=1, flags=re.IGNORECASE | re.MULTILINE)[0]
+    if arxiv and (label := re.match(r'^\[(\d{4}\.\d{4,5})(v\d+)?\]\s*', title)):
+        if label[1] != arxiv[1] or (arxiv[2] and label[2] and label[2] != arxiv[2]):
+            return None
+        title = title[label.end():]
+        if not title:
+            return None
     version = arxiv[2] if arxiv and arxiv[2] else None
     if arxiv and not version:
         header_version = re.search(r'\barXiv:\s*'+re.escape(arxiv[1])+r'(v\d+)\b', content[:4000])
@@ -326,8 +337,7 @@ def original_page_record(document):
                                   content, re.DOTALL)
         if arxiv_abstract:
             abstract = arxiv_abstract[1].strip()
-    metadata = content.split('\n## References')[0]
-    doi_match = re.search(r'\bDOI:\s*(?:https://doi\.org/)?(10\.\d{4,9}/[^\s)\]]+)', metadata, re.IGNORECASE)
+    doi_match = re.search(r'\bDOI:\s*(?:https://doi\.org/)?(10\.\d{4,9}/[^\s)\]]+)', content, re.IGNORECASE)
     doi = normalize_doi(doi_match[1]) if doi_match else None
     if urlsplit(url).hostname in PUBLISHER_HOSTS:
         # Provider title/summary alone cannot establish original-page identity.
@@ -357,10 +367,10 @@ def original_page_record(document):
         return ''
 
     published, updated = '', None
-    date_match = re.search(r'\b(?:Submitted on|Date of Publication:)\s*(\d{1,2}[ -][A-Za-z]+[ ,\-]+\d{4})', metadata)
+    date_match = re.search(r'\b(?:Submitted on|Date of Publication:)\s*(\d{1,2}[ -][A-Za-z]+[ ,\-]+\d{4})', content)
     if date_match:
         published = day(date_match[1])
-    revised = re.search(r'\blast revised\s+(\d{1,2}[ -][A-Za-z]+[ ,\-]+\d{4})', metadata, re.IGNORECASE)
+    revised = re.search(r'\blast revised\s+(\d{1,2}[ -][A-Za-z]+[ ,\-]+\d{4})', content, re.IGNORECASE)
     if revised:
         updated = day(revised[1]) or None
     elif version == 'v1':
@@ -382,6 +392,8 @@ def fallback_after_failure(source_result, web, *, max_fetches=2, partial_failure
                 'arxiv.org' if source in ('arxiv', 'crossref') else
                 {'journal:Nature': 'www.nature.com', 'journal:Science Robotics': 'www.science.org',
                  'journal:Cell': 'www.cell.com', 'publisher:MDPI': 'www.mdpi.com'}.get(source))
+        if not site:
+            return {'schema_version': '1', 'status': 'skipped', 'reason': 'no_verified_search_site'}
         result = web.collect(source_result.query, max_fetches=max_fetches, site=site)
     else:
         result = web.collect(source_result.query, max_fetches=max_fetches)

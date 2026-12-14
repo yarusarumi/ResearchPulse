@@ -221,6 +221,19 @@ def normalize_doi(value: str | None) -> str | None:
     return re.sub(r"^(?:https?://(?:dx\.)?doi\.org/|doi:\s*)", "", value.strip(), flags=re.IGNORECASE).lower()
 
 
+def first_crossref_day(item):
+    """A later print date must not turn an old online article into a new paper."""
+    days = []
+    for key in ('published', 'published-online', 'published-print'):
+        for parts in (item.get(key) or {}).get('date-parts', []):
+            try:
+                if len(parts) == 3:
+                    days.append(date(*parts).isoformat())
+            except (TypeError, ValueError, OverflowError):
+                continue
+    return min(days, default='')
+
+
 def deduplicate(papers: list[PaperRecord]) -> list[PaperRecord]:
     # Keep versions separate. Same title alone is never a merge key.
     result: dict[tuple[str, str], PaperRecord] = {}
@@ -309,23 +322,13 @@ class Sources:
             for item in items:
                 doi = normalize_doi(item.get('DOI'))
                 title = clean(paper_title_text(' '.join(item.get('title', []))))
-                # A month/year is insufficient evidence that a paper belongs to this week.
-                dates = []
-                for field in ('published', 'published-online', 'published-print'):
-                    for parts in item.get(field, {}).get('date-parts', []):
-                        try:
-                            stamp = date(*parts).isoformat() if len(parts) == 3 else None
-                        except (ValueError, TypeError):
-                            stamp = None
-                        if stamp and since <= stamp <= until:
-                            dates.append(stamp)
-                if (item.get('type') != kind or not title or not dates or not doi
+                published = first_crossref_day(item)
+                if (item.get('type') != kind or not title or not since <= published <= until or not doi
                         or not re.fullmatch(r'10\.\d{4,9}/\S+', doi)):
                     incomplete = True
                     continue
                 abstract = clean(item.get('abstract', ''))
                 venue = clean(' '.join(item.get('container-title', [])))
-                published = min(dates)
                 revision = hashlib.blake2s(repr((doi, title, abstract, published)).encode(), digest_size=8).hexdigest()
                 papers.append(PaperRecord(paper_id='doi:'+doi, version='metadata-'+revision,
                     title=title, abstract=abstract, doi=doi, published=published,
@@ -337,15 +340,22 @@ class Sources:
 
     def _arxiv_papers(self, expression, since, until):
         q = f'({expression}) AND lastUpdatedDate:[{since.replace("-", "")}0000 TO {until.replace("-", "")}2359]'
-        root = ET.fromstring(self.get("https://export.arxiv.org/api/query", params={
+        response = self.get("https://export.arxiv.org/api/query", params={
             "search_query": q, "start": 0, "max_results": self.max_results,
-            "sortBy": "lastUpdatedDate", "sortOrder": "descending"}).content)
+            "sortBy": "lastUpdatedDate", "sortOrder": "descending"})
+        return self.parse_arxiv(response.content)
+
+    @staticmethod
+    def parse_arxiv(content):
+        root = ET.fromstring(content)
         ns = {"a": "http://www.w3.org/2005/Atom", "x": "http://arxiv.org/schemas/atom",
               "o": "http://a9.com/-/spec/opensearch/1.1/"}
+        if root.tag != "{http://www.w3.org/2005/Atom}feed":
+            raise ValueError("Expected an arXiv Atom feed")
         papers = []
         for entry in root.findall("a:entry", ns):
             url = entry.findtext("a:id", "", ns)
-            if "/abs/" not in url:
+            if not re.match(r"https?://(?:export\.)?arxiv\.org/abs/", url):
                 raise ValueError("arXiv returned an error entry")
             raw = url.split("/abs/")[-1]
             match = re.fullmatch(r"(.+)v(\d+)", raw)
@@ -439,20 +449,29 @@ class Sources:
         translation = search.get("querytranslation")
         if isinstance(translation, str) and not _translation_has_terms(translation):
             raise PubMedQueryIgnored("PubMed reduced the query to date constraints")
-        ids = search.get("idlist") or []
-        count = int(search.get("count") or len(ids))
+        ids = search.get("idlist")
+        count = int(str(search["count"]))
+        if (not isinstance(ids, list) or len(ids) > min(count, self.max_results) or (count and not ids)
+                or any(not isinstance(pid, str) or not pid.isdigit() for pid in ids)):
+            raise PubMedQueryRejected("Inconsistent PubMed search result")
         if not ids:
-            return [], count > 0
+            return [], False
         # Stay below NCBI's unauthenticated request rate, including the paired fetch.
         time.sleep(0.35)
         root = ET.fromstring(self.get(base + "efetch.fcgi", params={"db": "pubmed",
                                "id": ",".join(ids), "retmode": "xml"}).content)
         papers = []
+        remaining = set(ids)
         for item in root.findall("PubmedArticle"):
             citation = item.find("MedlineCitation")
+            if citation is None or (pmid := citation.findtext("PMID")) not in remaining:
+                continue
             article = citation.find("Article")
-            pmid = citation.findtext("PMID")
-            doi = next((n.text for n in item.findall(".//ArticleId") if n.get("IdType") == "doi"), None)
+            if article is None or article.find("ArticleTitle") is None:
+                continue
+            remaining.remove(pmid)
+            # ReferenceList also contains ArticleId elements for other papers.
+            doi = item.findtext("PubmedData/ArticleIdList/ArticleId[@IdType='doi']")
             day = article.find("Journal/JournalIssue/PubDate")
             published = " ".join(day.itertext()) if day is not None else "unknown"
             papers.append(PaperRecord(paper_id="pubmed:" + pmid, version="indexed",
@@ -479,11 +498,12 @@ class Sources:
     @staticmethod
     def _biorxiv_paper(item) -> PaperRecord:
         doi = normalize_doi(item["doi"])
-        return PaperRecord(paper_id="doi:" + doi, version="v" + item["version"],
+        version = "v" + str(item["version"])
+        return PaperRecord(paper_id="doi:" + doi, version=version,
             title=item["title"], abstract=item["abstract"],
-            authors=item["authors"].split(";"), doi=doi, published=item["date"],
+            authors=[a.strip() for a in item["authors"].split(";") if a.strip()], doi=doi, published=item["date"],
             updated=item["date"], sources=["biorxiv"],
-            url="https://www.biorxiv.org/content/" + doi + "v" + item["version"], is_preprint=True)
+            url="https://www.biorxiv.org/content/" + doi + version, is_preprint=True)
 
     def biorxiv(self, query, since, until):
         # bioRxiv does not expose general keyword search: filter fetched metadata locally.
@@ -496,6 +516,7 @@ class Sources:
         start, end = date.fromisoformat(since), date.fromisoformat(until)
         # Bound page count explicitly, preserving partial coverage when the date window is larger.
         papers, scanned, cursor, total = [], [], 0, 1
+        omitted = False
         max_pages = 4
         for _ in range(max_pages):
             page_key = (since, until, cursor)
@@ -503,6 +524,8 @@ class Sources:
             cached_page = data is not None
             if data is None:
                 data = self.get(f"https://api.biorxiv.org/details/biorxiv/{since}/{until}/{cursor}/json").json()
+            if not data.get("messages"):
+                raise ValueError("bioRxiv returned no page status")
             message = data["messages"][0]
             if message.get("status") not in ("ok", None):
                 raise ValueError("bioRxiv returned error status")
@@ -511,6 +534,12 @@ class Sources:
             if not isinstance(entries, list):
                 raise ValueError('bioRxiv collection is not a list')  # noqa: TRY004 - invalid remote payload
             for item in entries:
+                if (not isinstance(item, dict) or str(item.get('server', 'biorxiv')).casefold() != 'biorxiv'
+                        or not all(isinstance(item.get(k), str) for k in ('doi', 'title', 'authors', 'abstract'))
+                        or not re.fullmatch(r'10\.\d{4,9}/\S+', normalize_doi(item['doi']) or '')
+                        or not re.fullmatch(r'[1-9]\d*', str(item.get('version')))):
+                    omitted = True
+                    continue
                 # The version date is authoritative; dates embedded in old DOIs are not.
                 published = _biorxiv_date(item.get("date"))
                 if published is None or not start <= published <= end:
@@ -525,8 +554,8 @@ class Sources:
                 break
             if not cached_page:
                 time.sleep(0.35)
-        truncated = cursor < total or len(papers) > self.max_results
-        if not papers and truncated:
+        truncated = omitted or cursor < total or len(papers) > self.max_results
+        if not papers and cursor < total:
             # The page cap can hide matches: widen to the first two core terms and re-filter
             # the pages already fetched. This never relaxes the query when anything matched.
             wide_terms = _core_terms(query, 2)

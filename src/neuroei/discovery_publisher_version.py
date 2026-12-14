@@ -167,6 +167,7 @@ def verified_mdpi_pdf_url(paper):
     expected_pdf = article_url+'/pdf-vor'
     if (paper.paper_version != expected_version or source.get('paper_version') != expected_version
             or source.get('version') != expected_version or source.get('document_time') != utc
+            or source.get('updated_at') != utc
             or source.get('publisher_version_label') != 'Version of Record'
             or expected_version not in paper.versions or paper.fulltext_links != [expected_pdf]
             or source.get('fulltext_links') != [expected_pdf] or evidence.get('pdf_url') != expected_pdf):

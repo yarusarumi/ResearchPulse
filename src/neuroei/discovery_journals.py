@@ -12,11 +12,11 @@ import httpx
 
 from .discovery_contract import RecommendationRequest
 from .discovery_pubmed_exact import known_dois, recover_exact
-from .journals import clean
+from .journals import clean, feed_root
 from .models import PaperRecord, SourceResult
-from .sources import normalize_doi, paper_title_key, paper_title_text
+from .sources import _contains_term, _query_terms, normalize_doi, paper_title_key, paper_title_text
 
-JOURNAL_POLICY = 'official-journal-detail-v2'
+JOURNAL_POLICY = 'official-journal-detail-v3'
 JOURNALS = {
     'Nature': ('https://www.nature.com/nature.rss', 'www.nature.com'),
     'Science Robotics': ('https://www.science.org/action/showFeed?type=etoc&feed=rss&jc=scirobotics', 'www.science.org'),
@@ -73,7 +73,7 @@ class JournalPage(HTMLParser):
             self.meta.setdefault(key, []).append(attrs.get('content', ''))
         if tag in ('div', 'section', 'p'):
             self.depth += 1
-            marker = attrs.get('id', '')+' '+attrs.get('class', '')
+            marker = (attrs.get('id') or '')+' '+(attrs.get('class') or '')
             if self.capture is None and re.search(r'(?:^|[\s_-])abstract(?:$|[\s_-])', marker, re.IGNORECASE):
                 self.capture, self.parts = self.depth, []
         if tag == 'br' and self.capture is not None:
@@ -85,6 +85,8 @@ class JournalPage(HTMLParser):
 
     def handle_endtag(self, tag):
         if tag in ('div', 'section', 'p'):
+            if self.capture is not None:
+                self.parts.append(' ')
             if self.depth == self.capture:
                 self.abstracts.append(' '.join(''.join(self.parts).split()))
                 self.capture = None
@@ -195,17 +197,30 @@ def verify_journal_document(paper, html, url):
 
 
 def feed_leads(xml, name):
-    root, leads = ET.fromstring(xml), []
+    root, leads = feed_root(xml), []
     for node in root.iter():
         if node.tag.split('}')[-1] not in ('item', 'entry'):
             continue
         fields = {child.tag.split('}')[-1]: ''.join(child.itertext()).strip() for child in node}
-        url = journal_article_url(fields.get('link', ''), name)
+        links = (child.get('href') or (child.text or '').strip() for child in node
+                 if child.tag.split('}')[-1] == 'link' and child.get('rel', 'alternate') == 'alternate')
+        url = next((url for link in links if (url := journal_article_url(link, name))), None)
         if url:
+            doi = normalize_doi(fields.get('doi') or fields.get('identifier'))
+            if not doi or not doi.startswith('10.'):
+                lead = '10.1038/'+url.rsplit('/', 1)[-1] if name == 'Nature' else url
+                doi = next(iter(known_dois((lead,), name)), None)
             leads.append({'url': url, 'title': clean(paper_title_text(fields.get('title', ''))),
-                          'doi': normalize_doi(fields.get('doi', fields.get('identifier', '')).removeprefix('doi:')),
+                          'doi': doi,
                           'type': fields.get('type', fields.get('section', ''))})
     return list({lead['url']: lead for lead in leads}.values())
+
+
+def _title_score(title, doi, terms, dois):
+    if dois:
+        return float('inf') if doi in dois else 0  # Exact identifiers outrank keyword matches.
+    text = title.casefold()
+    return sum(_contains_term(text, term) for term in terms)
 
 
 def _source_error(url, exc):
@@ -224,6 +239,7 @@ def collect_journal(adapter, source, query, since, until):
     if not plan or name not in plan['feeds'] or query not in plan['queries']:
         result.error = 'JournalPlanNotConfigured'
         return result
+    patterns = {q: (set(_query_terms(q)), known_dois((q,), name)) for q in plan['queries']}
     cached = adapter._journal_cache.get(name)
     cache_hit = cached is not None
     if cached is None:
@@ -245,7 +261,7 @@ def collect_journal(adapter, source, query, since, until):
                 if lead['type'] and lead['type'].casefold() not in RESEARCH_TYPES:
                     cached['omitted'] += 1
                     continue
-                score = max((sum(t in lead['title'].casefold() for t in re.findall(r'[a-z0-9]+', q.casefold())) for q in plan['queries']), default=0)
+                score = max(_title_score(lead['title'], lead['doi'], *p) for p in patterns.values())
                 if score:
                     ranked.append((score, lead))
             ranked.sort(key=lambda row: (-row[0], row[1]['url']))
@@ -274,12 +290,9 @@ def collect_journal(adapter, source, query, since, until):
         'matched_titles': cached['matched'], 'details_verified': len(cached['papers']),
         'metadata_omitted': cached['omitted'], 'metadata_exclusions': cached['exclusions'],
         'scope': 'bounded_recent_feed_only', 'coverage_complete': False, 'cache_hit': cache_hit})
-    terms = re.findall(r'[a-z0-9]+', query.casefold())
-    result.papers = [p for p in cached['papers'] if any(t in p.title.casefold() for t in terms)]
+    result.papers = [p for p in cached['papers'] if _title_score(p.title, p.doi, *patterns[query])]
     if cached['pubmed']:
-        query_dois = set(known_dois((query,), name))
-        recovered = [p for p in cached['recovered'] if p.doi in query_dois
-                     or any(t in p.title.casefold() for t in terms)]
+        recovered = [p for p in cached['recovered'] if _title_score(p.title, p.doi, *patterns[query])]
         adapter.journal_recovery = (recovered, cached['pubmed'], cache_hit)
     result.truncated = True  # finite recent feed never proves all publication coverage
     result.status = 'partial' if not cached['errors'] or result.papers else 'failed'

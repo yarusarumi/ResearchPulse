@@ -27,7 +27,7 @@ NON_RESEARCH = {'comment', 'editorial', 'letter', 'news', 'published erratum', '
 def known_dois(values, name):
     pattern = IDENTITY[name][2]
     return list(dict.fromkeys(doi for value in values for doi in re.findall(
-        r'(?<![a-z0-9])'+pattern+r'(?![a-z0-9.-])', value.casefold())))
+        r'(?<![a-z0-9])'+pattern+r'(?![a-z0-9-]|\.[a-z0-9])', value.casefold())))
 
 
 def _text(node):

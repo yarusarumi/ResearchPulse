@@ -9,7 +9,7 @@ from html import unescape
 import httpx
 
 from .models import PaperRecord, SourceResult
-from .sources import Sources, normalize_doi, paper_title_text
+from .sources import Sources, first_crossref_day, normalize_doi, paper_title_text
 
 # Reused official feed locations from the pinned PaperFlow journal source registry.
 FEEDS = {
@@ -55,21 +55,11 @@ def crossref_metadata(adapter, name, since, until, limit=30):
                 or (FALLBACK_ISSNS[name] not in item.get('ISSN', []) and name.casefold() not in journals)):
             omitted = True
             continue
-        # Online and print dates may differ; never invent a day from only a year/month.
-        days = []
-        for key in ('published', 'published-online', 'published-print'):
-            for parts in item.get(key, {}).get('date-parts', []):
-                try:
-                    day = date(*parts) if len(parts) == 3 else None
-                except (TypeError, ValueError):
-                    day = None
-                if day and since <= day.isoformat() <= until:
-                    days.append(day.isoformat())
-        if not days:
+        published = first_crossref_day(item)
+        if not since <= published <= until:
             omitted = True
             continue
         abstract = clean(item.get('abstract', ''))
-        published = min(days)
         authors = [clean(a.get('name') or ' '.join(filter(None, [a.get('given'), a.get('family')])) )
                    for a in item.get('author', [])]
         revision = hashlib.blake2s(repr((doi, title, abstract, published, authors)).encode(),
@@ -89,8 +79,15 @@ def parse_feed(content, name, since, until, limit=30):
     return papers, limited or bool(undated)
 
 
-def _feed_items(content, name, since, until, limit=30):
+def feed_root(content):
     root = ET.fromstring(content)
+    if root.tag.split('}')[-1] not in ('rss', 'RDF', 'feed'):
+        raise ValueError('Expected an RSS or Atom feed')
+    return root
+
+
+def _feed_items(content, name, since, until, limit=30):
+    root = feed_root(content)
     result, undated = [], 0
     since_day, until_day = date.fromisoformat(since), date.fromisoformat(until)
     for item in (node for node in root.iter() if node.tag.split('}')[-1] in ('item', 'entry')):
@@ -112,7 +109,7 @@ def _feed_items(content, name, since, until, limit=30):
         url = url.strip().replace('http://', 'https://', 1)
         if not title or not url.startswith('https://'):
             continue
-        stamp = text('date', 'pubDate', 'published', 'updated')
+        stamp = text('published', 'date', 'pubDate')
         try:
             day = datetime.fromisoformat(stamp).date()
         except ValueError:
