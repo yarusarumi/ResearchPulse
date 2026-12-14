@@ -15,7 +15,7 @@ MAX_PAGE_CHARS = 100_000
 MAX_PAGES = 40
 PDF_HEADER = b"%PDF-"
 PARSER_NAME = "pypdf"
-PARSER_VERSION = "pypdf-supplement-v1"
+PARSER_VERSION = "pypdf-supplement-v2"
 PARSER_LIBRARY_VERSION = "6.10.0"  # pinned by the supplements extra
 REPLACEMENT_CHAR = "\ufffd"
 REPLACEMENT_FLAG = "replacement_characters"
@@ -103,11 +103,12 @@ def parse_supplement_pdf(data: bytes, paper: PaperRecord, *, source_file: str,
         try:
             extracted = reader.pages[page_number - 1].extract_text()
         except Exception as exc:  # noqa: BLE001 - one damaged page must not hide the others
+            skipped_text_pages = True
             issues.append(f"page {page_number}: text extraction failed ({type(exc).__name__})")
             empty_or_image_pages.append(page_number)
             continue
         text = extracted.strip() if isinstance(extracted, str) else ""
-        if page_number == 1 and re.search(
+        if not evidence and re.search(
                 r"(?im)^\s*(?:transparent\s+)?peer[\s-]*review\s+file\s*$", text[:1000]):
             document_role = "peer_review"
         if not text:

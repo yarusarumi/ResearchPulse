@@ -13,21 +13,22 @@ def acquire_supplement_text(payload, artifact_root, *, max_files=3, max_pages=40
     if type(max_pages) is not int or not 1 <= max_pages <= 40:
         raise ValueError("Supplement page limit must be an integer from 1 to 40")
     from .pmc_supplements import _preflight, fetch_supplement_archive
-    from .supplement_pdf import parse_supplement_pdf
+    from .supplement_pdf import PARSER_VERSION, parse_supplement_pdf
 
     # Cache reuse needs the same identity/URL/licence validation as a fresh request.
     paper, provenance, _ = _preflight(payload)
     if not isinstance(provenance.get("source_revision"), str) or not provenance["source_revision"]:
         raise ValueError("Supplement snapshot requires the original XML source revision")
     identity = (paper.paper_id, paper.version, provenance["pmcid"], provenance["source_revision"])
-    snapshot = hashlib.blake2s(json.dumps([*identity, max_files, max_pages]).encode(), digest_size=12).hexdigest()
+    snapshot = hashlib.blake2s(json.dumps([*identity, max_files, max_pages, PARSER_VERSION]).encode(), digest_size=12).hexdigest()
     folder = Path(artifact_root) / ("supplement-" + snapshot)
     manifest = folder / "manifest.json"
     if manifest.exists():
         saved = json.loads(manifest.read_text(encoding="utf-8"))
         if tuple(saved.get(key) for key in ("paper_id", "paper_version", "pmcid", "source_revision")) != identity:
             raise ValueError("Supplement snapshot identity changed; inspect the existing artifact")
-        if not all(Path(item["file"]).is_file() for item in saved["files"] if item.get("file")):
+        if (not Path(saved["archive_file"]).is_file()
+                or not all(Path(item["file"]).is_file() for item in saved["files"] if item.get("file"))):
             raise ValueError("Supplement snapshot is missing an original file")
         return {**saved, "reused_existing_snapshot": True}
     if folder.exists():
@@ -51,8 +52,10 @@ def acquire_supplement_text(payload, artifact_root, *, max_files=3, max_pages=40
                                "ZIP acquisition and PDF text extraction do not verify images, tables, equations or scientific claims",
                                "The XML reference manifest may be capped; unlisted archive members are not automatically analysed"]}
     attempted = 0
-    declared_roles = {unquote(urlsplit(item.get("reference", "")).path.rsplit("/", 1)[-1]): item.get("role")
-                      for item in payload.get("supplementary_materials", []) if isinstance(item, dict)}
+    # Any peer-review declaration takes precedence over a later, generic list of files.
+    peer_reviews = {unquote(urlsplit(item.get("reference", "")).path.rsplit("/", 1)[-1])
+                    for item in payload.get("supplementary_materials", [])
+                    if isinstance(item, dict) and item.get("role") == "peer_review"}
     with zipfile.ZipFile(io.BytesIO(archive["archive_bytes"])) as zipped:
         for index, entry in enumerate(sorted(archive["files"], key=lambda item: item["name"]), 1):
             item = dict(entry)
@@ -60,7 +63,7 @@ def acquire_supplement_text(payload, artifact_root, *, max_files=3, max_pages=40
             if not entry["declared_in_xml"]:
                 item["status"] = "not_parsed_undeclared"
                 continue
-            if declared_roles.get(entry["name"].rsplit("/", 1)[-1]) == "peer_review":
+            if entry["name"].rsplit("/", 1)[-1] in peer_reviews:
                 item.update(status="excluded_peer_review", document_role="peer_review")
                 continue
             if entry["kind"] != "pdf":
@@ -72,7 +75,11 @@ def acquire_supplement_text(payload, artifact_root, *, max_files=3, max_pages=40
             attempted += 1
             # Generated local names avoid interpreting any archive path as a filesystem path.
             target = folder / f"attachment-{index:03}.pdf"
-            data = zipped.read(entry["name"])
+            try:
+                data = zipped.read(entry["name"])
+            except zipfile.BadZipFile as exc:
+                item.update(status="parse_failed", error_type=type(exc).__name__)
+                continue
             with target.open("xb") as stream:
                 stream.write(data)
             item["file"] = str(target)

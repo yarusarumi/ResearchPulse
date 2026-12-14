@@ -1,7 +1,8 @@
 """Optional reader adapters. Heavy imports remain inside explicitly invoked server functions."""
-from importlib.metadata import version
-import json
 import hashlib
+import json
+import re
+from importlib.metadata import version
 from pathlib import Path
 
 from .models import EvidenceRecord
@@ -46,7 +47,11 @@ def docling_evidence(path: str | Path, paper_id: str, paper_version: str, *, mod
     evidence, media_status, tables = [], [], []
     for page_key, content in parsed.content.items():
         # Official reader keys are physical 1-based PDF pages, not model-generated page guesses.
+        if not re.fullmatch(r"[1-9][0-9]*", str(page_key)):
+            raise ValueError("Expected a physical Docling page number")
         page = int(page_key)
+        if page_range and not page_range[0] <= page <= page_range[1]:
+            raise ValueError("Docling page outside requested range")
         text, media = content if isinstance(content, (tuple, list)) else (content, [])
         if text.strip():
             evidence.append(EvidenceRecord(evidence_id=f"{paper_id}:{paper_version}:page:{page}",
@@ -65,6 +70,8 @@ def docling_evidence(path: str | Path, paper_id: str, paper_version: str, *, mod
                                      "status": "image_not_semantically_verified"})
     if not evidence:
         raise ValueError("Docling returned no located text evidence")
+    if len({e.evidence_id for e in evidence}) != len(evidence):
+        raise ValueError("Duplicate Docling evidence locator")
     return {"evidence": [e.model_dump() for e in evidence], "media_status": media_status, "table_quality": tables,
             "file": str(target), "parser": version("paper-qa-docling"),
             "ocr": False, "requested_page_range": page_range, "model_artifacts_path": options.get("artifacts_path"),
@@ -115,13 +122,14 @@ class PaperFlowFlashProvider:
 
 def paperqa_settings(model_path: str, *, model_artifacts_path=None):
     """Explicit configuration for every known PQA model field; runtime audit still required."""
-    from paperqa import Settings
-
     # A local OpenAI-compatible bridge can route every PQA request through FlashClient.
     # This function requires an explicitly started audit bridge, no direct supplier fallback.
     import os
-    bridge = os.environ.get("NEUROEI_PQA_BRIDGE_URL")
-    if not bridge or not bridge.startswith("http://127.0.0.1:"):
+
+    from paperqa import Settings
+    bridge = os.environ.get("NEUROEI_PQA_BRIDGE_URL", "")
+    match = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})/v1", bridge)
+    if not match or int(match[1]) > 65535 or not os.environ.get("NEUROEI_PQA_BRIDGE_KEY"):
         raise ValueError("PaperQA requires an active local audited Flash bridge")
     route = {"model_list": [{"model_name": "openai/deepseek-flash", "litellm_params": {
         "model": "openai/deepseek-flash", "api_base": bridge, "api_key": os.environ["NEUROEI_PQA_BRIDGE_KEY"],

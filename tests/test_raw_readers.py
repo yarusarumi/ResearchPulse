@@ -1,4 +1,5 @@
 """Replay bounded downloads, PDF bytes and parser items below the reading adapters."""
+import json
 import re
 import sys
 from contextlib import closing
@@ -13,7 +14,7 @@ from recommendation_samples import request
 from test_deep_reading_replay import claim, paperqa, replay, review  # noqa: F401 - shared pytest fixture
 from test_readers_replay import supplement_zip
 
-from neuroei import feishu_image_ocr, html_reader, paper_analysis
+from neuroei import feishu_image_ocr, html_reader, paper_analysis, readers
 from neuroei.models import PaperRecord
 from neuroei.paper_analysis import parse_docling
 from neuroei.paperqa_reading import explicit_table_ids
@@ -226,3 +227,101 @@ def test_native_pdf_block_reaches_model_request_and_cached_citation(tmp_path, pd
         support, = cached['claims'][0]['supports']
         assert evidence['provenance'][0]['page_no'] == 2
         assert support == {'evidence_id': evidence['evidence_id'], 'quote': text}
+
+
+def test_docling_page_adapter_keeps_distinct_locators_and_table_quality(tmp_path, pdf, monkeypatch):
+    path = tmp_path / 'document.pdf'
+    path.write_bytes(pdf)
+    table = SimpleNamespace(info={'type': 'table'}, index=1, text='| Task | Score |')
+    chart = SimpleNamespace(info={'type': 'figure'}, index=2, text='unverified')
+    content = {'1': 'First page', 2: ('Second page', [table, chart])}
+
+    def parse(file, *, parse_media, page_range, custom_pipeline_options):
+        assert file == path.resolve() and parse_media and page_range == (1, 2)
+        assert not custom_pipeline_options['do_ocr']
+        assert custom_pipeline_options['artifacts_path'] == str(tmp_path.resolve())
+        return SimpleNamespace(content=content)
+
+    monkeypatch.setitem(sys.modules, 'paperqa_docling', SimpleNamespace(parse_pdf_to_pages=parse))
+    monkeypatch.setattr(readers, 'version', lambda name: 'fixture')
+
+    def read():
+        return readers.docling_evidence(path, PAPER.paper_id, PAPER.version, model_artifacts_path=tmp_path,
+                                         page_range=(1, 2))
+
+    result = read()
+    assert [e['page'] for e in result['evidence']] == [1, 2, 2]
+    assert result['evidence'][-1]['quality_flags'] == ['table_rows_missing']
+    assert result['media_status'][0]['status'] == 'image_not_semantically_verified'
+    assert len({e['evidence_id'] for e in result['evidence']}) == 3
+    content.clear()
+    with pytest.raises(ValueError, match='no located'):
+        read()
+
+
+@pytest.mark.parametrize('content', [
+    {True: 'invalid'}, {1.5: 'invalid'}, {3: 'outside'}, {1: 'A', '1': 'B'},
+    {1: ('text', [SimpleNamespace(info={'type': 'table'}, index=2, text='data')] * 2)},
+])
+def test_docling_refuses_ambiguous_or_out_of_range_citations(tmp_path, monkeypatch, content):
+    parser = SimpleNamespace(parse_pdf_to_pages=lambda *a, **kw: SimpleNamespace(content=content))
+    monkeypatch.setitem(sys.modules, 'paperqa_docling', parser)
+    monkeypatch.setattr(readers, 'version', lambda name: 'fixture')
+    with pytest.raises(ValueError):
+        readers.docling_evidence(tmp_path, PAPER.paper_id, PAPER.version, page_range=(1, 2))
+
+
+@pytest.mark.parametrize('url', ['', 'http://localhost:4567/v1', 'http://127.0.0.1:4567@other.invalid/v1',
+                                 'http://127.0.0.1:0/v1', 'http://127.0.0.1:4567/v1?other=1'])
+def test_paperqa_never_routes_private_papers_outside_the_local_bridge(tmp_path, monkeypatch, url):
+    monkeypatch.setitem(sys.modules, 'paperqa', SimpleNamespace(Settings=dict))
+    monkeypatch.setenv('NEUROEI_PQA_BRIDGE_URL', url)
+    monkeypatch.setenv('NEUROEI_PQA_BRIDGE_KEY', 'offline')
+    with pytest.raises(ValueError, match='bridge'):
+        readers.paperqa_settings(tmp_path)
+
+
+def test_paperqa_every_language_model_uses_the_same_audited_route_and_embeddings_are_local(tmp_path, monkeypatch):
+    bridge = 'http://127.0.0.1:4567/v1'
+    monkeypatch.setitem(sys.modules, 'paperqa', SimpleNamespace(Settings=dict))
+    monkeypatch.setenv('NEUROEI_PQA_BRIDGE_URL', bridge)
+    monkeypatch.setenv('NEUROEI_PQA_BRIDGE_KEY', 'offline')
+    cfg = readers.paperqa_settings(tmp_path, model_artifacts_path=tmp_path)
+    for route in (cfg['llm_config'], cfg['summary_llm_config'], cfg['agent']['agent_llm_config'],
+                  cfg['parsing']['enrichment_llm_config']):
+        params = route['model_list'][0]['litellm_params']
+        assert params['api_base'] == bridge and params['api_key'] == 'offline'
+        assert params['max_retries'] == route['router_kwargs']['num_retries'] == 0
+    model = SimpleNamespace(SentenceTransformer=lambda path, **kw: (path, kw))
+    monkeypatch.setitem(sys.modules, 'sentence_transformers', model)
+    path, options = readers.bge_cpu(tmp_path)
+    assert cfg['embedding'] == 'st-'+path and cfg['embedding_config']['device'] == 'cpu'
+    assert options == {'device': 'cpu', 'local_files_only': True, 'trust_remote_code': False}
+
+
+def test_paperflow_stream_and_single_generation_use_the_same_audited_request(monkeypatch):
+    monkeypatch.setitem(sys.modules, 'paperflow.providers.llm', SimpleNamespace(LLMResponse=SimpleNamespace))
+    calls = []
+
+    def complete(prompt, *, system, max_tokens):
+        calls.append((prompt, system, max_tokens))
+        return 'body'
+
+    client = readers.PaperFlowFlashProvider(SimpleNamespace(complete=complete))
+    assert list(client.stream_generate('question', system='role', max_tokens=7)) == ['body']
+    assert calls == [('question', 'role', 7)]
+    assert readers.pqa_chunk_key('pp.1-2', 'A') != readers.pqa_chunk_key('pp.1-2', 'B')
+    with pytest.raises(ValueError, match='mapping'):
+        readers.paperflow_profile(None, topic_weights={})
+
+
+def test_three_paper_protocol_success_is_separate_from_scientific_validation(tmp_path):
+    path = tmp_path / 'reader-compatibility' / 'reader-1' / 'result.json'
+    path.parent.mkdir(parents=True)
+    path.write_text('{', encoding='utf8')
+    assert readers.compatibility_status(tmp_path)['protocol'] == 'invalid_pilot_metadata'
+    pilot = {'run_id': 'reader-1', 'status': 'completed', 'papers': [{'status': 'completed'}] * 3,
+             'embedding': {'shape': [3, 1024], 'device': 'cpu'}}
+    path.write_text(json.dumps(pilot), encoding='utf8')
+    result = readers.compatibility_status(tmp_path)
+    assert result['protocol'] == 'three-paper-pilot-passed' and result['scientific_quality'] == 'not_accepted'

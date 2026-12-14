@@ -10,7 +10,7 @@ import httpx
 from pydantic import ValidationError
 
 from .models import PaperRecord
-from .pmc_reader import BASE
+from .pmc_reader import BASE, _read_complete
 from .sources import normalize_doi
 
 ARCHIVE_MAX_BYTES = 10_000_000
@@ -91,7 +91,7 @@ def _safe_name(name):
 
 
 def _member_metadata(info):
-    name = info.filename
+    name = info.orig_filename
     clean = _safe_name(name)
     if info.flag_bits & 0x1:
         raise ValueError("Encrypted ZIP members are not accepted")
@@ -119,7 +119,7 @@ def inspect_supplement_archive(data, expected_references):
             infos = archive.infolist()
             if len(infos) > MAX_MEMBERS:
                 raise ValueError("ZIP archive has more than 100 members")
-            seen, files, total = set(), [], 0
+            seen, matched, files, total = set(), set(), [], 0
             for info in infos:
                 clean, name, is_directory, expanded, compressed = _member_metadata(info)
                 key = clean.casefold()
@@ -132,6 +132,10 @@ def inspect_supplement_archive(data, expected_references):
                 if total > EXPANDED_MAX_BYTES:
                     raise ValueError("ZIP expanded size exceeds the 40 MB limit")
                 basename = name.rsplit("/", 1)[-1]
+                if basename in declared:
+                    if basename in matched:
+                        raise ValueError("Ambiguous declared ZIP member basename")
+                    matched.add(basename)
                 files.append({"name": name, "size": expanded, "compressed_size": compressed,
                               "kind": "pdf" if basename.casefold().endswith(".pdf") else "other",
                               "declared_in_xml": basename in declared,
@@ -169,14 +173,7 @@ def fetch_supplement_archive(payload, transport=None, *, max_bytes=ARCHIVE_MAX_B
             raise ValueError("Europe PMC supplementary redirect refused")
         if response.status_code == 404:
             return _unavailable()
-        response.raise_for_status()
-        chunks, size = [], 0
-        for chunk in response.iter_bytes():
-            size += len(chunk)
-            if size > max_bytes:
-                raise ValueError("Europe PMC supplementary archive exceeds max_bytes")
-            chunks.append(chunk)
-        data = b"".join(chunks)
+        data = _read_complete(response, max_bytes)
     if data[:4] not in _ZIP_MAGIC:
         raise ValueError("Europe PMC supplementary response is not a ZIP archive")
     files = inspect_supplement_archive(data, _xml_references(payload))

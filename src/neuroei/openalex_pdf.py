@@ -21,13 +21,14 @@ DNB_PDF = re.compile(r'https://d-nb\.info/(\d{8,12}[\dX])/34')
 
 
 def _title(title):
-    return ''.join(c for c in paper_title_key(title) if c.isalnum())
+    return ''.join(c for c in paper_title_key(title) if c.isalnum()) if isinstance(title, str) else ''
 
 
 def _read(client, url, *, media, **kwargs):
     with client.stream('GET', url, **kwargs) as response:
         response.raise_for_status()
-        if response.status_code != 200 or media not in response.headers.get('content-type', '').lower():
+        if (response.status_code != 200 or 'content-range' in response.headers
+                or media not in response.headers.get('content-type', '').lower()):
             raise ValueError('Public document metadata has an unexpected response type')
         data = bytearray()
         for chunk in response.iter_bytes():
@@ -46,15 +47,17 @@ def open_locations(client, paper):
     raw = _read(client, endpoint, media='application/json', headers=headers,
                 params={'select': 'doi,title,best_oa_location,locations'})
     record = json.loads(raw)
-    title = record.get('title')
-    if normalize_doi(record.get('doi')) != doi or not _title(title) or _title(title) != _title(paper['title']):
+    title = record.get('title') if isinstance(record, dict) else None
+    if (not _title(title) or _title(title) != _title(paper['title'])
+            or not isinstance(record.get('doi'), str) or normalize_doi(record['doi']) != doi):
         raise ValueError('Open access index does not identify the requested DOI and title')
 
     seen = set()
-    for loc in (record.get('best_oa_location'), *record.get('locations', [])):
-        if not loc or loc.get('is_oa') is not True or loc.get('version') not in PUBLIC_VERSIONS:
+    for loc in (record.get('best_oa_location'), *(record.get('locations') or [])):
+        if (not isinstance(loc, dict) or loc.get('is_oa') is not True
+                or loc.get('version') not in PUBLIC_VERSIONS or not isinstance(loc.get('pdf_url'), str)):
             continue
-        pdf = loc.get('pdf_url') or ''
+        pdf = loc['pdf_url']
         basis = {'indexed_doi': doi, 'indexed_title': title, 'version_kind': loc['version']}
         if match := ARXIV_PDF.fullmatch(pdf):
             base = 'https://arxiv.org/abs/'+match[1]
@@ -79,12 +82,18 @@ def open_locations(client, paper):
 def openaire_locations(client, paper):
     doi, title = paper['doi'], paper['title']
     raw = _read(client, OPENAIRE, media='application/json', params={'pid': doi})
-    for record in json.loads(raw).get('results', [])[:3]:
-        ids = record.get('originalIds', [])
+    payload = json.loads(raw)
+    results = payload.get('results') if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        raise ValueError('Invalid OpenAIRE results')  # noqa: TRY004 - malformed index response
+    for record in results[:3]:
+        if not isinstance(record, dict) or not isinstance(record.get('originalIds'), list):
+            continue
+        ids = [i for i in record['originalIds'] if isinstance(i, str)]
         if doi not in {normalize_doi(identifier) for identifier in ids} or _title(record.get('mainTitle')) != _title(title):
             continue
         for identifier in ids:
-            if match := re.fullmatch(r'oai:arxiv\.org:(\d{4}\.\d{4,5})', identifier, re.I):
+            if match := re.fullmatch(r'oai:arxiv\.org:(\d{4}\.\d{4,5})', identifier, re.IGNORECASE):
                 yield {'indexed_doi': doi, 'indexed_title': record['mainTitle'], 'repository': 'arxiv',
                        'version_kind': 'submittedVersion', 'index': 'OpenAIRE',
                        'landing_url': 'https://arxiv.org/abs/'+match[1], 'pdf_url': 'https://arxiv.org/pdf/'+match[1]}
@@ -103,7 +112,7 @@ def dnb_locations(client, paper):
     except ET.ParseError as exc:
         raise ValueError('DNB record could not be read') from exc
     for record in root.iter(MARC+'record'):
-        def field(tag, code):
+        def field(tag, code, record=record):
             return record.findall(f"{MARC}datafield[@tag='{tag}']/{MARC}subfield[@code='{code}']")
 
         title = next((node.text for node in field('245', 'a')), None)
@@ -138,7 +147,10 @@ def verify_landing(client, paper, proof):
                 or proof['landing_url'] not in (base, canonical)):
             raise ValueError('arXiv version could not be pinned')
         pdf_base = 'https://arxiv.org/pdf/'+match[1]
-        pinned = pdf_base+canonical.removeprefix(base)
+        version = canonical.removeprefix(base)
+        pinned = pdf_base+version
+        if not meta.get('citation_arxiv_id', set()) <= {match[1], match[1]+version}:
+            raise ValueError('Conflicting arXiv article identifier')
         if reported_pdf and reported_pdf not in ({pdf_base}, {pinned}):
             raise ValueError('Public PDF page points to a different file')
         proof = {**proof, 'landing_url': canonical, 'pdf_url': pinned}
@@ -162,17 +174,17 @@ def verified_open_pdf_url(paper):
             or _title(proof['landing_title']) != title or proof['landing_doi'] not in (doi, None)
             or url != proof['pdf_url']):
         return None
-    if proof['repository'] == 'arxiv' and (match := ARXIV_PDF.fullmatch(url)):
-        if (match[2] and proof['landing_url'] == 'https://arxiv.org/abs/'+match[1]+match[2]
-                and proof['version_kind'] in PUBLIC_VERSIONS[:2]):
-            return url
+    if (proof['repository'] == 'arxiv' and (match := ARXIV_PDF.fullmatch(url)) and match[2]
+            and proof['landing_url'] == 'https://arxiv.org/abs/'+match[1]+match[2]
+            and proof['version_kind'] in PUBLIC_VERSIONS[:2]):
+        return url
     if (proof['repository'] == 'springer' and re.fullmatch(r'10\.1007/[a-z0-9.-]+', doi)
             and proof['version_kind'] == 'publishedVersion' and proof['landing_doi'] == doi
             and proof['landing_url'] == 'https://link.springer.com/article/'+doi
             and url == 'https://link.springer.com/content/pdf/'+doi+'.pdf'):
         return url
-    if proof['repository'] == 'dnb' and (match := DNB_PDF.fullmatch(url)):
-        if (proof['version_kind'] == 'publishedVersion' and proof['landing_doi'] == doi
-                and proof['landing_url'] == 'https://d-nb.info/'+match[1]):
-            return url
+    if (proof['repository'] == 'dnb' and (match := DNB_PDF.fullmatch(url))
+            and proof['version_kind'] == 'publishedVersion' and proof['landing_doi'] == doi
+            and proof['landing_url'] == 'https://d-nb.info/'+match[1]):
+        return url
     return None

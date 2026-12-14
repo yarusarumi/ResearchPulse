@@ -11,7 +11,7 @@ from .sources import normalize_doi
 
 BASE = "https://www.ebi.ac.uk/europepmc/webservices/rest"
 MAX_BYTES = 5_000_000
-PARSER_VERSION = "europepmc-oa-jats-v1"
+PARSER_VERSION = "europepmc-oa-jats-v2"
 _SUPPLEMENT_LIMIT = 20
 _MATH_TAGS = {"math", "inline-formula", "disp-formula", "tex-math"}
 _EXCLUDED = {"fig", "caption", "table-wrap", "table", "supplementary-material", "ref-list", "back"}
@@ -59,24 +59,32 @@ def _identity(paper):
     return pmid, doi or field_doi
 
 
+def _read_complete(response, limit):
+    response.raise_for_status()
+    if response.status_code != 200 or "content-range" in response.headers:
+        raise ValueError("Europe PMC partial response refused")
+    data = bytearray()
+    for chunk in response.iter_bytes():
+        data.extend(chunk)
+        if len(data) > limit:
+            raise ValueError(f"Europe PMC response exceeds {limit} bytes")
+    length = response.headers.get("content-length")
+    if length and not response.headers.get("content-encoding") and int(length) != len(data):
+        raise ValueError("Europe PMC response length mismatch")
+    return bytes(data)
+
+
 def _bounded(client, url, params=None):
     with client.stream("GET", url, params=params) as response:
         if 300 <= response.status_code < 400 or response.is_redirect:
             raise ValueError("Europe PMC redirect refused")
-        response.raise_for_status()
-        chunks, size = [], 0
-        for chunk in response.iter_bytes():
-            size += len(chunk)
-            if size > MAX_BYTES:
-                raise ValueError("Europe PMC response exceeds 5 MB limit")
-            chunks.append(chunk)
-        return b"".join(chunks), response.headers.get("content-type", "")
+        return _read_complete(response, MAX_BYTES), response.headers.get("content-type", "")
 
 
 def _matches(records, pmid, doi):
     matches = []
     for record in records:
-        if not isinstance(record, dict):
+        if not isinstance(record, dict) or not isinstance(record.get("doi") or "", str):
             continue
         record_pmid = str(record.get("pmid") or "").strip()
         record_doi = normalize_doi(record.get("doi")) or ""
@@ -227,7 +235,7 @@ def _supplementary_materials(root):
             if href:
                 references.append(href)
         for reference in references:
-            key = (label, reference)
+            key = (label, reference, role)
             if key in seen:
                 continue
             if len(items) >= _SUPPLEMENT_LIMIT:
@@ -349,8 +357,8 @@ def fetch_pmc_xml(paper, transport=None):
         raise ValueError("Duplicate PMC block identities")
     section_context = {item["block_id"]: {"headings": item["headings"], "kind": "paragraph"}
                        for item in paragraphs}
-    revision = hashlib.blake2s("\n".join(item["text"] for item in paragraphs).encode("utf-8"),
-                               digest_size=16).hexdigest()
+    # Attachments, licence and section anchors can change while the body text is unchanged.
+    revision = hashlib.blake2s(xml_bytes, digest_size=16).hexdigest()
     provenance = {"service": "europepmc", "pmcid": pmcid,
                   "pmid": xml_pmid or pmid or record_pmid, "doi": xml_doi or doi or record_doi,
                   "license": {"text": license_text, "url": license_url, "type": license_type},
