@@ -304,10 +304,26 @@ def test_manual_range_must_be_exact_and_only_includes_selected_images(project, m
     payload = {'action': 'project_understanding', 'project_id': pid, 'analysis_mode': 'manual'}
     selection = {'source_id': 'feishu:journal', 'revision': 'r', 'line_start': 2, 'line_end': 2}
     for invalid in ({'line_start': True}, {'line_end': 2.5}, {'line_end': None},
-                    {'line_end': 4}, {'revision': 'old'}):
+                    {'line_end': 4}, {'revision': 'old'}, {'line_start': 0}, {'line_end': 402}, {'extra': 1}):
         with pytest.raises(ValueError):
             jobs.enqueue(store, owner, {**payload, 'manual_selection': {**selection, **invalid}})
-    frozen = jobs.enqueue(store, owner, {**payload, 'manual_selection': selection})['snapshot']
+    from neuroei.feishu_folders import FolderUnavailable
+
+    def unavailable(*a, **kw):
+        raise FolderUnavailable('preview expired')
+
+    task = {**payload, 'manual_selection': selection}
+    for method in ('manual_preview', 'manual_row'):
+        with monkeypatch.context() as context:
+            context.setattr('neuroei.feishu_folders.'+method, unavailable)
+            with pytest.raises(ValueError, match='preview expired'):
+                jobs.enqueue(store, owner, task)
+    with monkeypatch.context() as context:
+        context.setitem(preview, 'truncated', True)
+        with pytest.raises(ValueError):
+            jobs.enqueue(store, owner, task)
+    assert not store.list('recommendation_job')
+    frozen = jobs.enqueue(store, owner, task)['snapshot']
     assert frozen['manual_selection'] == {**selection, 'image_block_ids': ['2'], 'name': 'journal'}
 
 
@@ -698,3 +714,337 @@ def test_queue_orders_different_timezones_by_instant_then_claims_only_once(proje
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(claim, range(2)))
     assert len([r for r in results if r]) == 1 and calls == [earlier['job_id'], later['job_id']]
+
+
+@pytest.mark.parametrize('tamper', ['event_id', 'user_id', 'project_id', 'direction_id', 'discovery_user',
+                                     'discovery_request', 'unknown_question', 'foreign_evidence'])
+def test_recovery_must_recheck_saved_identity_and_evidence_before_claim(project, tamper):
+    store, owner, pid = project
+    event = two_papers(store, owner, pid)
+    key = event['event_id']
+    if tamper.startswith('discovery_'):
+        field = tamper.split('_')[1] + '_id'
+        event['discovery'][field] = 'other'
+    elif tamper == 'unknown_question':
+        event['discovery']['recommendations'][-1]['question_ids'] = ['unknown']
+    elif tamper == 'foreign_evidence':
+        event['discovery']['recommendations'][-1]['source_refs']['q1'] = ['foreign']
+    else:
+        event[tamper] = 'other'
+    store.put('recommendation_event', key, event)
+    with pytest.raises((PermissionError, ValueError)):
+        recover_analysis(store, key, user_id=owner['user_id'], projects=[pid],
+                         analyze=lambda *_: pytest.fail('unsafe reading'))
+    assert not store.list('recommendation_revision')
+    assert store.list('recommendation_event') == [event]
+
+
+@pytest.mark.parametrize('tamper', ['request_id', 'unknown_question', 'foreign_evidence'])
+def test_untrusted_discovery_never_becomes_a_checkpoint_or_starts_a_read(project, tamper):
+    store, owner, pid = project
+    event = two_papers(store, owner, pid)
+    req = event['input']
+    req['trigger']['version'] = 'v2'
+    result = event['discovery']
+    if tamper == 'request_id':
+        result['request_id'] = 'foreign'
+    elif tamper == 'unknown_question':
+        result['recommendations'][-1]['question_ids'] = ['unknown']
+    else:
+        result['recommendations'][-1]['source_refs']['q1'] = ['foreign']
+    failed = run_event(store, req, user_id=owner['user_id'], projects=[pid], discover=lambda _: result,
+                       analyze=lambda *_: pytest.fail('validate all evidence before reading'))
+    assert failed['status'] == 'failed' and failed['discovery'] is None
+
+
+@pytest.mark.parametrize(('stage', 'completed'), [('start', 0), ('reading', 0), ('resolved', 0),
+                                                ('after_read', 2), ('synthesized', 2)])
+def test_cancellation_at_each_boundary_never_starts_the_next_stage(project, stage, completed):
+    store, owner, pid = project
+    event = two_papers(store, owner, pid)
+    req = event['input']
+    req['trigger']['version'] = 'v2'
+    checks = {'start': 1, 'reading': 2, 'resolved': 3, 'after_read': 6, 'synthesized': 7}
+    calls = 0
+
+    def stop():
+        nonlocal calls
+        calls += 1
+        return calls >= checks[stage]
+
+    result = run_event(store, req, user_id=owner['user_id'], projects=[pid], discover=lambda _: event['discovery'],
+                       analyze=finished, should_stop=stop, synthesize=lambda *_: {'status': 'completed'})
+    assert result['reason'] == 'canceled' and result['warnings'] == ['canceled_by_user']
+    assert len(result['analyses']) == completed
+    assert ('synthesis' in result) == (stage == 'synthesized')
+    assert store.get('recommendation_event', result['event_id']) == result
+
+
+@pytest.mark.parametrize('payload', [
+    {'action': 'progress'}, {'action': 'progress', 'request_id': 'x', 'auto_email': 'no'},
+    {'action': 'direction_daily'}, {'action': 'reading_recovery'}, {'action': 'project_understanding'},
+    {'action': 'project_understanding', 'project_id': '', 'auto_dispatch': 'yes'},
+    {'action': 'project_understanding', 'project_id': '', 'analysis_mode': 'unknown'},
+    {'action': 'project_understanding', 'project_id': '', 'analysis_mode': 'daily'},
+    {'action': 'project_understanding_retry'}, {'action': 'unknown'},
+])
+def test_reject_invalid_job_before_persisting(project, payload):
+    store, owner, pid = project
+    if 'project_id' in payload:
+        payload = {**payload, 'project_id': pid}
+    with pytest.raises(ValueError):
+        jobs.enqueue(store, owner, payload, as_of=STAMP)
+    assert not store.list('recommendation_job')
+
+
+@pytest.mark.parametrize('fault', ['foreign', 'missing', 'revoked', 'disabled'])
+def test_resume_rechecks_event_before_skipping_or_executing(project, monkeypatch, fault):
+    store, owner, pid = project
+    req = delivery(store, owner, pid)
+    job = jobs.enqueue(store, owner, {'action': 'progress', 'request_id': req['request_id']})
+    event = {'status': 'processing', 'user_id': 'another', 'project_id': pid, 'event_id': 'foreign'}
+    if fault != 'missing':
+        store.put('recommendation_event', 'foreign', event)
+    job.update(event_id='foreign', resume_event_id='foreign')
+    store.put('recommendation_job', job['job_id'], job)
+    if fault == 'revoked':
+        monkeypatch.setattr(jobs.accounts, 'projects_for', lambda *_: set())
+    elif fault == 'disabled':
+        monkeypatch.setattr(jobs.accounts, 'find', lambda *_: None)
+    else:
+        monkeypatch.setattr(jobs, 'automatic_project_enabled', lambda *_: False)
+    result = jobs.process_one(store, execute=lambda *_: pytest.fail('unauthorized execution'))
+    if fault != 'missing':
+        assert store.get('recommendation_event', 'foreign') == event
+    assert result['status'] in {'failed', 'skipped'} and not result.get('event_id')
+    assert not result.get('resume_event_id')
+
+
+def test_reading_uses_only_bounded_named_journal_excerpts():
+    from neuroei.recommendation_events import read_paper
+
+    req = request()
+    req['constraints']['_journal_advice_excerpts'] = {'injected': ['not a source']}
+    quotes = {str(i): {'quote': str(i)*1000} for i in range(8)}
+    req['research_questions'][0]['source_refs'] = ['absent', '1', '1', *list(quotes)[2:]]
+    received = []
+
+    def analyze(paper, scoped):
+        received.append(scoped['constraints'].get('_journal_advice_excerpts'))
+        return finished(paper, scoped)
+
+    for sources in (quotes, None):
+        read_paper(analyze, sample_candidate(), req, journal_sources=sources)
+    assert received == [{'q1': [str(i)*800 for i in range(1, 7)]}, None]
+    assert 'injected' in req['constraints']['_journal_advice_excerpts']
+
+
+DIRECTION_INPUT = {'title': 'Fixture', 'questions': ['Control?', 'Vision?'],
+                   'public_queries': ['robot control', 'machine vision'],
+                   'query_question_links': {'robot control': [1], 'machine vision': [2]}}
+
+
+@pytest.mark.parametrize('changes', [
+    {'questions': ['Control?', 'Control?']},
+    {'public_queries': ['robot control', 'robot control']},
+    {'query_question_links': {'robot control': [1]}},
+    {'query_question_links': {'robot control': [1], 'machine vision': [1]}},
+    {'query_question_links': {'robot control': [True], 'machine vision': [2]}},
+    {'public_queries': ['robot', 'machine vision'], 'query_question_links': {'robot': [1], 'machine vision': [2]}},
+])
+def test_invalid_query_map_never_publishes_direction(project, changes):
+    store, owner, _ = project
+    with pytest.raises(ValueError):
+        pipeline.save_direction_for_account(store, owner, {**DIRECTION_INPUT, **changes})
+    assert not store.list('direction_current')
+
+
+def test_query_plan_cannot_be_cross_linked_between_same_owner_directions(project):
+    store, owner, _ = project
+    first, second = [pipeline.save_direction_for_account(store, owner, {**DIRECTION_INPUT, 'title': title})
+                     for title in ('first', 'second')]
+    left, right = [item['direction_id']+':'+item['version'] for item in (first, second)]
+    store.put('direction_query_current', left, store.get('direction_query_current', right))
+    with pytest.raises(ValueError, match='Query plan'):
+        pipeline.saved_direction_configuration(store, owner, first['direction_id'])
+
+
+@pytest.mark.parametrize(('changes', 'limit', 'message'), [
+    ({}, 0, 'must be positive'), ({'reason': 'recovering'}, None, 'in progress'),
+    ({'discovery': None}, None, 'No discovery checkpoint'),
+])
+def test_recovery_rejected_before_spending_an_attempt(project, changes, limit, message):
+    store, owner, pid = project
+    event = two_papers(store, owner, pid)
+    event.update(changes)
+    key = event['event_id']
+    store.put('recommendation_event', key, event)
+    with pytest.raises(ValueError, match=message):
+        recover_analysis(store, key, user_id=owner['user_id'], projects=[pid], max_attempts=limit, analyze=finished)
+    assert store.get('recommendation_event', key) == event
+    assert not store.list('recommendation_revision')
+
+
+def test_retry_after_one_reading_failed_only_repeats_the_failed_paper(project):
+    store, owner, pid = project
+    event = two_papers(store, owner, pid)
+    first, second = [row['paper_id'] for row in event['discovery']['recommendations']]
+    calls = []
+
+    def read(paper, req):
+        calls.append(paper['paper_id'])
+        if len(calls) == 1:
+            raise RuntimeError('offline')
+        return finished(paper, req)
+
+    def retry():
+        return recover_analysis(store, event['event_id'], user_id=owner['user_id'], projects=[pid], analyze=read)
+
+    partial = retry()
+    assert partial['errors'] == [{'paper_id': first, 'reason': 'analysis_failed'}]
+    complete = retry()
+    assert complete['status'] == 'completed' and not complete['errors']
+    assert retry() == complete and calls == [first, second, first]
+
+
+@pytest.mark.parametrize('case', ['existing', 'missing', 'foreign', 'subset'])
+def test_sync_returns_only_the_reviewed_request_without_rediscovery(project, monkeypatch, case):
+    from neuroei.recommendation_events import event_id
+
+    store, owner, pid = project
+    req = delivery(store, owner, pid)
+    if case == 'subset':
+        run_event(store, req, user_id=owner['user_id'], projects=[pid], discover=empty)
+        req['research_questions'][0]['id'] = 'alternate'
+    if case != 'missing':
+        event = run_event(store, req, user_id=owner['user_id'], projects=[pid], discover=empty)
+        if case == 'foreign':
+            store.put('recommendation_event', event_id(req), {**event, 'user_id': 'different'})
+    monkeypatch.setattr(pipeline, 'understand', lambda *a, **kw: {
+        'reason': 'repeated', 'request': req, 'dispatch_recommendation': False})
+
+    def replay():
+        return pipeline.progress(store, SimpleNamespace(records=[]), extractor=None, sources=None,
+                                 user_id=owner['user_id'], project_id=pid, projects=[pid],
+                                 as_of=STAMP, require_review=False)['event']
+
+    if case == 'foreign':
+        with pytest.raises(PermissionError):
+            replay()
+    else:
+        assert replay() == (None if case == 'missing' else event)
+
+
+@pytest.mark.parametrize('case', ['invalid_owner', 'background', 'missing_ref', 'authorized'])
+def test_automatic_progress_checks_authorization_and_evidence_before_discovery(project, monkeypatch, case):
+    store, owner, pid = project
+    req = delivery(store, owner, pid)
+    uid = owner['user_id']
+    calls = []
+    refs = {ref: {'quote': 'text'} for q in req['research_questions'] for ref in q['source_refs']}
+    result = {'reason': 'background_context_saved' if case == 'background' else 'updated',
+              'request': req, 'dispatch_recommendation': True, 'trigger_details': {},
+              'source_refs': {} if case == 'missing_ref' else refs}
+    batch = SimpleNamespace(records=[SimpleNamespace(user_id='another' if case == 'invalid_owner' else uid,
+                                                     project_id=pid)])
+
+    def discover(wire, *a, **kw):
+        calls.append(wire['request_id'])
+        return SimpleNamespace(model_dump=lambda **kw: empty(wire))
+
+    monkeypatch.setattr(pipeline, 'understand', lambda *a, **kw: result)
+    monkeypatch.setattr(pipeline, 'discover', discover)
+
+    def dispatch():
+        return pipeline.progress(store, batch, extractor=None, sources=None, user_id=uid, project_id=pid,
+                                 projects=[pid], as_of=STAMP, require_review=False)['event']
+
+    if case in ('invalid_owner', 'missing_ref'):
+        with pytest.raises(PermissionError if case == 'invalid_owner' else ValueError):
+            dispatch()
+    elif case == 'background':
+        assert dispatch() is None
+    else:
+        assert dispatch()['basis']['source_refs'] == refs
+    assert calls == ([req['request_id']] if case == 'authorized' else [])
+
+
+@pytest.mark.parametrize('operation', ['cancel', 'claim', 'reconcile', 'stale_worker'])
+def test_inconsistent_job_key_cannot_replace_another_users_task(project, operation):
+    store, owner, pid = project
+    task = jobs.enqueue(store, owner, {'action': 'project_understanding', 'project_id': pid})
+    other = {**task, 'job_id': 'other', 'user_id': 'other-user', 'status': 'completed'}
+    store.put('recommendation_job', 'other', other)
+    key = task['job_id']
+    corrupt = {**task, 'job_id': 'other'}
+    if operation == 'reconcile':
+        corrupt['status'] = 'processing'
+    store.put('recommendation_job', key, corrupt)
+    if operation == 'cancel':
+        with pytest.raises(PermissionError):
+            jobs.cancel(store, owner, key)
+    elif operation == 'stale_worker':
+        with pytest.raises(PermissionError):
+            jobs.persist_job(store, corrupt)
+    else:
+        if operation == 'claim':
+            jobs.process_one(store, execute=lambda *_: pytest.fail('wrong task identifier'))
+        else:
+            jobs.reconcile_interrupted(store)
+        rejected = store.get('recommendation_job', key)
+        assert rejected['status'] == 'failed' and rejected['reason'] == 'access_denied'
+    assert store.get('recommendation_job', 'other') == other
+
+
+@pytest.mark.parametrize('checkpoint', ['missing', 'pending_retry', 'committed'])
+def test_project_progress_handles_checkpoint_gaps_without_replaying_old_results(project, checkpoint):
+    store, owner, pid = project
+    event = two_papers(store, owner, pid)
+    job = {'status': 'processing', 'user_id': owner['user_id'], 'job_id': 'active',
+           'snapshot': {'project_id': pid}, 'action': 'progress', 'event_id': event['event_id']}
+    if checkpoint == 'missing':
+        job['event_id'] = 'not-created'
+    elif checkpoint == 'pending_retry':
+        job['action'] = 'discovery_recovery'
+    result, = jobs.jobs_with_progress(store, [job], worker_ready=True)
+    assert result['progress']['stage'] == ('finalizing' if checkpoint == 'committed' else 'preparing')
+
+
+def test_automatic_followup_skips_other_projects_and_unavailable_imports(project, monkeypatch):
+    store, owner, pid = project
+    req = delivery(store, owner, pid)
+    delivery_row = store.get('recommendation_delivery', req['request_id'])
+    delivery_row['request']['constraints']['query_question_ids'] = {'robot control': ['q1']}
+    store.put('recommendation_delivery', req['request_id'], delivery_row)
+    store.put('recommendation_delivery', 'another', {**delivery_row, 'project_id': 'foreign'})
+    job = jobs.enqueue(store, owner, {'action': 'project_understanding', 'project_id': pid})
+    job.update(status='completed', automatic_followup={'request_ids': ['another', req['request_id']],
+                                                      'continue_import': True})
+    jobs.persist_job(store, job)
+    original = jobs.enqueue
+
+    def enqueue(store, owner, payload, **kw):
+        if payload['action'] == 'project_understanding':
+            raise ValueError('offline')
+        return original(store, owner, payload, **kw)
+
+    monkeypatch.setattr(jobs, 'enqueue', enqueue)
+    jobs.reconcile_interrupted(store)
+    jobs.reconcile_interrupted(store)
+    queued, = [j for j in store.list('recommendation_job') if j['status'] == 'queued']
+    assert queued['snapshot']['request']['request_id'] == req['request_id']
+    assert 'automatic_followup' not in store.get('recommendation_job', job['job_id'])
+
+
+@pytest.mark.parametrize('fault', ['missing_id', 'missing_event', 'foreign'])
+def test_budget_retry_does_not_take_its_limit_from_an_unrelated_checkpoint(project, fault):
+    store, owner, pid = project
+    job = jobs.enqueue(store, owner, {'action': 'project_understanding', 'project_id': pid})
+    job.update(reason='model_budget_insufficient')
+    if fault != 'missing_id':
+        job.update(event_id='previous')
+    if fault == 'foreign':
+        store.put('recommendation_event', 'previous', {'project_id': 'another', 'user_id': owner['user_id'],
+                                                     'input': {'required_calls': 500}})
+    assert jobs.understanding_budget_details(store, job) == {}
+    assert jobs.retry_call_limit(store, job, {'understanding_call_limit': 5}) is None

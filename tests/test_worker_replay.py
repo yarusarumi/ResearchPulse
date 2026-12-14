@@ -348,3 +348,237 @@ def test_recovery_does_not_overwrite_other_project_history_even_with_same_event_
     result = worker.recover_readings(store, event['event_id'], owner['user_id'], reader_factory=lambda job: Reader())
     assert result['status'] == 'completed'
     assert store.get('recommendation_job', 'other') == other
+
+
+@pytest.fixture
+def journal_command(project, tmp_path, monkeypatch):
+    from neuroei import recommendation_ingest as ingest
+
+    store, owner, pid = project
+    path = tmp_path / 'journal.json'
+    record = {'user_id': owner['user_id'], 'project_id': pid, 'source_id': 'journal',
+              'record_date': '2026-11-05', 'available_at': STAMP, 'synced_at': STAMP,
+              'blocks': [{'document_id': 'manual', 'block_id': 'a', 'section': 'Test',
+                          'revision': '1', 'text': 'Private notes for this project'}]}
+    batch = {'records': [record], 'source_runs': [{'source_id': 'journal', 'status': 'read'}]}
+    monkeypatch.delenv('DEEPSEEK_API_KEY', raising=False)
+
+    def run(*extra, encoding='utf8', user_id=owner['user_id'], project_id=pid, target=store.root, as_of=STAMP):
+        path.write_text(json.dumps(batch), encoding=encoding)
+        monkeypatch.setattr(sys, 'argv', ['ingest', '--store', str(target), '--user-id', user_id,
+            '--project-id', project_id, '--batch', str(path), '--as-of', as_of, *extra])
+        ingest.main()
+    return batch, run
+
+
+def test_authorized_ingest_preview_and_model_boundary(project, journal_command, monkeypatch, capsys):
+    from neuroei import recommendation_ingest as ingest
+
+    store, _, _ = project
+    batch, run = journal_command
+    run('--validate-only', '--max-model-calls', '1', encoding='utf-8-sig')
+    assert json.loads(capsys.readouterr().out) == {'status': 'validated_only', 'journal_records': 1, 'model_calls': 0}
+    assert not store.list('recommendation_event')
+    run()
+    gate = json.loads(capsys.readouterr().out)
+    assert gate['model_calls'] == 0 and store.get('recommendation_event', gate['event_id'])['reason'] == 'initialization_required'
+
+    def reply(system, payload):
+        assert payload['journals'][0]['source_id'] == batch['records'][0]['source_id']
+        return {'reviews': [{'source_id': 'journal', 'decision': 'no_research_change', 'reason': 'No change'}],
+                'items': [], 'needs': [], 'warnings': []}
+
+    def client(config, db, run_id):
+        assert config.max_calls_per_run == config.request_attempts == 1
+        return replay_client(db, reply, calls=1)
+
+    monkeypatch.setattr(ingest, 'FlashClient', client)
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'offline')
+    run('--bootstrap', '--max-model-calls', '1')
+    result = json.loads(capsys.readouterr().out)
+    assert result['model_calls'] == 1 and store.list('understanding_head')
+    assert not store.list('recommendation_job')
+
+
+@pytest.mark.parametrize('fault', ['missing_store', 'missing_owner', 'project', 'scope', 'authorization',
+                                   'duplicate', 'naive_time', 'malformed'])
+def test_invalid_batch_never_advances_to_a_model_or_exports_private_text(
+        project, journal_command, fault, tmp_path, capsys):
+    store, _, _ = project
+    batch, run = journal_command
+    settings = {'missing_store': {'target': tmp_path / 'missing'}, 'missing_owner': {'user_id': 'other'},
+                'project': {'project_id': 'foreign'}, 'naive_time': {'as_of': '2026-11-06'}}
+    if fault == 'scope':
+        batch['records'][0]['user_id'] = 'other'
+    elif fault == 'duplicate':
+        batch['records'] *= 2
+    elif fault == 'malformed':
+        batch['records'][0]['blocks'][0]['text'] = {'private': 'Private notes'}
+    flags = ['--max-model-calls', '1'] if fault == 'authorization' else ['--validate-only']
+    with pytest.raises(SystemExit) as status:
+        run(*flags, **settings.get(fault, {}))
+    assert status.value.code == 2 and 'Private notes' not in capsys.readouterr().err
+    assert not store.list('understanding_head') and not store.list('recommendation_event')
+
+
+def test_direction_schedule_cli_rejects_absent_store_or_account_and_keeps_other_users_private(
+        project, monkeypatch, capsys):
+    from feishu_samples import member
+
+    from neuroei import recommendation_schedule as scheduler
+
+    store, owner, _ = project
+    other = member(store, 'bob')
+    payload = {'title': 'Test', 'questions': ['What control?'], 'public_queries': ['robot control']}
+    for person in [owner, other]:
+        lifecycle.pipeline.save_direction_for_account(store, person, payload)
+    args = ['schedule', '--store', str(store.root), '--user-id', owner['user_id'], '--as-of', STAMP]
+    for pos, value in [(2, str(store.root/'missing')), (4, 'missing')]:
+        monkeypatch.setattr(sys, 'argv', [*args[:pos], value, *args[pos+1:]])
+        with pytest.raises(SystemExit):
+            scheduler.main()
+    with pytest.raises(PermissionError):
+        scheduler.schedule(store, {**owner, 'disabled': True}, as_of=STAMP)
+    with pytest.raises(ValueError, match='Timezone'):
+        scheduler.schedule(store, owner, as_of='2026-11-06')
+    monkeypatch.setattr(sys, 'argv', [*args, '--enqueue'])
+    scheduler.main()
+    row, = json.loads(capsys.readouterr().out)['directions']
+    assert row['status'] == 'queued' and len(store.list('recommendation_job')) == 1
+    assert store.get('recommendation_job', row['job_id'])['user_id'] == owner['user_id']
+
+
+@pytest.mark.parametrize('phase', ['bootstrap', 'edited', 'retry'])
+def test_background_order_before_import_and_incomplete_signals(project, monkeypatch, phase):
+    store, owner, pid = project
+    job = jobs.enqueue(store, owner, {'action': 'project_understanding', 'project_id': pid}, as_of=STAMP)
+    snapshot = job['snapshot']
+    if phase == 'edited':
+        store.put('understanding_head', lifecycle.identity([owner['user_id'], pid]), {'key': 'old'})
+        store.put('understanding_state', 'old', {'sources': {}})
+        snapshot.update(background_edited=True, feishu_attachments_pending=2)
+    if phase == 'retry':
+        snapshot.update(retry_phase='bootstrap', retry_run_id='failed')
+    seen = []
+
+    def process(store, batch, **kwargs):
+        seen.append((kwargs.get('bootstrap', False), [r.source_id for r in batch.records], kwargs.get('retry_of')))
+        if phase == 'retry':
+            return {'understanding': {'status': 'failed', 'reason': 'analysis_failed', 'run_id': 'failed-again'}}
+        return {'understanding': {'status': 'completed', 'reason': 'saved', 'image_analysis_pending': 1,
+                                  'batch_gaps': {'missing': 1}}}
+
+    monkeypatch.setattr('neuroei.recommendation_pipeline.progress', process)
+    result = worker.execute_understanding(store, job, owner, max_calls=0)
+    source = snapshot['background']['source_id']
+    if phase == 'retry':
+        assert seen == [(True, [source], 'failed')]
+        assert result['understanding_phase'] == 'bootstrap' and result['understanding_run_id'] == 'failed-again'
+    else:
+        if phase == 'edited':
+            assert seen == [(False, [source], None)] and result['reason'] == 'feishu_attachments_pending'
+        else:
+            assert seen == [(True, [source], None), (False, [], None)] and result['status'] == 'completed'
+        assert snapshot['image_analysis_pending'] == 1 and snapshot['batch_gaps'] == {'missing': 1}
+
+
+@pytest.mark.parametrize('phase', ['before', 'after', 'raise'])
+def test_stop_during_image_import_releases_client_without_marking_loaded(project, monkeypatch, phase):
+    store, owner, pid = project
+    job = jobs.enqueue(store, owner, {'action': 'project_understanding', 'project_id': pid}, as_of=STAMP)
+    job['snapshot'].update(feishu={'url': 'offline'}, feishu_manifest=[], background=None)
+    closed = []
+    client = SimpleNamespace(close=lambda: closed.append(True), config=SimpleNamespace(
+        model='offline', reasoning_effort='high', max_concurrency=2))
+    monkeypatch.setenv('NEUROEI_DESKTOP', '1')
+    monkeypatch.setattr(worker.ai_backend, 'selected', lambda: 'offline')
+    monkeypatch.setattr(worker.ai_backend, 'journal_image_client', lambda *a, **kw: client)
+
+    def receive(*a, **kw):
+        assert kw['sol_policy'] == 'codex-transcript-v1:offline:high' and kw['image_workers'] == 2
+        assert kw['sol_image_reader'].keywords['client'] is client
+        if phase == 'raise':
+            raise OSError('offline')
+        return {'records': [], 'source_runs': []}
+
+    monkeypatch.setattr('neuroei.feishu_folders.folder_batch', receive)
+    if phase == 'raise':
+        with pytest.raises(OSError, match='offline'):
+            worker.execute_understanding(store, job, owner, max_calls=2)
+    else:
+        result = worker.execute_understanding(store, job, owner, max_calls=2,
+                                              should_stop=lambda: phase == 'before' or bool(closed))
+        assert result['status'] == 'canceled'
+    assert closed == ([] if phase == 'before' else [True])
+    assert not job['snapshot'].get('feishu_loaded')
+
+
+@pytest.mark.parametrize('kind', ['discovery', 'reading'])
+def test_recovery_job_scope_checked_before_constructing_provider(project, kind):
+    store, owner, pid = project
+    event = (failed_search if kind == 'discovery' else two_papers)(store, owner, pid)
+    task = {'action': kind+'_recovery', 'event_id': event['event_id']}
+    job = jobs.enqueue(store, owner, task)
+    job['snapshot']['project_id'] = 'different'
+    jobs.persist_job(store, job)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('provider requested for a mismatched recovery snapshot')
+
+    execute = worker.execution(store, sources=None, ranker_factory=forbidden, reader_factory=forbidden,
+                               web_factory=forbidden)
+    with pytest.raises(PermissionError):
+        execute(job, owner)
+    assert store.get('recommendation_event', event['event_id']) == event
+    assert not store.get('recommendation_job', job['job_id']).get('event_id')
+
+
+def test_recovery_replays_saved_source_plan_and_propagates_cancellation(project, monkeypatch):
+    store, owner, pid = project
+    event = failed_search(store, owner, pid)
+    audit = event['discovery']['audit']
+    audit.update(official_source_plan=['journal:A'], journal_source_plan=['journal:B'], custom_venues=['C'])
+    store.put('recommendation_event', event['event_id'], event)
+    job = jobs.enqueue(store, owner, {'action': 'discovery_recovery', 'event_id': event['event_id']})
+    configured, closed = [], []
+    sources = SimpleNamespace(configure_official_plan=configured.append, configure_journal_plan=configured.append,
+                              configure_custom_venues=configured.append)
+    ranker = worker.RequestRanker(store, None, revision='offline', audit_ref='offline')
+
+    def resource(name):
+        return SimpleNamespace(close=lambda: closed.append(name), should_stop=None)
+
+    def rediscover(req, sources, **kwargs):
+        assert configured == [['journal:A'], ['journal:B'], ['C']]
+        assert kwargs['ranker'].should_stop is kwargs['web_fallback'].should_stop
+        assert not kwargs['should_stop']()
+        jobs.cancel(store, owner, job['job_id'])
+        assert kwargs['ranker'].should_stop()
+        return empty(req)
+
+    monkeypatch.setattr(worker, 'discover_direction', rediscover)
+    execute = worker.execution(store, sources=sources, source_planner=True, journal_planner=True,
+                               ranker_factory=lambda *_: ranker, reader_factory=lambda *_: resource('reader'),
+                               web_factory=lambda *_: resource('web'), source_recovery_factory=lambda *_: resource('codex'))
+    outcome = jobs.process_one(store, execute=execute)
+    assert outcome['status'] == 'canceled' and closed == ['reader', 'web', 'codex']
+
+
+@pytest.mark.parametrize('reason', ['results', 'automation_disabled'])
+def test_reconcile_committed_progress_sends_at_most_once(project, monkeypatch, reason):
+    store, owner, pid = project
+    req = delivery(store, owner, pid)
+    job = jobs.enqueue(store, owner, {'action': 'progress', 'request_id': req['request_id'], 'auto_email': True})
+    event = run_event(store, req, user_id=owner['user_id'], projects=[pid], discover=empty)
+    event.update(status='completed' if reason == 'results' else 'skipped', reason=reason)
+    store.put('recommendation_event', event['event_id'], event)
+    job.update(status='processing', event_id=event['event_id'], started_at=STAMP)
+    jobs.persist_job(store, job)
+    sent = []
+    monkeypatch.setattr('neuroei.project_daily_email.send_daily_report', lambda s, a, j: sent.append(j['event_id']))
+    jobs.reconcile_interrupted(store)
+    jobs.reconcile_interrupted(store)
+    saved = store.get('recommendation_job', job['job_id'])
+    assert saved['status'] == event['status'] and saved['reason'] == reason
+    assert sent == ([event['event_id']] if reason == 'results' else [])
+    assert 'automatic_followup' not in saved

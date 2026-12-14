@@ -159,11 +159,14 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
         if job['action'] in ('reading_recovery', 'discovery_recovery'):
             if reader_factory is None:
                 raise ValueError('Reading service required')
+            previous = store.get('recommendation_event', snapshot['event_id'])
+            if (previous['event_id'] != snapshot['event_id'] or not matches_job_event(job, previous)
+                    or account['user_id'] != job['user_id']):
+                raise PermissionError('Recovery job scope mismatch')
             job['event_id'] = snapshot['event_id']
             persist_job(store, job)
             retry_discovery = None
             if job['action'] == 'discovery_recovery':
-                previous = store.get('recommendation_event', snapshot['event_id'])
                 names, wechat = saved_source_plan(previous['discovery'])
                 ranker = ranker_factory(None, 'discovery-recovery:'+job['job_id'])
                 if isinstance(ranker, RequestRanker):

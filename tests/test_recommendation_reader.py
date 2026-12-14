@@ -223,3 +223,96 @@ def test_pmc_after_publisher_failure_checks_repository_and_cached_bytes(store, w
     with pytest.raises(ValueError, match='content version mismatch'):
         reader.official_fulltext(store, resolved, {**req, 'project_id': 'other'},
             transport=httpx.MockTransport(lambda _: httpx.Response(200, content=path.read_bytes())))
+
+
+def test_publisher_forbidden_falls_back_to_verified_sensors_asset(store, monkeypatch):
+    paper, req = doi_paper('10.3390/s23010007'), request()
+    landing, pdf = reader.mdpi_sensors_urls(paper)
+    data = front_page(paper['doi'])
+    responses = {paper['original_links'][0]: httpx.Response(403), pdf: httpx.Response(200, content=data)}
+    for provider in ('pmc', 'openalex', 'dnb', 'openaire'):
+        monkeypatch.setattr(reader, f'resolve_{provider}_version', lambda *a, **kw: paper)
+    service = fetch(store, lambda req: responses.pop(str(req.url)), repositories=True)
+    final = service.resolve_version(paper, req)
+    assert not responses and reader.acquired_proceedings_pdf_url(final) == pdf
+    assert reader.official_fulltext(store, final, req, cached_only=True).read_bytes() == data
+    assert reader.acquired_proceedings_pdf_url({**final, 'venue': 'Other'}) is None
+
+    # The newest interrupted run can contain only a stub. It must not hide a verified earlier run.
+    current = {**paper, 'fulltext_links': [pdf]}
+    scope = {key: req[key] for key in ('user_id', 'project_id', 'direction_id')}
+
+    def checkpoint(key, stamp, candidates):
+        store.put('recommendation_event', key, {**scope, 'created_at': stamp, 'discovery': {'candidates': candidates}})
+
+    checkpoint('older', '2026-11-01T00:00:00Z', [final])
+    checkpoint('newer', '2026-11-02T00:00:00Z', [
+        {**final, 'paper_id': 'different'}, {**final, 'title': 'wrong'}, paper,
+        {**final, 'sources': []}, {**final, 'sources': [{**final['sources'][0], 'fulltext_links': ['other']}]},
+        {'paper_id': paper['paper_id']},
+    ])
+    assert reader.reuse_publisher_version(store, current, {**req, 'user_id': 'other'}, landing) is None
+    assert reader.reuse_publisher_version(store, current, req, landing) == final
+    assert reader.reuse_publisher_version(store, paper, req, landing) is None
+
+
+@pytest.mark.parametrize('kind', ['html', 'wrong_doi', 'wrong_title'])
+def test_sensors_refuses_unverified_fulltext(store, kind):
+    paper = doi_paper('10.3390/s23010007')
+    body = b'<html>retry</html>' if kind == 'html' else front_page(
+        '10.3390/s23010008' if kind == 'wrong_doi' else paper['doi'])
+    if kind == 'wrong_title':
+        paper['title'] = 'Other study'
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, content=body))
+    with pytest.raises(ValueError):
+        reader.resolve_mdpi_sensors_pdf(store, paper, request(), transport=transport)
+
+
+@pytest.mark.parametrize('status,location', [(200, ''), (302, 'https://other.invalid/article')])
+def test_doi_resolution_does_not_read_redirect_bodies_or_follow_untrusted_urls(store, status, location):
+    paper = doi_paper('10.3390/s23010007')
+
+    def unexpected_body():
+        pytest.fail('redirect body was consumed')
+        yield b''
+
+    def respond(req):
+        assert str(req.url) == paper['original_links'][0]
+        return httpx.Response(status, headers={'location': location}, content=unexpected_body())
+
+    service = fetch(store, respond)
+    assert service.resolve_version(paper, request()) == paper
+    with pytest.raises(ValueError, match='DOI identity'):
+        service.resolve_version({**paper, 'doi': 'different'}, request())
+
+
+def test_mdpi_article_metadata_stops_at_stream_budget(store):
+    def oversized():
+        yield b'x' * 2_000_001
+        pytest.fail('download continued after crossing metadata budget')
+
+    paper = doi_paper('10.3390/s23010007')
+    paper['original_links'].append('https://www.mdpi.com/1424-8220/23/1/7')
+    service = fetch(store, lambda _: httpx.Response(200, content=oversized()))
+    with pytest.raises(ValueError, match='metadata exceeds'):
+        service.resolve_version(paper, request())
+
+
+def test_publish_race_with_different_contents_cannot_replace_the_winner(store, monkeypatch):
+    paper, req = arxiv(), request()
+    url = paper['fulltext_links'][0]
+
+    def publish_first(_, path):
+        path.write_bytes(PDF)
+        raise FileExistsError
+
+    monkeypatch.setattr(reader.os, 'link', publish_first)
+    with pytest.raises(ValueError, match='differs from acquired'):
+        reader.save_official_pdf(store, paper, req, url, PDF+b'changed')
+    assert not store.list('fulltext_document')
+    path = reader.save_official_pdf(store, paper, req, url, PDF)
+    assert path.read_bytes() == PDF
+    receipt, = store.list('fulltext_document')
+    store.put('fulltext_document', path.stem, {**receipt, 'project_id': 'other'})
+    with pytest.raises(ValueError, match='identity mismatch'):
+        reader.save_official_pdf(store, paper, req, url, PDF)

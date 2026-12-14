@@ -24,6 +24,7 @@ _EXECUTION = {
     'partial': ('ended', '执行已结束'),
     'failed': ('failed', '执行失败'),
     'cancelled': ('cancelled', '已取消'),
+    'canceled': ('cancelled', '已取消'),
     'requires_attention': ('requires_attention', '需要人工检查'),
 }
 _UNKNOWN_EXECUTION = ('unknown', '状态未知')
@@ -92,9 +93,9 @@ def _reason(raw):
 
 
 def _skip_reason_for(run, paper):
-    explicit = paper.get('reading_skip_reason') or paper.get('skip_reason')
+    explicit = _reason(paper.get('reading_skip_reason')) or _reason(paper.get('skip_reason'))
     if explicit:
-        return _reason(explicit)
+        return explicit
     mapping = run.get('reading_skip_reasons')
     if isinstance(mapping, dict):
         return _reason(mapping.get(paper.get('paper_id')))
@@ -102,18 +103,16 @@ def _skip_reason_for(run, paper):
 
 
 def _reading_summary(run, papers, target):
-    completed = None
+    completed = (_int_or_none(run.get('reading_completed_count')) if papers is None else
+                 sum(1 for paper in papers if paper.get('status') == 'completed'))
     skips = {}
     incomplete = 0
-    if papers is None:
-        return _int_or_none(run.get('reading_completed_count')), skips, incomplete
-    completed = sum(1 for paper in papers if paper.get('status') == 'completed')
-    for paper in papers:
+    for paper in papers or []:
         status = paper.get('status')
         if status == 'completed':
             continue
         reason = _skip_reason_for(run, paper)
-        if status == 'unavailable':
+        if status in ('unavailable', 'failed'):
             incomplete += 1
         elif status not in ('skipped', 'abstract_only', 'partial') and reason is None:
             continue
@@ -183,15 +182,19 @@ def describe_run(run: dict) -> dict:
         issues.append({'code': 'model_budget_insufficient', 'severity': 'warning',
                        'label': f"{skips['model_budget']} 篇因记录明确的模型预算不足未阅读；不代表论文不重要"})
     if planned is not None and target is not None and target > planned:
+        limit = _int_or_none(run.get('read_limit'))
+        if limit is None:
+            limit = _int_or_none(run['reading_plan'].get('read_limit'))
+        prefix = f"阅读上限预设为 {limit} 篇，" if limit is not None else ''
         issues.append({'code': 'read_limit_planned', 'severity': 'info',
-                       'label': f"阅读上限预设为 {run.get('read_limit')} 篇：{target} 篇推荐中计划仅读 {planned} 篇；"
+                       'label': f"{prefix}{target} 篇推荐中计划仅读 {planned} 篇；"
                                 '这是配置而非执行失败'})
     elif skips.get('read_limit'):
         issues.append({'code': 'read_limit_planned', 'severity': 'info',
                        'label': f"{skips['read_limit']} 篇按预设阅读上限仅保留摘要；这是配置而非执行失败"})
     if papers is None and target:
         issues.append({'code': 'reading_status_not_recorded', 'severity': 'info',
-                       'label': '旧记录缺少逐篇阅读状态；阅读完成数与跳过原因未知，不能据此判断执行失败或预算不足'})
+                       'label': '旧记录缺少逐篇阅读状态，无法逐篇确认未读原因，不能据此判断执行失败或预算不足'})
 
     return {
         'execution_state': state,

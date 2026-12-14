@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from . import accounts
 from .config import LLMConfig
 from .llm import FlashClient
-from .project_understanding import FlashUnderstandingExtractor, JournalBatch
+from .project_understanding import FlashUnderstandingExtractor, JournalBatch, aware_datetime
 from .recommendation_pipeline import progress
 from .store import Store
 
@@ -39,7 +39,16 @@ def main():
         allowed = accounts.projects_for(store, owner)
         if allowed is not None and args.project_id not in allowed:
             parser.error('Account has no access to this project')
-        batch = JournalBatch.model_validate(json.loads(args.batch.read_text(encoding='utf-8')))
+        try:
+            aware_datetime(args.as_of)
+        except ValueError:
+            parser.error('Provide an ISO 8601 timestamp with timezone')
+        try:
+            batch = JournalBatch.model_validate_json(args.batch.read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError):
+            parser.error('Cannot read a valid JournalBatch JSON file')
+        if len({r.source_id for r in batch.records}) != len(batch.records):
+            parser.error('Expected one version per journal source')
         if any((r.user_id, r.project_id) != (args.user_id, args.project_id) for r in batch.records):
             parser.error('Journal user/project scope mismatch')
         if args.validate_only:

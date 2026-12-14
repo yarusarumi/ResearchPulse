@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from . import accounts
 from .llm import RETRYABLE_MODEL_AVAILABILITY
 from .models import now
-from .recommendation_events import authorize, has_resolvable_versions
+from .recommendation_events import authorize_event, has_resolvable_versions
 from .recommendation_pipeline import saved_direction_configuration
 
 IMPORT_RESTART_REASONS = RETRYABLE_MODEL_AVAILABILITY | {'interrupted', 'worker_failed'}
@@ -316,9 +316,9 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
             raise ValueError('请选择需要补读的推送。')
         event = store.get('recommendation_event', payload['event_id'])
         allowed = accounts.projects_for(store, account)
-        authorize(event['input'], account['user_id'],
-                  [event['project_id']] if allowed is None else allowed,
-                  [event['direction_id']] if event['direction_id'] else [])
+        authorize_event(event, payload['event_id'], account['user_id'],
+                        [event['project_id']] if allowed is None else allowed,
+                        [event['direction_id']] if event['direction_id'] else [])
         if event['direction_id']:
             saved_direction_configuration(store, account, event['direction_id'])
         if event['status'] not in ('partial', 'failed') or not event.get('discovery'):
@@ -475,6 +475,8 @@ def persist_job(store, job):
         saved = db.execute("SELECT body FROM objects WHERE kind='recommendation_job' AND id=?",
                            (job['job_id'],)).fetchone()
         current = json.loads(saved[0]) if saved else {}
+        if current and current['user_id'] != job['user_id']:
+            raise PermissionError('Job owner mismatch')
         if current.get('status') == 'canceled':
             if current.get('ended_at') and not job.get('ended_at'):
                 job.clear()
@@ -590,7 +592,7 @@ def cancel(store, account, job_id):
         row = db.execute("SELECT body FROM objects WHERE kind='recommendation_job' AND id=?",
                          (str(job_id),)).fetchone()
         job = json.loads(row[0]) if row else None
-        if not job or job.get('user_id') != account['user_id']:
+        if not job or job.get('job_id') != str(job_id) or job.get('user_id') != account['user_id']:
             raise PermissionError('Job not found')
         if job.get('status') not in ('queued', 'processing'):
             raise ValueError('Job already finished')
@@ -689,6 +691,13 @@ def _automatic_followup(store, job, account=None):
     persist_job(store, job)
 
 
+def _reject_misdirected_job(job, key):
+    # A damaged checkpoint must never write its outcome to a different queue row.
+    job.update(job_id=key, status='failed', reason='access_denied', event_id=None, ended_at=now())
+    job.pop('resume_event_id', None)
+    job.pop('automatic_followup', None)
+
+
 def process_one(store, *, execute, recommendations_enabled=True):
     """Claim atomically; interrupted jobs remain processing for explicit inspection."""
     with store.transaction() as db:
@@ -700,15 +709,26 @@ def process_one(store, *, execute, recommendations_enabled=True):
             return None
         key, body = row
         job = json.loads(body)
-        job.update(status='processing', started_at=now())
+        if job.get('job_id') != key:
+            _reject_misdirected_job(job, key)
+        else:
+            job.update(status='processing', started_at=now())
         claimed = db.execute("UPDATE objects SET body=? WHERE kind='recommendation_job' AND id=? "
                              "AND json_extract(body,'$.status')='queued'", (json.dumps(job), key)).rowcount
     if not claimed:
         return None
+    if job['status'] == 'failed':
+        return job
     if not automatic_project_enabled(store, job):
         if event_id := job.get('resume_event_id'):
-            event = store.get('recommendation_event', event_id)
-            if event['status'] == 'processing':
+            try:
+                event = store.get('recommendation_event', event_id)
+            except ValueError:
+                event = None
+            if not event or event.get('event_id') != event_id or not matches_job_event(job, event):
+                job.pop('resume_event_id', None)
+                job['event_id'] = None
+            elif event['status'] == 'processing':
                 event.update(status='skipped', reason='automation_disabled')
                 store.put('recommendation_event', event_id, event)
         return persist_job(store, {**job, 'status': 'skipped', 'reason': 'automation_disabled', 'ended_at': now()})
@@ -782,7 +802,11 @@ def process_one(store, *, execute, recommendations_enabled=True):
 
 def reconcile_interrupted(store):
     """Restore committed outcomes or requeue interrupted project recommendations under the worker lock."""
-    for job in store.list('recommendation_job'):
+    for key, job in store.items('recommendation_job'):
+        if job.get('job_id') != key:
+            _reject_misdirected_job(job, key)
+            persist_job(store, job)
+            continue
         if job['status'] == 'canceled' and job.get('started_at') and not job.get('ended_at'):
             persist_job(store, {**job, 'ended_at': now()})
         if job['status'] != 'processing':

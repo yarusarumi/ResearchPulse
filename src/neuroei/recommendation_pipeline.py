@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 from .discovery import discover
 from .models import now
 from .project_understanding import understand
-from .recommendation_events import authorize, event_id, record_gate, run_event
+from .recommendation_events import authorize, authorize_event, record_gate, reviewed_event_id, run_event
 
 TZ = ZoneInfo('Asia/Shanghai')
 
@@ -84,6 +84,8 @@ def load_query_plan(store, setting, account):
     plan = store.get('direction_query_plan', pointer['key'])
     if plan['user_id'] != account['user_id']:
         raise PermissionError('Query plan owner mismatch')
+    if pointer['key'] != setting['direction_id']+':'+setting['version']+':'+plan['version']:
+        raise ValueError('Query plan does not match direction revision')
     return plan
 
 
@@ -142,10 +144,13 @@ def progress(store, batch, *, extractor, sources, user_id, project_id, projects,
     if not result.get('dispatch_recommendation'):
         if request:
             # Repeated synchronization must never re-dispatch a model call.
+            key = reviewed_event_id(store, request)
             try:
-                event = store.get('recommendation_event', event_id(request))
+                event = store.get('recommendation_event', key)
             except ValueError:
                 event = None
+            else:
+                authorize_event(event, key, user_id, projects, ())
             return {'understanding': result, 'event': event}
         status = result['status']
         if status not in ('skipped', 'failed', 'partial'):

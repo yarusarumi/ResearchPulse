@@ -131,22 +131,28 @@ class ConfiguredReader:
         with httpx.Client(timeout=20, follow_redirects=False, transport=self.fulltext_transport) as client:
             urls = [url for url in paper['original_links'] if re.fullmatch(article_pattern, url)]
             if not urls:
-                redirect = client.get('https://doi.org/'+quote(doi, safe='/'))
-                self.store.audit(request['request_id'], {'event': 'publisher_doi_redirect',
-                    'paper_id': paper['paper_id'], 'status_code': redirect.status_code})
-                if redirect.status_code not in (301, 302, 303, 307, 308):
-                    redirect.raise_for_status()
-                    return paper
-                urls = [redirect.headers.get('location', '')]
+                with client.stream('GET', 'https://doi.org/'+quote(doi, safe='/')) as redirect:
+                    self.store.audit(request['request_id'], {'event': 'publisher_doi_redirect',
+                        'paper_id': paper['paper_id'], 'status_code': redirect.status_code})
+                    if redirect.status_code not in (301, 302, 303, 307, 308):
+                        redirect.raise_for_status()
+                        return paper
+                    urls = [redirect.headers.get('location', '')]
             if len(set(urls)) != 1 or not re.fullmatch(article_pattern, urls[0]):
                 return paper
             responses = []
             def fetch(url):
-                response = client.get(url)
-                responses.append(response)
-                if len(response.content) > 2_000_000:
-                    raise ValueError('Publisher metadata exceeds size budget')
-                return response
+                with client.stream('GET', url) as response:
+                    responses.append(response)
+                    if response.status_code != 200:
+                        return response
+                    body = bytearray()
+                    for chunk in response.iter_bytes():
+                        if len(body) + len(chunk) > 2_000_000:
+                            raise ValueError('Publisher metadata exceeds size budget')
+                        body.extend(chunk)
+                    return httpx.Response(200, request=response.request, content=bytes(body),
+                                          headers={'content-type': response.headers.get('content-type', '')})
             resolver = MdpiOriginalVorResolver(fetch, article_urls={doi: urls[0]})
             result = resolver(Candidate.model_validate(paper), RecommendationRequest.model_validate(request))
             self.store.audit(request['request_id'], {'event': 'publisher_version_resolution', **resolver.audit[-1]})
@@ -285,16 +291,16 @@ def reuse_publisher_version(store, paper, request, landing_url):
     for row in sorted(matching, key=lambda row: row['created_at'] or '', reverse=True):
         event = store.get('recommendation_event', row['id'])
         for prior in (event.get('discovery') or {}).get('candidates', []):
-            if prior['paper_id'] != paper['paper_id'] or prior['doi'] != paper['doi']:
+            if prior.get('paper_id') != paper['paper_id'] or prior.get('doi') != paper['doi']:
                 continue
-            if ' '.join(prior['title'].casefold().split()) != ' '.join(paper['title'].casefold().split()):
+            if ' '.join(prior.get('title', '').casefold().split()) != ' '.join(paper['title'].casefold().split()):
                 continue
-            version = prior['paper_version']
+            version = prior.get('paper_version')
             if not re.fullmatch(r'publisher-pdf-sha256:[0-9a-f]{64}', version or ''):
                 continue
-            receipts = [source for source in prior['sources']
-                        if source['source'] == 'official-pdf-acquisition' and source.get('url') == landing_url]
-            if len(receipts) != 1 or not receipts[0]['fulltext_links']:
+            receipts = [source for source in prior.get('sources', [])
+                        if source.get('source') == 'official-pdf-acquisition' and source.get('url') == landing_url]
+            if len(receipts) != 1 or not receipts[0].get('fulltext_links'):
                 continue
             links = receipts[0]['fulltext_links']
             if not set(links) <= set(paper['fulltext_links']):

@@ -45,6 +45,27 @@ def authorize(request, user_id, projects, directions):
         raise PermissionError("Direction access required")
 
 
+def authorize_event(event, key, user_id, projects, directions):
+    request = event['input']
+    if event['event_id'] != key or any(event.get(k) != request.get(k)
+                                       for k in ('user_id', 'project_id', 'direction_id')):
+        raise PermissionError('Event checkpoint identity mismatch')
+    authorize(request, user_id, projects, directions)
+
+
+def _check_discovery(result, request):
+    if (result['request_id'], result['user_id']) != (request['request_id'], request['user_id']):
+        raise ValueError('Discovery request mismatch')
+    refs = {q['id']: set(q['source_refs']) for q in request['research_questions']}
+    for row in result['recommendations']:
+        ids = set(row['question_ids'])
+        if not ids or not ids <= refs.keys():
+            raise ValueError('Unknown question reference')
+        if ids != row['source_refs'].keys() or any(not values or not set(values) <= refs[qid]
+                                                   for qid, values in row['source_refs'].items()):
+            raise ValueError('Recommendation question evidence mismatch')
+
+
 def read_paper(analyze, paper, request, *, question_ids=None, journal_sources=None):
     questions = {q['id'] for q in request['research_questions']}
     if question_ids is not None:
@@ -67,6 +88,10 @@ def read_paper(analyze, paper, request, *, question_ids=None, journal_sources=No
             request = {**request, 'queries': queries, 'constraints': constraints, 'research_questions': [
                 q for q in request['research_questions'] if q['id'] in selected]}
         questions = selected
+    if '_journal_advice_excerpts' in request['constraints']:
+        constraints = request['constraints'].copy()
+        del constraints['_journal_advice_excerpts']
+        request = {**request, 'constraints': constraints}
     if request['mode'] == 'progress' and journal_sources:
         # Only named excerpts from the already authorized event, with no links or locators.
         excerpts = {}
@@ -144,10 +169,10 @@ def run_event(store, payload, *, user_id, projects, directions=(), discover, ana
                               ("recommendation_event", key, json.dumps(event))).rowcount
     if not inserted:
         event = store.get("recommendation_event", key)
+        authorize_event(event, key, user_id, projects, directions)
         # Only a worker that recovered this exact job under its singleton lock may continue it.
         if resume_event_id != key or event['status'] != 'processing':
             return event
-        authorize(event['input'], user_id, projects, directions)
         if event['input'] != request:
             raise ValueError('Interrupted recommendation does not match the saved request')
     return _complete_event(store, event, discover=discover, analyze=analyze, should_stop=should_stop,
@@ -170,13 +195,12 @@ def _update_synthesis(event, synthesize):
 
 def _complete_event(store, event, *, discover, analyze=None, should_stop=None, synthesize=None, on_progress=None,
                     rediscover=False):
-    request, key, user_id = event['input'], event['event_id'], event['user_id']
+    request, key = event['input'], event['event_id']
     try:
         saved_discovery = None if rediscover else event.get('discovery')
         result = DiscoveryResult.model_validate(saved_discovery if saved_discovery is not None else
                                                 discover(request)).model_dump(mode="json")
-        if (result["request_id"], result["user_id"]) != (request["request_id"], user_id):
-            raise ValueError("Discovery request mismatch")
+        _check_discovery(result, request)
         if rediscover:
             event.update(reason='processing', errors=[])
         event["discovery"] = result
@@ -187,8 +211,6 @@ def _complete_event(store, event, *, discover, analyze=None, should_stop=None, s
             store.put("recommendation_event", key, event)
             return event
         papers = {p["paper_id"]: p for p in result["candidates"]}
-        questions = {q["id"] for q in request["research_questions"]}
-        question_refs = {q['id']: set(q['source_refs']) for q in request['research_questions']}
         recommendations = result["recommendations"]
         processed = {row['paper_id'] for row in (*event['analyses'], *event['errors'])}
         if on_progress and analyze and recommendations:
@@ -203,12 +225,6 @@ def _complete_event(store, event, *, discover, analyze=None, should_stop=None, s
             paper = papers[recommendation["paper_id"]]
             if paper['paper_id'] in processed:
                 continue
-            if not set(recommendation["question_ids"]) <= questions:
-                raise ValueError("Unknown question reference")
-            for qid in recommendation['question_ids']:
-                refs = recommendation['source_refs'].get(qid, [])
-                if not refs or not set(refs) <= question_refs[qid]:
-                    raise ValueError('Recommendation question evidence mismatch')
             if analyze:
                 resolve_paper_version(store, event, paper, analyze)
                 if should_stop and should_stop():
@@ -294,8 +310,8 @@ def _start_recovery(store, event, revision, attempt, **changes):
 def recover_discovery(store, key, *, user_id, projects, directions=(), discover, analyze=None, should_stop=None):
     """Retry explicit unsuccessful discovery while retaining every previous attempt."""
     event = store.get('recommendation_event', key)
-    request = RecommendationRequest.model_validate(event['input']).model_dump(mode='json')
-    authorize(request, user_id, projects, directions)
+    authorize_event(event, key, user_id, projects, directions)
+    RecommendationRequest.model_validate(event['input'])
     attempts = event.get('discovery_recovery_attempts', 0)
     old = event['discovery']
     if (event['status'] not in ('failed', 'partial') or event['analyses']
@@ -317,7 +333,7 @@ def recover_analysis(store, key, *, user_id, projects, directions=(), analyze, m
     """Recover unfinished readings explicitly, retaining useful results and prior attempts."""
     event = store.get('recommendation_event', key)
     request = event['input']
-    authorize(request, user_id, projects, directions)
+    authorize_event(event, key, user_id, projects, directions)
     if max_attempts is not None and (type(max_attempts) is not int or max_attempts < 1):
         raise ValueError('Recovery attempts must be positive')
     attempts = event.get('recovery_attempts', 0)
@@ -327,6 +343,8 @@ def recover_analysis(store, key, *, user_id, projects, directions=(), analyze, m
         raise ValueError('Recovery attempt budget exhausted')
     if not event['discovery']:
         raise ValueError('No discovery checkpoint; do not retry downstream')
+    _check_discovery(event['discovery'], request)
+
     def needs_reading(a):
         if a['status'] == 'partial' and not a['claims'] and 'semantic_review_unavailable' in a['warnings']:
             return True
