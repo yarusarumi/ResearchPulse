@@ -119,6 +119,8 @@ def build_seed_objects(
         raise ValueError("Pool is not an object")  # noqa: TRY004
     if pool.get("project_id") != project:
         raise ValueError("Pool does not belong to project")
+    if pool.get("pool_id", pool_id) != pool_id:
+        raise ValueError("Pool key does not match its stored identity")
 
     latest = _latest_reference(store, project, active_key)
     mapping = None

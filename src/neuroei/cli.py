@@ -6,6 +6,7 @@ import platform
 import sys
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from datetime import date, datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -141,21 +142,20 @@ def run(args, config):
                 raise ValueError('账号不存在')
             accounts.set_password(store, account['user_id'], args.password or prompt_password())
             emit({'changed': True, 'username': account['username']})
-        elif args.action in ('disable', 'enable'):
+        elif args.action in ('disable', 'enable', 'delete'):
             account = accounts.by_login(store, args.username)
             if account is None:
                 raise ValueError('账号不存在')
-            accounts.set_disabled(store, account['user_id'], args.action == 'disable')
-            emit({'username': account['username'], 'disabled': args.action == 'disable'})
-        elif args.action == 'delete':
-            account = accounts.by_login(store, args.username)
-            if account is None:
-                raise ValueError('账号不存在')
-            admins = [a for a in accounts.accounts(store) if a['role'] == 'admin' and not a['disabled']]
-            if account['role'] == 'admin' and len(admins) <= 1:
-                raise ValueError('不能删除唯一的管理员账号')
-            accounts.delete(store, account['user_id'])
-            emit({'deleted': True, 'username': account['username']})
+            if args.action != 'enable' and account['role'] == 'admin' and not account['disabled']:
+                admins = [a for a in accounts.accounts(store) if a['role'] == 'admin' and not a['disabled']]
+                if len(admins) <= 1:
+                    raise ValueError('不能停用或删除唯一的管理员账号')
+            if args.action == 'delete':
+                accounts.delete(store, account['user_id'])
+                emit({'deleted': True, 'username': account['username']})
+            else:
+                accounts.set_disabled(store, account['user_id'], args.action == 'disable')
+                emit({'username': account['username'], 'disabled': args.action == 'disable'})
         else:
             account = accounts.by_login(store, args.username)
             if account is None:
@@ -173,11 +173,23 @@ def run(args, config):
     if args.command == "doctor":
         emit(doctor(config))
         return
-    if args.command == "project" and args.action == "changes":
-        from .profile_changes import compare_profiles
-        store = Store(config.data_dir, read_only=True)
-        emit(compare_profiles(load_profile(store, args.project, approved=True),
-                              load_profile(store, args.project, approved=False)))
+    if args.command == "runs":
+        if args.limit <= 0:
+            raise ValueError("Run history limit must be positive")
+        if not (config.data_dir / "neuroei.sqlite3").is_file():
+            emit([])
+            return
+        with closing(Store(config.data_dir, read_only=True)) as store:
+            emit(sorted(store.list("run"), key=lambda row: datetime.fromisoformat(row["started_at"]).timestamp())[-args.limit:])
+        return
+    if args.command == "project" and args.action in ("show", "changes"):
+        with closing(Store(config.data_dir, read_only=True)) as store:
+            if args.action == "show":
+                emit(load_profile(store, args.project, approved=not args.preview).model_dump())
+            else:
+                from .profile_changes import compare_profiles
+                emit(compare_profiles(load_profile(store, args.project, approved=True),
+                                      load_profile(store, args.project, approved=False)))
         return
     if args.command == "evaluate-benchmark":
         from .evaluation import evaluate_benchmark
@@ -252,7 +264,9 @@ def run(args, config):
         return
     if args.command == "feedback-view":
         store = Store(config.data_dir)
-        emit(feedback_channels([FeedbackEvent.model_validate(e) for e in store.list("feedback")],
+        events = [FeedbackEvent.model_validate(e) for e in store.list("feedback")
+                  if e.get("project_id") == args.project and e.get("user_id") == args.user]
+        emit(feedback_channels(events,
              project_id=args.project, user_id=args.user, cutoff=datetime.fromisoformat(args.before)))
         return
     if args.command == "publish":
@@ -310,9 +324,6 @@ def run(args, config):
                 emit({"run_id": run_id, "project": profile.project_id, "version": profile.version,
                       "facts": len(profile.facts), "unresolved": profile.unresolved,
                       "unread_items": snapshot["unread_items"], "approval": "pending"})
-            elif args.action == "show":
-                profile = load_profile(store, args.project, approved=not args.preview)
-                emit(profile.model_dump())
             elif args.action == "approve":
                 approve(store, args.project, args.version, args.reviewer)
                 emit({"approved": args.version, "reviewer": args.reviewer})
@@ -347,6 +358,12 @@ def run(args, config):
             pool = store.get("pool", args.pool)
             if pool["project_id"] != args.project:
                 raise ValueError("Candidate pool belongs to another project")
+            if args.command == "daily":
+                day = date.fromisoformat(args.date)
+                if day.isoformat() != args.date:
+                    raise ValueError("Daily report date must use YYYY-MM-DD")
+                if date.fromisoformat(pool["until"]) > day:
+                    raise ValueError("Candidate pool is from a future reporting window")
             # Latest version per ID is preferred for recommendation, old versions remain in the pool.
             papers = [PaperRecord.model_validate(p) for p in pool["papers"]]
             latest = {}
@@ -392,8 +409,6 @@ def run(args, config):
             event_id = uuid.uuid4().hex
             store.put("feedback", event_id, event.model_dump(mode="json"), immutable=True)
             emit({"feedback_id": event_id, "learning_enabled": False})
-        elif args.command == "runs":
-            emit(sorted(store.list("run"), key=lambda record: record["started_at"])[-args.limit:])
         record["status"] = "completed"
     except Exception as exc:
         record["status"], record["error_type"] = "failed", type(exc).__name__

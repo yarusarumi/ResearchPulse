@@ -3,7 +3,7 @@ import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from .evidence_selection import select_evidence
@@ -188,7 +188,7 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
             raise ValueError('Resume must use the original reader backend; inspect before controller migration')
         reader_release = record.get('reader_release')
     elif previous and not new_version:
-        record=sorted(previous,key=lambda x:x['started_at'])[-1]  # noqa: FURB192 - preserve the last stored item on timestamp ties
+        record = max(reversed(previous), key=lambda x: datetime.fromisoformat(x['started_at']).timestamp())
         if experimental and record.get('interest_mapping') != interest_mapping:
             raise ValueError('Existing experiment uses another interest mapping identity')
         if pool_id and record.get('pool_id') and record['pool_id'] != pool_id:

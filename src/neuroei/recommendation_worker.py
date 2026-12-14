@@ -30,7 +30,7 @@ class RequestRanker:
     paid_model_calls = 0
 
     def __init__(self, store, encoder, *, revision, audit_ref, aliases=None, review_calls=0, fulltext_rescue=False):
-        if review_calls not in (0, 1):
+        if type(review_calls) is not int or review_calls not in (0, 1):
             raise ValueError('Discovery review call cap must be zero or one')
         self.store, self.encoder, self.revision, self.audit_ref = store, encoder, revision, audit_ref
         self.review_calls = review_calls
@@ -165,6 +165,8 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
                 previous = store.get('recommendation_event', snapshot['event_id'])
                 names, wechat = saved_source_plan(previous['discovery'])
                 ranker = ranker_factory(None, 'discovery-recovery:'+job['job_id'])
+                if isinstance(ranker, RequestRanker):
+                    ranker.should_stop = stop_requested
                 def retry_discovery(request):
                     audit = previous['discovery'].get('audit', {})
                     if source_planner is not None:
@@ -182,12 +184,15 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
                    if web_factory and retry_discovery and previous_selection.get('web-fallback', True) else None)
             codex_recovery = (source_recovery_factory(job) if source_recovery_factory and retry_discovery
                               and previous_selection.get('web-fallback', True) else None)
+            if web is not None and hasattr(web, 'should_stop'):
+                web.should_stop = stop_requested
             def report_reading(done, total):
                 save_job_progress(store, job, 'reading' if done < total else 'finalizing',
                                   15 + 80 * done // total, done=done, total=total)
             try:
                 return recover_readings(store, snapshot['event_id'], account['user_id'],
-                                        reader_factory=reader_factory, discover=retry_discovery, report=report_reading)
+                                        reader_factory=reader_factory, discover=retry_discovery, report=report_reading,
+                                        should_stop=stop_requested)
             finally:
                 if web:
                     web.close()
@@ -588,7 +593,7 @@ def execute_understanding(store, job, account, *, max_calls, should_stop=None):
             client.close()
 
 
-def recover_readings(store, event_id, user_id, *, reader_factory, discover=None, report=None):
+def recover_readings(store, event_id, user_id, *, reader_factory, discover=None, report=None, should_stop=None):
     """Explicit one-attempt recovery; discovery retry is restricted to empty failures."""
     from .directions import load_direction
     from .recommendation_events import recover_analysis, recover_discovery
@@ -617,6 +622,8 @@ def recover_readings(store, event_id, user_id, *, reader_factory, discover=None,
         reader_job['reading_recovery_attempt'] = f"{event_id}:{event.get('recovery_attempts', 0) + 1}"
     reader = reader_factory(reader_job)
     try:
+        if should_stop and getattr(reader, 'client', None):
+            reader.client.should_stop = should_stop
         if discover is None:
             from .recommendation_synthesis import synthesize_recommendations
 
@@ -624,11 +631,11 @@ def recover_readings(store, event_id, user_id, *, reader_factory, discover=None,
                 return synthesize_recommendations(request, analyses, reader.client)
 
             recovered = recover_analysis(store, event_id, user_id=user_id, projects=projects,
-                                         directions=directions, analyze=reader, report=report,
+                                         directions=directions, analyze=reader, report=report, should_stop=should_stop,
                                          synthesize=synthesize if getattr(reader, 'client', None) else None)
         else:
             recovered = recover_discovery(store, event_id, user_id=user_id, projects=projects,
-                                          directions=directions, discover=discover, analyze=reader)
+                                          directions=directions, discover=discover, analyze=reader, should_stop=should_stop)
         for job in store.list('recommendation_job'):
             if job.get('event_id') == event_id and job['user_id'] == user_id:
                 store.audit(job['job_id'], {'event': 'discovery_recovered' if discover else 'reading_recovered', 'previous_status': job['status'],
@@ -821,7 +828,7 @@ def run_loop(store, sources, execute, *, once=False, paid_model_calls_enabled=Fa
         pulse.start()
         try:
             while not shutdown.is_set():
-                result = process_one(store, execute=execute)
+                result = process_one(store, execute=execute, recommendations_enabled=recommendations_enabled)
                 if result:
                     print(json.dumps({k: result[k] for k in ('job_id', 'status', 'reason')}, ensure_ascii=False), flush=True)
                 if once:

@@ -47,8 +47,9 @@ def save_direction_for_account(store, account, payload):
                 raise ValueError('Each explicit query needs its question links')
             linked = set()
             for indices in links.values():
-                if not isinstance(indices, list) or not indices or any(
-                        type(i) is not int or not 1 <= i <= len(checked.questions) for i in indices):
+                if (not isinstance(indices, list) or not indices or any(
+                        type(i) is not int or not 1 <= i <= len(checked.questions) for i in indices)
+                        or len(set(indices)) != len(indices)):
                     raise ValueError('Invalid question numbers')
                 linked.update(indices)
             if linked != set(range(1, len(checked.questions)+1)):
@@ -187,9 +188,12 @@ def direction_recommendation_history(store, request):
     if request['mode'] != 'direction_daily':
         return ()
     keys = set()
-    for row in store.select('recommendation_event', ('user_id', 'direction_id', 'mode', 'discovery'),
+    as_of = datetime.fromisoformat(request['as_of'])
+    for row in store.select('recommendation_event', ('user_id', 'direction_id', 'created_at', 'discovery'),
                             decode=('discovery',)):
         if (row['user_id'], row['direction_id']) != (request['user_id'], request['direction_id']):
+            continue
+        if row['created_at'] and datetime.fromisoformat(row['created_at']) > as_of:
             continue
         discovery = row['discovery'] or {}
         if discovery.get('request_id') == request['request_id']:

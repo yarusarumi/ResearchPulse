@@ -275,7 +275,7 @@ def has_resolvable_versions(event, *, open_access=False):
                for p in event['discovery']['candidates'])
 
 
-def recover_discovery(store, key, *, user_id, projects, directions=(), discover, analyze=None):
+def recover_discovery(store, key, *, user_id, projects, directions=(), discover, analyze=None, should_stop=None):
     """Retry explicit unsuccessful discovery while retaining every previous attempt."""
     event = store.get('recommendation_event', key)
     request = RecommendationRequest.model_validate(event['input']).model_dump(mode='json')
@@ -294,14 +294,14 @@ def recover_discovery(store, key, *, user_id, projects, directions=(), discover,
     event.update(status='processing', reason='recovering_discovery', discovery=None, errors=[],
                  discovery_recovery_attempts=attempts+1)
     store.put('recommendation_event', key, event)
-    recovered = _complete_event(store, event, discover=discover, analyze=analyze)
+    recovered = _complete_event(store, event, discover=discover, analyze=analyze, should_stop=should_stop)
     recovered['discovery_recovered_at'] = datetime.now(UTC).isoformat()
     store.put('recommendation_event', key, recovered)
     return recovered
 
 
 def recover_analysis(store, key, *, user_id, projects, directions=(), analyze, max_attempts=None, report=None,
-                     synthesize=None):
+                     synthesize=None, should_stop=None):
     """Recover unfinished readings explicitly, retaining useful results and prior attempts."""
     event = store.get('recommendation_event', key)
     request = event['input']
@@ -343,6 +343,8 @@ def recover_analysis(store, key, *, user_id, projects, directions=(), analyze, m
     if report:
         report(0, len(pending))
     for done, paper in enumerate(pending, 1):
+        if should_stop and should_stop():
+            break
         event['errors'] = [e for e in event['errors'] if e['paper_id'] != paper['paper_id']]
         resolve_paper_version(store, event, paper, analyze)
         if paper['paper_version'] not in paper['versions']:
@@ -359,11 +361,17 @@ def recover_analysis(store, key, *, user_id, projects, directions=(), analyze, m
             report(done, len(pending))
     recovered_claims = any(analysis['paper_id'] not in finished and analysis['claims']
                            for analysis in event['analyses'])
-    if synthesize and recovered_claims:
+    if synthesize and recovered_claims and not (should_stop and should_stop()):
         _update_synthesis(event, synthesize)
     complete = (event['discovery']['status'] == 'completed' and not event['errors']
+                and len(event['analyses']) == len(question_ids)
                 and all(a['status'] == 'completed' for a in event['analyses']))
     event.update(status='completed' if complete else 'partial', reason='results' if complete else 'analysis_incomplete')
+    if should_stop and should_stop():
+        event.update(status='partial', reason='canceled')
+        event['warnings'] = list(dict.fromkeys([*event.get('warnings', []), 'canceled_by_user']))
+    else:
+        event['warnings'] = [w for w in event.get('warnings', []) if w != 'canceled_by_user']
     _mark_incomplete_synthesis(event)
     event['recovered_at'] = datetime.now(UTC).isoformat()
     store.put('recommendation_event', key, event)
@@ -444,7 +452,7 @@ def _member_analysis(analysis, question_ids):
     return row
 
 
-def member_event(event):
+def member_event(event, *, workbench=False):
     row = dict(event)
     _mark_incomplete_synthesis(row)
     internal = {'required_calls', 'allowed_calls', 'model_calls', 'execution_metadata', 'provider_audit_refs',
@@ -454,11 +462,21 @@ def member_event(event):
         audit = discovery.get('audit', {})
         coverage = ('official_source_plan', 'journal_source_plan', 'web_fallback_runs', 'wechat_account_articles')
         row['discovery'] = {**discovery, 'audit': {key: audit[key] for key in coverage if key in audit}}
+        if workbench:
+            # The history view needs the recommended documents and any records
+            # shown in the version, error, synthesis and PubMed panels.
+            visible = {item.get('paper_id') for items in (discovery.get('recommendations', []),
+                       event.get('version_checks', []), event.get('errors', [])) for item in items}
+            visible.update(ref.get('paper_id') for insight in (event.get('synthesis') or {}).get('insights', [])
+                           for ref in insight.get('references', []))
+            row['discovery']['candidates'] = [paper for paper in discovery.get('candidates', [])
+                if paper['paper_id'] in visible or any(s.get('source', '').startswith('pubmed-exact:')
+                                                     for s in paper.get('sources', []))]
     if analyses := event.get('analyses'):
         questions = {r['paper_id']: r.get('question_ids', ()) for r in
                      (event.get('discovery') or {}).get('recommendations', [])}
         row['analyses'] = [_member_analysis(a, questions.get(a['paper_id'], ())) for a in analyses]
     for key in ('before_recovery', 'before_discovery_recovery'):
         if key in event:
-            row[key] = member_event(event[key])
+            row[key] = member_event(event[key], workbench=workbench)
     return row

@@ -177,6 +177,8 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
         from .research_workspace import analysis_snapshot
 
         snapshot = analysis_snapshot(store, account, payload['project_id'])
+        if analysis_mode == 'manual' and not snapshot.get('feishu'):
+            raise ValueError('项目未关联飞书文件夹，无法读取指定的日报行。请重新选择资料。')
         snapshot['analysis_mode'] = analysis_mode
         snapshot['auto_dispatch'] = bool(payload.get('auto_dispatch', False))
         snapshot['auto_email'] = bool(payload.get('auto_email', False))
@@ -226,7 +228,9 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
                     selection = payload.get('manual_selection')
                     if not isinstance(selection, dict) or set(selection) != {'source_id', 'revision', 'line_start', 'line_end'}:
                         raise ValueError('请选择要分析的日报文件与起止行。')
-                    start, end = int(selection['line_start']), int(selection['line_end'])
+                    start, end = selection['line_start'], selection['line_end']
+                    if type(start) is not int or type(end) is not int:
+                        raise ValueError('请使用整数行号选择日报内容。')
                     if start < 1 or end < start or end - start + 1 > MAX_MANUAL_LINES:
                         raise ValueError('每次最多选择 400 行日报内容。')
                     try:
@@ -360,6 +364,14 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
 
         db.execute('BEGIN IMMEDIATE')
         require_active(store, project_id=snapshot.get('project_id'), direction_id=snapshot.get('direction_id'), db=db)
+        if not scheduled_project_daily and action in ('progress', 'reading_recovery', 'discovery_recovery'):
+            # A queued attempt canceled before it reached an event must not consume the user's retry.
+            while row := db.execute("SELECT body FROM objects WHERE kind='recommendation_job' AND id=?", (key,)).fetchone():
+                prior = json.loads(row[0])
+                if prior['status'] != 'canceled' or prior.get('event_id') or prior.get('started_at'):
+                    break
+                key = sha256((key+':restart-canceled-review').encode()).hexdigest()[:32]
+            job['job_id'] = key
         if action == 'project_understanding':
             matched_resume = False
             while row := db.execute("SELECT body FROM objects WHERE kind='recommendation_job' AND id=?", (key,)).fetchone():
@@ -552,6 +564,8 @@ def cancel(store, account, job_id):
             raise ValueError('Job already finished')
         previous = job['status']
         job.update(status='canceled', reason='canceled_by_user', canceled_at=now())
+        if previous == 'queued':
+            job['ended_at'] = job['canceled_at']
         db.execute("UPDATE objects SET body=? WHERE kind='recommendation_job' AND id=?",
                    (json.dumps(job), job['job_id']))
     event_id = job.get('event_id')
@@ -634,11 +648,13 @@ def _automatic_followup(store, job, account=None):
     persist_job(store, job)
 
 
-def process_one(store, *, execute):
+def process_one(store, *, execute, recommendations_enabled=True):
     """Claim atomically; interrupted jobs remain processing for explicit inspection."""
     with store.transaction() as db:
         row = db.execute("SELECT id,body FROM objects WHERE kind='recommendation_job' "
-                         "AND json_extract(body,'$.status')='queued' ORDER BY json_extract(body,'$.created_at') LIMIT 1").fetchone()
+                         "AND json_extract(body,'$.status')='queued' "
+                         "AND (? OR json_extract(body,'$.action') IN ('project_understanding','project_understanding_retry')) "
+                         "ORDER BY json_extract(body,'$.created_at') LIMIT 1", (recommendations_enabled,)).fetchone()
         if not row:
             return None
         key, body = row
