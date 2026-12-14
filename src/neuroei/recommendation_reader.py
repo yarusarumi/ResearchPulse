@@ -23,8 +23,8 @@ READING_OUTPUT_TOKENS = 65_536
 class ConfiguredReader:
     def __init__(self, store, job, manifest, *, artifacts_path=None, embedding_model_path=None,
                  max_model_calls=0, fetch_fulltexts=False, fulltext_transport=None, open_access_fallback=False):
-        if not 0 <= max_model_calls <= MAX_READING_CALLS:
-            raise ValueError(f'Per-job reading call cap must be 0..{MAX_READING_CALLS}')
+        if type(max_model_calls) is not int or not 0 <= max_model_calls <= MAX_READING_CALLS:
+            raise ValueError(f'Per-job reading call cap must be an integer in 0..{MAX_READING_CALLS}')
         self.store, self.job, self.manifest = store, job, manifest
         self.artifacts_path, self.embedding_model_path = artifacts_path, embedding_model_path
         self.fetch_fulltexts, self.fulltext_transport = fetch_fulltexts, fulltext_transport

@@ -1,7 +1,7 @@
-"""Explain quote migration failures without relaxing the analysis evidence gate."""
+"""Exact quote binding and separate presentation-only migration diagnostics."""
 import re
 
-from .html_reader import ArxivHTML
+_QUANTITY = re.compile(r"[+\-−–]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-−–]?\d+)?")
 
 
 def presentation_text(text):
@@ -12,18 +12,14 @@ def presentation_text(text):
 
 
 def contains_quote(quote, text):
-    if not quote:
+    """Allow layout whitespace, but never cut either edge through a number."""
+    quote, text = " ".join(quote.split()), " ".join(text.split())
+    if not quote or quote not in text:
         return False
-    for match in re.finditer(re.escape(quote), text):
-        before, after = text[:match.start()], text[match.end():]
-        if quote[0].isdigit() and before and before[-1] in "0123456789.-−":
-            continue
-        if quote[-1].isdigit() and after and after[0] in "0123456789.":
-            continue
-        if len(quote) > 1 and quote[-1] == "." and quote[-2].isdigit() and after[:1].isdigit():
-            continue
+    if quote == text:
         return True
-    return False
+    interior = {pos for number in _QUANTITY.finditer(text) for pos in range(number.start() + 1, number.end())}
+    return any(m.start() not in interior and m.end() not in interior for m in re.finditer(re.escape(quote), text))
 
 
 def locate_quote(quote, records, *, original_records=(), expected_anchor=None):
@@ -42,8 +38,7 @@ def locate_quote(quote, records, *, original_records=(), expected_anchor=None):
     if hits:
         result["original_text"] = next((t for a, t in hits if a == expected_anchor), hits[0][1])
         result["historical_anchor_mismatch"] = bool(expected_anchor and expected_anchor not in result["original_anchors"])
-    exact = [r["block_id"] for r in records if contains_quote(
-             re.sub(r"\s+", " ", quote).strip(), re.sub(r"\s+", " ", r["text"]).strip())]
+    exact = [r["block_id"] for r in records if contains_quote(quote, r["text"])]
     if exact:
         return {**result, "status": "exact", "block_ids": exact}
     formatted = [r["block_id"] for r in records if contains_quote(target, presentation_text(r["text"]))]
@@ -66,6 +61,8 @@ def locate_quote(quote, records, *, original_records=(), expected_anchor=None):
 
 def original_html_records(html):
     # Reuse existing located HTML parser for diagnostic comparison only, not table/fulltext fallback.
+    from .html_reader import ArxivHTML
+
     parser = ArxivHTML()
     parser.feed(html)
     return parser.records

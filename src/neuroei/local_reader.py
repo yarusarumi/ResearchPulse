@@ -81,11 +81,22 @@ def _worker_alive(process_id, job_path):
                     for left, right in zip(arguments, arguments[1:], strict=False)))
 
 
+def _check_pdf_end(path):
+    # A connection can close cleanly on a short response without a Content-Length.
+    with path.open('rb') as stream:
+        stream.seek(max(0, path.stat().st_size - 1024))
+        if not stream.read().rstrip().endswith(b'%%EOF'):
+            raise ValueError('PDF incomplete or missing its final marker')
+
+
 def _ensure_pdf(pdf_path, pid, job_id):
     if pdf_path.exists():
+        if pdf_path.stat().st_size > PDF_LIMIT:
+            raise ValueError('Cached PDF exceeds size budget')
         with pdf_path.open('rb') as stream:
             if stream.read(5) != b'%PDF-':
                 raise ValueError('Cached PDF header invalid; an existing PDF is never overwritten')
+        _check_pdf_end(pdf_path)
         return
     part = pdf_path.with_name(pdf_path.name + '.' + job_id + '.part')
     if part.exists():
@@ -93,11 +104,15 @@ def _ensure_pdf(pdf_path, pid, job_id):
     pdf_path.parent.mkdir(parents=True, exist_ok=True)
     request = Request('https://arxiv.org/pdf/' + pid, headers={'Accept-Encoding': 'identity'})
     with urlopen(request, timeout=45) as response:
+        if response.status != 200 or 'content-range' in response.headers:
+            raise ValueError('Expected complete official PDF response')
         expected = int(response.headers.get('content-length', '0'))
+        if expected > PDF_LIMIT:
+            raise ValueError('PDF size budget exceeded')
         count = 0
         with part.open('xb') as stream:
             while chunk := response.read(_CHUNK):
-                if not count and b'%PDF-' not in chunk[:1024]:
+                if not count and not chunk.startswith(b'%PDF-'):
                     raise ValueError('Official response is not PDF')
                 count += len(chunk)
                 if count > PDF_LIMIT:
@@ -105,6 +120,7 @@ def _ensure_pdf(pdf_path, pid, job_id):
                 stream.write(chunk)
     if not count or part.stat().st_size != count or (expected and count != expected):
         raise ValueError('Incomplete PDF retained as partial')
+    _check_pdf_end(part)
     if pdf_path.exists():
         raise ValueError('A PDF appeared during download; the partial file is retained')
     os.replace(part, pdf_path)
@@ -121,14 +137,16 @@ def _write_input(job_path, data):
 def read_local(config, profile, paper, *, release, budget=4, job_id=None,
                resume_only=False, observation_timeout=600):
     """Run or re-observe one bounded CPU reader job on the Linux server itself."""
-    if not re.fullmatch(r'[a-zA-Z0-9_-]+', release):
+    if not isinstance(release, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', release):
         raise ValueError('Explicit deployed reader release required')
     if (not re.fullmatch(r'arxiv:\d{4}\.\d{4,5}', paper.paper_id)
-            or not re.fullmatch(r'v\d+', paper.version)):
+            or not re.fullmatch(r'v[1-9]\d*', paper.version)):
         return {'status': 'unavailable', 'error_type': 'UnsupportedOfficialPdfAcquisition',
                 'llm_requests': 0}
-    job_id = job_id or 'job-' + uuid.uuid4().hex
-    if not re.fullmatch(r'job-[a-f0-9]{32}', job_id) or type(budget) is not int or not 1 <= budget <= 6:
+    if job_id is None and not resume_only:
+        job_id = 'job-' + uuid.uuid4().hex
+    if (not isinstance(job_id, str) or not re.fullmatch(r'job-[a-f0-9]{32}', job_id)
+            or type(budget) is not int or not 1 <= budget <= 6):
         raise ValueError('Explicit safe reader job and bounded budget required')
     if type(resume_only) is not bool:
         raise ValueError('Explicit reader resume mode required')

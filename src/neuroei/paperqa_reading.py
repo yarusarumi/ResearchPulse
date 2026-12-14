@@ -15,6 +15,7 @@ from pydantic import Field
 
 from .config import StrictModel
 from .llm import ModelFailure
+from .quote_locations import contains_quote
 
 READING_INPUT_BYTES_PER_PAPER = 400_000
 READING_FOLLOWUP_POLICY = "one-round-actionable-conditions-and-limitations-v2"
@@ -48,7 +49,9 @@ SECTION_ROUTING_PROMPT = (
     "fully retrieved. A locator and preview only describe where to read next. Do not answer the question, infer "
     "numeric values, or invent a source. Use an empty list if no locator is plausibly relevant."
 )
-TABLE_REFERENCE = re.compile(r"\b(supplementary\s+)?table\s+(\d+)\b", flags=re.IGNORECASE)
+TABLE_REFERENCE = re.compile(
+    r"(?<![a-z0-9_])(supplementary\s+|补充\s*)?(?:table\s+|表\s*)(\d+)(?![a-z0-9_]|\.\d)",
+    flags=re.IGNORECASE)
 FOLLOWUP_PROMPT = (
     "For a quantitative result, check the metric's numerator and denominator, the sample or inference unit, "
     "the number and role of independent runs or seeds, and the exact baseline/control and protocol. "
@@ -63,11 +66,12 @@ FOLLOWUP_PROMPT = (
 def source_chunks(records, max_chars=3000):
     """Keep complete tables; coalesce adjacent inline fragments without losing source IDs."""
     chunks = []
-    table_prefixes = [re.sub(r"\s+", " ", r["text"]).strip() for r in records if r.get("label") == "table"]
+    table_prefixes = [" ".join(r["text"].split()) for r in records if r.get("label") == "table"]
     for record in records:
-        if record.get("label") == "caption" and any(t.startswith(re.sub(r"\s+", " ", record["text"]).strip())
-                                                                   for t in table_prefixes):
-            continue  # The complete table chunk already contains this exact caption.
+        if record.get("label") == "caption":
+            caption = " ".join(record["text"].split())
+            if any(t == caption or t.startswith(caption + " ") for t in table_prefixes):
+                continue  # A table containing the complete caption, not just a prefix such as Table 1 in Table 10.
         paragraph = f"SOURCE {record['evidence_id']}\n{record['text']}"
         if (chunks and record.get("label") != "table" and chunks[-1]["label"] != "table"
                 and record.get("section") == chunks[-1]["section"]
@@ -262,8 +266,9 @@ def explicit_table_ids(records, query):
     for record in records:
         if record.get("label") != "table":
             continue
-        match = TABLE_REFERENCE.match(record["text"])
-        if match and (bool(match[1]), match[2]) in references and record["text"][match.end():].lstrip().startswith(":"):
+        text = record["text"].lstrip()
+        match = TABLE_REFERENCE.match(text)
+        if match and (bool(match[1]), match[2]) in references and text[match.end():].lstrip().startswith((":", "：", ".", "。")):
             linked.append(record["evidence_id"])
     return linked
 
@@ -368,8 +373,7 @@ def followup_queries(provider, question_ids):
         if not claim.experimental:
             continue
         table = TABLE_REFERENCE.search(claim.text)
-        local_table = re.search(r"(\u8868)\s*(\d+)\b", claim.text)
-        table_name = table[0] if table else f"Table {local_table[2]}" if local_table else None
+        table_name = (("Supplementary " if table[1] else "") + f"Table {table[2]}") if table else None
         missing = [field for field, value in claim.conditions.model_dump().items() if value is None]
         for qid in claim.question_ids:
             if qid not in question_ids:
@@ -462,9 +466,8 @@ def resolve_context_citations(reading, contexts, records):
             if native in evidence:
                 continue  # A canonical ID is binding; never rebind a wrong locator globally.
             group = groups.get(native, [])
-            quote = " ".join(support.quote.split())
-            hits = [eid for eid in group[0]["source_ids"] if eid in evidence and quote
-                    and quote in " ".join(evidence[eid]["text"].split())] if len(group) == 1 else []
+            hits = [eid for eid in group[0]["source_ids"] if eid in evidence
+                    and contains_quote(support.quote, evidence[eid]["text"])] if len(group) == 1 else []
             event = {"claim_id": claim.claim_id, "native_context_id": native, "quote": support.quote,
                      "status": "resolved_unique_exact" if len(hits) == 1 else "unresolved_or_ambiguous"}
             if len(hits) == 1:

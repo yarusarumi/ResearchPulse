@@ -17,6 +17,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .llm import ModelFailure
+from .quote_locations import contains_quote
 from .table_quality import table_quality
 from .verification import numeric_literals
 
@@ -27,10 +28,6 @@ def digest(value):
 
 def now():
     return datetime.now(UTC).isoformat()
-
-
-def normalized(text):
-    return re.sub(r"\s+", " ", text).strip()
 
 
 def numeric_values(text):
@@ -257,7 +254,7 @@ def check_condition_supports(provider, contexts, records):
             quotes = []
             for support in bound:
                 record = evidence.get(support.evidence_id)
-                if record is None or not normalized(support.quote) or normalized(support.quote) not in normalized(record["text"]):
+                if record is None or not contains_quote(support.quote, record["text"]):
                     errors.append({"field": field, "reason": "condition_quote_not_in_bound_block"})
                 else:
                     quotes.append(support.quote)
@@ -531,7 +528,7 @@ def check_reading(reading, records, question_ids):
         quotes = []
         for support in claim.supports:
             record = evidence.get(support.evidence_id)
-            if not normalized(support.quote) or record is None or normalized(support.quote) not in normalized(record["text"]):
+            if record is None or not contains_quote(support.quote, record["text"]):
                 errors.append("quote_not_in_bound_block")
             else:
                 quotes.append(support.quote)
@@ -614,13 +611,13 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
     visual_policy = pdf_visual_policy(client) if is_pdf else None
     directory = Path(cache_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    config = {"reader": "paper-analysis-v7.5", "gate_version": "literal-and-seed-scope-v4",
+    config = {"reader": "paper-analysis-v7.5", "gate_version": "literal-and-seed-scope-v5",
                 "reading": "paperqa-atomic-claims-field-grounding-v3",
-              "citation_gate": "native-scope-unique-exact-numeric-v4",
+              "citation_gate": "native-scope-unique-exact-numeric-v5",
               "provider_schema": "atomic-provider-claims-v1",
               "reading_materials": reading_materials_policy(client),
-              "retrieval": "paperqa-bge-m3-cpu-mmr-top4-table-ref-v3" if embedding_model_path else
-                           "paperqa-sparse-mmr-4096-top4-table-ref-v3",
+              "retrieval": "paperqa-bge-m3-cpu-mmr-top4-table-ref-v4" if embedding_model_path else
+                           "paperqa-sparse-mmr-4096-top4-table-ref-v4",
               "embedding_model_path": str(embedding_model_path) if embedding_model_path else None,
               "model_input_byte_budget": 200000,
               "max_characters": max_characters,

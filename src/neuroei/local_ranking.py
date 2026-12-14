@@ -99,10 +99,13 @@ def rank_local(config, profile, papers, mapping, *, release, job_id,
             or not 0 <= observation_timeout <= 600):
         raise ValueError('Observation timeout must be a finite number of seconds within 0..600')
     mapping = validate_mapping(profile, mapping)
+    # The worker returns candidate IDs without versions. Each must identify a single input.
+    paper_ids = {p.paper_id for p in papers}
+    if len(paper_ids) != len(papers):
+        raise ValueError('Ranking requires unique paper IDs')
     payload = _job_payload(profile, papers, mapping, release=release, job_id=job_id)
     data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     paper_versions = [[p.paper_id, p.version] for p in papers]
-    paper_ids = {p.paper_id for p in papers}
     if not _linux_host():
         return _unavailable(job_id, 'UnsupportedLocalRankingHost', 'host',
                             'The server-local backend requires the Linux server itself')

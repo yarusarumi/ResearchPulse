@@ -84,4 +84,9 @@ def validate_reader_result(body: dict, saved_job: dict, expected_job: dict) -> d
                 analysis.get('paper_version')) != (job_id, identity['profile_version'],
                                                    identity['paper_id'], identity['paper_version']):
             raise ValueError('Reader analysis identities differ from the job')
+        evidence = analysis.get('evidence', [])
+        if not isinstance(evidence, list) or any(
+                not isinstance(row, dict) or (row.get('paper_id'), row.get('paper_version')) !=
+                (identity['paper_id'], identity['paper_version']) for row in evidence):
+            raise ValueError('Reader evidence paper/version differs from the job')
     return result

@@ -3,6 +3,11 @@ from typing import Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
+if __package__:
+    from .quote_locations import contains_quote
+else:  # Standalone contract validation CLI.
+    from quote_locations import contains_quote
+
 
 class Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -225,8 +230,7 @@ class AnalysisResult(Contract):
                 raise ValueError("claim missing evidence")
             for support in claim['supports']:
                 bound = evidence[support['evidence_id']]
-                quote = ' '.join(support.get('quote', '').split())
-                if not quote or quote not in ' '.join(bound.get('text', '').split()):
+                if not contains_quote(support.get('quote', ''), bound.get('text', '')):
                     raise ValueError("Quote not in bound evidence")
                 if not bound.get('document_id') or not bound.get('block_id'):
                     raise ValueError("Referenced evidence requires document and block location")

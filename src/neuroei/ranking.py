@@ -7,13 +7,20 @@ from .research import tokenize
 
 
 def cosine(left, right):
-    if not left or len(left) != len(right) or not all(math.isfinite(x) for x in [*left, *right]):
+    if not len(left) or len(left) != len(right) or not all(math.isfinite(x) for x in [*left, *right]):
         raise ValueError("Embedding dimensions/values invalid")
-    ln = math.sqrt(sum(x*x for x in left))
-    rn = math.sqrt(sum(x*x for x in right))
+    ln, rn = math.hypot(*left), math.hypot(*right)
     if not ln or not rn:
         raise ValueError("Zero embedding is not semantic evidence")
-    return sum(a*b for a, b in zip(left, right)) / (ln*rn)
+    return math.fsum((a / ln) * (b / rn) for a, b in zip(left, right))
+
+
+def _ranks(scores):
+    # A tied signal (e.g. no lexical matches) must not award points for paper ID order.
+    first = {}
+    for position, score in enumerate(sorted(scores, reverse=True), 1):
+        first.setdefault(score, position)
+    return [first[score] for score in scores]
 
 
 def hybrid_recall(papers, queries, paper_vectors, query_vectors, *, limit=30, rrf_k=60):
@@ -25,8 +32,7 @@ def hybrid_recall(papers, queries, paper_vectors, query_vectors, *, limit=30, rr
     bm25 = BM25Okapi([tokenize(p.title + " " + p.abstract) for p in papers])
     lexical = bm25.get_scores(tokenize(" ".join(queries))).tolist()
     semantic = [max(cosine(v, q) for q in query_vectors) for v in paper_vectors]
-    lists = [sorted(range(len(ids)), key=lambda i: (-values[i], ids[i])) for values in (lexical, semantic)]
-    ranks = [{index: rank for rank, index in enumerate(order, 1)} for order in lists]
+    ranks = [_ranks(lexical), _ranks(semantic)]
     rows = [{"paper_id": pid, "bm25": float(lexical[i]), "bge_cosine_max": semantic[i],
              "bm25_rank": ranks[0][i], "bge_rank": ranks[1][i],
              "rrf_score": sum(1/(rrf_k + rank[i]) for rank in ranks)} for i, pid in enumerate(ids)]

@@ -9,6 +9,7 @@ from pydantic import Field
 from .config import StrictModel
 from .llm import ModelFailure
 from .models import Claim, EvidenceRecord, Verification
+from .quote_locations import contains_quote
 from .verification import check_numbers
 
 
@@ -103,7 +104,7 @@ def paraphrase_reason(claim_text, quotes):
     return None
 
 
-GATE_VERSION = "grounding-gates-v4-comparison-ellipsis"
+GATE_VERSION = "grounding-gates-v5-quantity-boundaries"
 EXTRACTION_VERSION = "located-quality-v2"
 
 
@@ -128,7 +129,7 @@ def grounding_check(item, by_id, *, paraphrase=True):
             reasons.append("support_outside_claim_citations")
         elif by_id[support.evidence_id].quality_flags:
             reasons.append("parser_quality_review_required")
-        elif normalized(support.quote) not in normalized(by_id[support.evidence_id].text):
+        elif not contains_quote(support.quote, by_id[support.evidence_id].text):
             reasons.append("quote_not_in_source")
     if paraphrase:
         copied = paraphrase_reason(item.claim.text, [support.quote for support in item.supports])
@@ -202,12 +203,11 @@ def repair_support_locations(item, by_id):
     changes = []
     for support in repaired.supports:
         old = by_id.get(support.evidence_id)
-        quote = normalized(support.quote)
-        if old is None or quote in normalized(old.text):
+        if old is None or contains_quote(support.quote, old.text):
             continue
         matches = [e for e in by_id.values()
                    if not e.quality_flags and (e.paper_id, e.paper_version) == (old.paper_id, old.paper_version)
-                   and quote in normalized(e.text)]
+                   and contains_quote(support.quote, e.text)]
         if len(matches) != 1:
             continue
         changes.append({"from": support.evidence_id, "to": matches[0].evidence_id,
