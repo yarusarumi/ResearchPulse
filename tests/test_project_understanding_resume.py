@@ -1,12 +1,12 @@
 """Recover a durable import checkpoint using the next normal project analysis request."""
 from contextlib import closing
+from typing import ClassVar
 
 import pytest
 
 from neuroei.llm import ModelUnavailable
 from neuroei.project_understanding import JournalBatch, identity, understand
 from neuroei.store import Store
-
 
 FIRST = '2026-11-19T12:00:00+08:00'
 LATER = '2026-11-20T12:00:00+08:00'
@@ -25,7 +25,7 @@ def journal_batch(stamp, first_revision='1'):
 
 class Extractor:
     audit_ref = 'fixture-audit'
-    extraction_settings = {'model': 'fixture'}
+    extraction_settings: ClassVar = {'model': 'fixture'}
 
     def __init__(self, interrupt=None):
         self.calls = []
@@ -114,6 +114,25 @@ def test_fully_saved_batches_can_finish_after_repeated_interruption(tmp_path):
         result = run(store, Extractor())
         assert result['status'] == 'completed'
         assert result['resumed_batches'] == 3 and result['model_calls'] == 0
+
+
+def test_import_resumes_only_unprocessed_sources_after_call_limit(tmp_path):
+    with closing(Store(tmp_path)) as store:
+        for stamp, expected in [(FIRST, ['journal-a']), (LATER, ['journal-b', 'journal-c'])]:
+            extractor = Extractor()
+            result = understand(store, extractor, journal_batch(stamp), user_id='owner', project_id='project',
+                                as_of=stamp, imported_at=stamp, max_calls=len(expected))
+            assert extractor.calls == expected
+            saved = store.get('understanding_state', result['run_id'])
+            if stamp == FIRST:
+                assert result['status'] == 'partial' and result['batch_gaps']['unprocessed'] == 2
+                assert set(saved['incomplete_sources']) == {'journal-b', 'journal-c'}
+            else:
+                assert result['status'] == 'completed' and not saved['incomplete_sources']
+                assert len(saved['coverage']['method']) == 3
+        skipped = understand(store, Extractor(), journal_batch(LATER), user_id='owner', project_id='project',
+                             as_of=LATER, imported_at=LATER)
+        assert skipped['reason'] == 'no_changed_imported_journals'
 
 
 def test_import_can_restart_when_quota_returns_before_any_batch_finished(tmp_path):

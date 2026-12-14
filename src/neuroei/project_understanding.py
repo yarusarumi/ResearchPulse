@@ -14,10 +14,10 @@ from .execution import project_lock
 from .feishu_image_ocr import is_image_transcript
 from .llm import RETRYABLE_MODEL_AVAILABILITY, ModelFailure, ModelUnavailable
 from .models import SourceBlock
-from .quote_locations import contains_quote
+from .quote_locations import contains_quote, quote_start
 
 TZ = ZoneInfo("Asia/Shanghai")
-POLICY = "project-understanding-v1.6.12"
+POLICY = "project-understanding-v1.6.13"
 QUOTE_RESOLUTION_POLICY = "unique-source-span-nbsp-space-v1"
 MANUAL_SELECTION_POLICY = "feishu-manual-lines-v1"
 MAX_UNDERSTANDING_INPUT_CHARS = 180_000
@@ -91,6 +91,7 @@ class Citation(StrictModel):
     block_id: str
     quote: str = Field(min_length=1)
     _provider_location: tuple[int, int] | None = PrivateAttr(default=None)
+    _source_location: dict | None = PrivateAttr(default=None)
 
 
 class StateItem(StrictModel):
@@ -343,7 +344,7 @@ def _concept_groups_valid(groups):
     return True
 
 
-def _validate_extraction(extraction, records, prior):
+def _validate_extraction(extraction, records, prior, *, originals=None, locate=None):
     """Repair imperfect model output instead of failing the whole run.
 
     Only an extraction with no usable item and no usable need is fatal; individual
@@ -400,7 +401,15 @@ def _validate_extraction(extraction, records, prior):
                 warnings.append(f"citation_block_unknown:{item.id}:{ref.block_id} "
                                 "(Citation block does not belong to its source journal)")
                 continue
-            if ref.quote not in block.text or not contains_quote(ref.quote, block.text):
+            # Check chunk edges against the original number and preserve the
+            # selected occurrence rather than rediscovering it at publication.
+            original = originals[ref.source_id] if originals else record
+            full = next(b.text for b in original.blocks if b.block_id == ref.block_id)
+            location = locate(item.id, ref, original) if locate else None
+            start = location["quote_char_start"] if location else full.find(block.text)
+            end = start + (len(ref.quote) if location else len(block.text))
+            offset = quote_start(ref.quote, full, start=start, end=end)
+            if ref.quote not in block.text or offset < 0:
                 warnings.append(f"citation_quote_mismatch:{item.id}:{ref.block_id} "
                                 "(Citation must match an exact quotation in its cited block)")
                 continue
@@ -408,6 +417,7 @@ def _validate_extraction(extraction, records, prior):
                 warnings.append(f"citation_not_research_change:{item.id}:{ref.source_id} "
                                 "(State item must cite a research_change record)")
                 continue
+            ref._source_location = location or {"quote_char_start": offset}
             valid_refs.append(ref)
             image_refs += is_image_transcript(block.section)
             cited.add(ref.source_id)
@@ -983,7 +993,8 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
                             "run_id": run, "request_id": "progress-" + run if may_request else None,
                             "audit_ref": getattr(extractor, "audit_ref", None), "resolutions": resolutions}, immutable=True)
                         base["citation_resolution_refs"].append(resolution_ref)
-                    extraction = _validate_extraction(extraction, records, new_state["items"])
+                    extraction = _validate_extraction(extraction, records, new_state["items"], originals=originals,
+                                                      locate=getattr(extractor, "citation_location", None))
                 except UnderstandingContextBudgetExceeded:
                     raise
                 except (ValueError, RuntimeError, OSError, KeyError) as exc:
@@ -1015,9 +1026,7 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
                     for c in item.citations:
                         source = by_source[c.source_id]
                         block = next(b for b in source.blocks if b.block_id == c.block_id)
-                        locate = getattr(extractor, "citation_location", None)
-                        location = (locate(item.id, c, source) if locate is not None else
-                            {"quote_char_start": block.text.index(c.quote)})
+                        location = c._source_location
                         table_header = _table_header_for_quote(block.text, c.quote, location['quote_char_start'])
                         obj["source_refs"].append({**c.model_dump(), "version": source.content_version,
                         "document_id": block.document_id, "locator": block.model_dump(exclude={"text"}),
@@ -1127,6 +1136,7 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
         eligible = [record for record in eligible if record.source_id not in deferred_images]
         base['warnings'].append(f'feishu_image_analysis_pending:{len(deferred_images)}')
     source_records = []
+    prior_items_by_id = {i["id"]: i for i in state["items"]}
     for record in eligible:
         source_id = record.source_id
         incomplete = incomplete_sources.get(source_id, {})
@@ -1141,19 +1151,13 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
         source_items = [i["id"] for i in new_state["items"][len(state["items"]):] if any(
             c["source_id"] == record.source_id for c in i["source_refs"])]
         if old:
-            no_change = all(r["decision"] == "no_research_change" for r in all_reviews
-                            if r["source_id"] == record.source_id)
-            if no_change:
-                # A formatting-only edit advances the source checkpoint without retiring
-                # the prior scientific state or relabelling its original evidence version.
-                source_items = list(dict.fromkeys([*old["item_ids"], *source_items]))
-            else:
-                prior_items = {i["id"]: i for i in state["items"]}
-                retained = [iid for iid in old["item_ids"] if all(
-                    ref["quote"] in current_text.get(ref["block_id"], "")
-                    for ref in prior_items[iid]["source_refs"] if ref["source_id"] == record.source_id)]
-                source_items = list(dict.fromkeys([*retained, *source_items]))
-                new_state["superseded_ids"].extend(iid for iid in old["item_ids"] if iid not in retained)
+            # Preserve whitespace edits. A no-change review cannot keep a deleted
+            # quotation or make a previous number part of a different result.
+            retained = [iid for iid in old["item_ids"] if all(
+                contains_quote(ref["quote"], current_text.get(ref["block_id"], ""))
+                for ref in prior_items_by_id[iid]["source_refs"] if ref["source_id"] == source_id)]
+            source_items = list(dict.fromkeys([*retained, *source_items]))
+            new_state["superseded_ids"].extend(iid for iid in old["item_ids"] if iid not in retained)
         saved_source = {"version": record.content_version, "item_ids": source_items, "record": record.model_dump(mode="json")}
         if deferred := deferred_dated_blocks.get(source_id):
             saved_source["deferred_dated_blocks"] = deferred
@@ -1282,14 +1286,12 @@ def journals_from_snapshot(snapshot, *, user_id, project_id, available_at=None, 
     Unknown historical edit times stay null. available_at defaults to snapshot fetch time,
     so a later export cannot silently qualify as evidence available in an earlier replay.
     """
+    from .feishu_folders import section_date
+
     groups, undated = {}, 0
     for raw in snapshot["blocks"]:
         block = SourceBlock.model_validate(raw)
-        matches = re.findall(r"(20\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})", block.section or "")
-        try:
-            day = date(*map(int, matches[-1])) if matches else None
-        except ValueError:
-            day = None
+        day = section_date(block.section)
         if day is None:
             undated += 1
         groups.setdefault((block.document_id, day), []).append(block)

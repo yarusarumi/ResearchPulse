@@ -125,6 +125,65 @@ def replay(tmp_path, records, extract, **kwargs):
                                 as_of=STAMP, imported_at=STAMP, **kwargs)
 
 
+@pytest.mark.parametrize('new_text,review,active', [
+    ('15 seeds', 'research_change', False),
+    ('已移除旧的结果。', 'no_research_change', False),
+    ('5  seeds', 'no_research_change', True),
+])
+def test_incremental_sources_preserve_only_still_supported_claims(tmp_path, new_text, review, active):
+    initial = replay(tmp_path, [record('5 seeds')], lambda _: draft(item('initial', '5 seeds')))
+    changed = replay(tmp_path, [record(new_text)], lambda _: (
+        draft(item('updated', new_text)) if review == 'research_change' else draft(review=review)))
+    with closing(Store(tmp_path)) as store:
+        original = store.get('understanding_state', initial['run_id'])
+        current = store.get('understanding_state', changed['run_id'])
+    old, = original['items']
+    assert old['id'] in original['coverage']['result'] and not original['superseded_ids']
+    assert (old['id'] in current['coverage']['result']) == active
+    assert (old['id'] in current['sources']['s']['item_ids']) == active
+    assert current['items'][0]['source_refs'][0]['quote'] == '5 seeds'
+
+
+def test_repeated_quote_locator_uses_the_valid_number_boundary(tmp_path):
+    source = record('15 seeds, retry with 5 seeds')
+    result = replay(tmp_path, [source], lambda _: draft(item('sample', '5 seeds')))
+    with closing(Store(tmp_path)) as store:
+        fact, = store.get('understanding_state', result['run_id'])['items']
+    assert fact['source_refs'][0]['quote_char_start'] == source.blocks[0].text.rindex('5 seeds')
+
+
+def test_quotation_at_chunk_edge_cannot_turn_15_into_5(tmp_path):
+    source = record('前' * 332 + '15 seeds')
+
+    def extract(payload):
+        if payload['journals'][0]['blocks'][0]['text'].startswith('前'):
+            return draft(review='no_research_change')
+        return draft(item('sample', '5 seeds'))
+
+    result = replay(tmp_path, [source], extract, chunk_chars=999)
+    assert result['status'] == 'partial' and result['failed_batches'][0]['code'] == 'no_usable_evidence'
+    with closing(Store(tmp_path)) as store:
+        assert not store.get('understanding_state', result['run_id'])['items']
+
+
+def test_published_request_is_replayed_until_durable_receipt(tmp_path):
+    need = {'question_id': 'q', 'description': '评估复现性', 'priority': 'high', 'queries': ['trial'],
+            'change_item_ids': ['a'], 'constraints': [], 'next_decision': '复核统计'}
+    result = replay(tmp_path, [record('5 seeds')], lambda _: draft(item('a', '5 seeds'), needs=[need]))
+    scope = {'user_id': 'u', 'project_id': 'p'}
+    request = result['request']['request_id']
+    with closing(Store(tmp_path)) as store:
+        run, = state.pending_recommendation_requests(store, **scope)
+        assert run['request']['request_id'] == request
+        assert not state.pending_recommendation_requests(store, user_id='other', project_id='p')
+        with pytest.raises(ValueError, match='belong'):
+            state.acknowledge_recommendation_request(store, user_id='u', project_id='other',
+                                                     request_id=request, event_id='event')
+        for _ in range(2):
+            state.acknowledge_recommendation_request(store, **scope, request_id=request, event_id='event')
+        assert not state.pending_recommendation_requests(store, **scope)
+
+
 def test_repeated_question_across_chunks_keeps_strongest_priority_and_distinct_evidence(tmp_path):
     entry = record('第一批数据' + '。'*328 + '第二批数据')
     need = {'question_id': 'q', 'description': '如何验证？', 'priority': 'low', 'queries': [' trial ', 'trial'],

@@ -36,7 +36,7 @@ MAX_FOLDER_DOCUMENTS = 1_000
 MAX_FOLDER_TEXT_CHARS = 4_000_000
 MAX_FOLDER_ATTACHMENT_CHARS = 600_000
 TEXT_ATTACHMENT_SUFFIXES = {'.md', '.txt', '.csv'}
-DAILY_SCOPE_POLICY = 'feishu-daily-delta-v8'
+DAILY_SCOPE_POLICY = 'feishu-daily-delta-v9'
 MANUAL_SELECTION_POLICY = 'feishu-manual-lines-v1'
 MAX_MANUAL_LINES = 400
 MAX_MANUAL_CHARS = 20_000
@@ -98,15 +98,27 @@ def entry_date(name, default_year=None):
     return None
 
 
+def _explicit_year(parts):
+    for part in reversed(parts):
+        years = set(re.findall(r'(?<!\d)20\d{2}(?!\d)', part))
+        if len(years) == 1:
+            return int(next(iter(years)))
+    return None
+
+
+def _record_date(row, default_year=None):
+    return entry_date(row['name'], _explicit_year(row['path']) or default_year)
+
+
 def section_date(section, *, day=None, title=''):
-    """Use the nearest dated heading; a bare M.D needs the source title's explicit year."""
-    year = day.year if day else None
-    title_years = set(re.findall(r'(?<!\d)20\d{2}(?!\d)', title)) if year else set()
-    short_dotted = title_years == {str(year)}
-    for heading in reversed((section or '').split(' / ')):
+    """Use the nearest dated heading. A bare M.D needs an explicit year."""
+    headings = (section or '').split(' / ')
+    explicit = _explicit_year(headings) or _explicit_year(title.split(' / '))
+    year = explicit or (day.year if day else None)
+    for heading in reversed(headings):
         if dated := entry_date(heading, default_year=year):
             return dated
-        if short_dotted and (match := re.fullmatch(r'(\d{1,2})\.(\d{1,2})', heading.strip())):
+        if explicit and (match := re.fullmatch(r'(\d{1,2})\.(\d{1,2})', heading.strip())):
             try:
                 return date(year, *map(int, match.groups()))
             except ValueError:
@@ -130,7 +142,7 @@ def daily_model_records(records, prior_sources, day, manifest, review=None):
         pending &= {block.block_id for block in record.blocks}
         if previous and not (pending or incomplete) and prior.get('version') == record.content_version:
             continue
-        old = {block['block_id']: block['text'].replace('\r\n', '\n') for block in previous
+        old = {block['block_id']: block for block in previous
                if block['block_id'] not in pending}
         path = paths[parent_source]
         prefix = ' / '.join(path)
@@ -141,7 +153,7 @@ def daily_model_records(records, prior_sources, day, manifest, review=None):
         has_dated_sections = has_undated_material = False
         for block in record.blocks:
             heading = (block.section or '').removeprefix(prefix).removeprefix(' / ')
-            block_day = section_date(heading, day=day, title=path[-1])
+            block_day = section_date(heading, day=day, title=prefix)
             has_dated_sections |= block_day is not None
             has_undated_material |= block_day is None and bool(block.text.strip())
             if block_day and block_day > day:
@@ -155,7 +167,10 @@ def daily_model_records(records, prior_sources, day, manifest, review=None):
                 retry_text |= block.block_id == 'text'
                 changed.append(block)
                 continue
-            if old.get(block.block_id) == block.text.replace('\r\n', '\n'):
+            prior_block = old.get(block.block_id)
+            # A paragraph can be moved to yesterday without changing its text.
+            if (prior_block and prior_block['text'].replace('\r\n', '\n') == block.text.replace('\r\n', '\n')
+                    and (block_day != day or section_date(prior_block.get('section'), day=day, title=prefix) == day)):
                 continue
             if (review and block_day is None and record.record_date != day
                     and block.block_id != 'text' and block.text.strip()):
@@ -197,7 +212,7 @@ def daily_model_records(records, prior_sources, day, manifest, review=None):
             # so the reader can still resolve each quote to its original position.
             block = changed[0]
             lines = block.text.splitlines(keepends=True)
-            matcher = SequenceMatcher(None, old['text'].splitlines(), block.text.splitlines())
+            matcher = SequenceMatcher(None, old['text']['text'].splitlines(), block.text.splitlines())
             excerpts = [''.join(lines[start:end]) for tag, _, _, start, end in matcher.get_opcodes()
                         if tag in ('insert', 'replace')]
             if any(text and block.text.count(text) != 1 for text in excerpts):
@@ -250,6 +265,8 @@ class SharedFolder(Feishu):
             body = response.json()
         except ValueError as exc:
             raise FolderUnavailable('飞书读取失败，请稍后重试。') from exc
+        if not isinstance(body, dict):
+            raise FolderUnavailable('飞书读取失败，请稍后重试。')
         if listing and body.get('code') == 99991672:
             raise FolderUnavailable('飞书应用缺少云空间读取权限。请在飞书开发者后台开通权限、发布版本，再重新授权。')
         if listing and (response.status_code == 403 or body.get('code') == 1061004):
@@ -283,6 +300,8 @@ class SharedFolder(Feishu):
                 if page_token:
                     params['page_token'] = page_token
                 data = self._get('/drive/v1/files', params=params)
+                if not isinstance(data, dict) or not isinstance(data.get('files'), list) or type(data.get('has_more')) is not bool:
+                    raise FolderUnavailable('飞书未返回完整的文件清单，请重试。')
                 for item in data['files']:
                     key, kind, name = item['token'], item['type'], item['name']
                     if item.get('parent_token') != parent['token'] or not TOKEN.fullmatch(key) or key in seen_tokens:
@@ -361,11 +380,8 @@ class SharedFolder(Feishu):
             recognized = []
             eligible = []
             for image in images:
-                if image_day:
-                    recorded = section_date(image['section'], day=image_day, title=row['name'])
-                    recorded = recorded or entry_date(row['name'], default_year=image_day.year)
-                else:
-                    recorded = entry_date(image['section'] or '') or entry_date(row['name'])
+                recorded = section_date(image['section'], day=image_day, title=' / '.join(row['path']))
+                recorded = recorded or _record_date(row, image_day.year if image_day else None)
                 if image['block_id'] in text_ids or (image_day and recorded != image_day):
                     image_coverage['skipped'] += 1
                 else:
@@ -563,7 +579,7 @@ def manual_preview(store, account, binding, source_id='', offset=0, limit=None):
                 all_lines.append({'n': len(all_lines) + 1, 'block_id': block['block_id'],
                                   'block_line': block_line, 'text': text,
                                   'section': block.get('section', ''),
-                                  'date': (entry_date(block.get('section') or row['name']) or None)})
+                                  'date': section_date(block.get('section'), title=' / '.join(row['path'])) or _record_date(row)})
         document = (all_lines, images, row['name'], blocks[0]['revision'])
         with _MANUAL_PREVIEWS_LOCK:
             _MANUAL_PREVIEWS[cache_key] = (time.monotonic(), document)
@@ -611,7 +627,7 @@ def freeze_folder(store, account, binding, as_of, mode):
     yesterday = today - timedelta(days=1)
     records = []
     for row in rows:
-        recorded = entry_date(row['name'], default_year=yesterday.year if mode == 'daily' else today.year)
+        recorded = _record_date(row, yesterday.year if mode == 'daily' else today.year)
         modified = datetime.fromisoformat(row['modified_at']).astimezone(TZ) if row['modified_at'] else None
         if (modified and modified > clock) or (recorded and recorded > today):
             continue
@@ -631,6 +647,12 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
                     attachments_only=False, sol_policy=SOL_POLICY, sol_section=SOL_SECTION):
     run = {'source_id': 'feishu-folder:' + folder_url(binding['url'])[1], 'status': 'read'}
     batch = {'records': [], 'source_runs': [run], 'warnings': []}
+
+    def canceled():
+        if should_stop and should_stop():
+            run.update(status='partial' if batch['records'] else 'failed', error='canceled_by_user')
+            return True
+        return False
     completed_attachments = completed_attachments or {}
     default_year = image_day.year if image_day else None
     if manifest is None:
@@ -745,8 +767,8 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
         documents = []
         selected = sorted(manifest, key=lambda row: row['modified_at'] or '', reverse=True) if image_reader else manifest
         for row in selected:
-            if should_stop and should_stop():
-                break
+            if canceled():
+                return batch
             attachments = []
             try:
                 blocks, unread, images = client.read_blocks(row, None, read_images=read_images if image_reader else None,
@@ -774,14 +796,14 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
                 raise FolderUnavailable('本次日报正文超过分析上限，请缩小来源范围。')
             source = 'feishu:' + row['token']
             if blocks:
-                add_record(row, source, entry_date(row['name'], default_year), blocks)
+                add_record(row, source, _record_date(row, default_year), blocks)
             for day, block in images:
                 add_record(row, source + ':image:' + block['block_id'], day, [block])
             documents.append((row, blocks, unread, images, attachments))
         missing_document = False
         attachment_budget = min(MAX_FOLDER_ATTACHMENT_CHARS, MAX_FOLDER_TEXT_CHARS - size)
         for row, blocks, unread, images, attachments in documents:
-            if should_stop and should_stop():
+            if canceled():
                 return batch
             source = 'feishu:' + row['token']
             pending = [item for item in attachments if completed_attachments.get(
@@ -792,7 +814,7 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
             attachment_chars = 0
             over_limit = 0
             for index, item in enumerate(pending):
-                if should_stop and should_stop():
+                if canceled():
                     return batch
                 if attachment_chars >= attachment_budget:
                     over_limit += len(pending) - index
@@ -821,7 +843,7 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
                 prefix = ' / '.join(row['path'])
                 for block in supplementary:
                     heading = block['section'].removeprefix(prefix).removeprefix(' / ')
-                    recorded = section_date(heading, day=image_day, title=row['name']) or entry_date(row['name'], default_year)
+                    recorded = section_date(heading, day=image_day, title=prefix) or _record_date(row, default_year)
                     add_record(row, source + ':attachment:' + block['block_id'], recorded, [block])
                 attachment_budget -= attachment_chars
                 unread['other'] -= len(supplementary)
@@ -837,7 +859,7 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
                 missing_document = True
         if missing_document:
             run.update(status='partial' if batch['records'] else 'failed', error='feishu_folder_unavailable')
-        if should_stop and should_stop():
+        if canceled():
             return batch
         after = client.tree()
         if any(after.get(row['token']) != row for row in manifest):

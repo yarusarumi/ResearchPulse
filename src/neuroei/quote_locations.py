@@ -11,14 +11,15 @@ def presentation_text(text):
     return re.sub(r"\s+", " ", text).strip()
 
 
-def quote_start(quote, text):
-    """Return the first literal offset that does not cut through a number."""
-    if not quote or quote not in text:
+def quote_start(quote, text, *, start=0, end=None):
+    """Search a supplied interval, checking numbers against the complete source."""
+    end = len(text) if end is None else end
+    if not quote or not 0 <= start < end <= len(text) or text.find(quote, start, end) < 0:
         return -1
     if quote == text:
         return 0
     interior = {pos for number in _QUANTITY.finditer(text) for pos in range(number.start() + 1, number.end())}
-    return next((m.start() for m in re.finditer(re.escape(quote), text)
+    return next((m.start() for m in re.compile(re.escape(quote)).finditer(text, start, end)
                  if m.start() not in interior and m.end() not in interior), -1)
 
 
