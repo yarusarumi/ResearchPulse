@@ -31,7 +31,7 @@ def start_direction_job(store, user, direction_id):
             return {'run_id': run['run_id'], 'status': run['status'], 'reused': True}
         key = did + ':' + day + ':' + direction['version'] + ':' + SEARCH_POLICY_VERSION
         prior = optional(store, 'direction_request', key)
-        if prior:
+        if prior and prior['status'] != 'failed':
             return {**prior, 'reused': True}
         root = Path(__file__).resolve().parents[2]
         shell = shutil.which('pwsh')

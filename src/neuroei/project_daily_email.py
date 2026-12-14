@@ -300,10 +300,12 @@ def _deliver(store, account, job, profile):
 
     key = job["job_id"]
     prior = store.select("auto_email_delivery", ("status",), key=key)
-    if prior and prior[0]["status"] == "sent":
+    if prior and prior[0]["status"] in ("sent", "unknown"):
         return store.get("auto_email_delivery", key)
-    if profile is not None and prior and prior[0]["status"] in ("sending", "unknown"):
-        result = {"job_id": key, "status": "unknown", "reason": "interrupted_delivery", "updated_at": now()}
+    # The delivery lock is ours, so an earlier SMTP attempt stopped without a confirmed outcome.
+    if prior and prior[0]["status"] == "sending":
+        result = {"job_id": key, "status": "unknown", "reason": "interrupted_delivery", "updated_at": now(),
+                  "event_id": job.get("event_id")}
         store.put("auto_email_delivery", key, result)
         return result
     current = accounts.find(store, account["user_id"])

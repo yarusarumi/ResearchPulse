@@ -350,7 +350,7 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
             snapshot['request'] = {**snapshot['request'], 'max_recommendations': preferences['max_recommendations']}
     if scheduled_project_daily:
         snapshot['scheduled_project_daily'] = True
-        if action == 'project_understanding':
+        if action == 'project_understanding' or (action == 'progress' and not snapshot.get('auto_email')):
             identity.append('scheduled-daily-observation-v1')
     key = sha256(json.dumps(identity).encode()).hexdigest()[:32]
     job = {'job_id': key, 'user_id': account['user_id'], 'action': action, 'snapshot': snapshot,
@@ -577,7 +577,10 @@ def automatic_project_enabled(store, job):
     if not snapshot.get('scheduled_project_daily'):
         return True
     from .research_workspace import daily_enabled_on
+    from .scope_deletion import deleted_scopes, scope_deleted
 
+    if scope_deleted(snapshot, deleted_scopes(store)):
+        return False
     rows = store.select('research_project', ('automation',), key=snapshot['project_id'], decode=('automation',))
     day = datetime.fromisoformat(job['created_at']).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
     return bool(rows and daily_enabled_on(rows[0]['automation'] or {}, day))

@@ -112,23 +112,8 @@ def dispatch_reviewed(store, request_id, *, user_id, projects, discover, analyze
                        basis={'source_refs': refs, 'trigger_details': saved['trigger_details']})
     store.put('recommendation_delivery', request_id, {**saved, 'status': 'dispatched',
                                                     'event_id': result['event_id']})
-    _complete_review_jobs(store, request_id)
+    # process_one owns the job state. Other jobs sharing this receipt may select different questions.
     return result
-
-
-def _complete_review_jobs(store, request_id):
-    """The delivery is resolved; its understanding job is no longer awaiting review."""
-    from .recommendation_jobs import persist_job
-
-    receipt_id = 'recommendation_delivery:' + request_id
-    for job in store.list('recommendation_job'):
-        snapshot = job.get('snapshot') or {}
-        if snapshot.get('receipt_id') != receipt_id:
-            continue
-        if job.get('status') in ('completed', 'failed', 'canceled', 'cancelled'):
-            continue
-        persist_job(store, {**job, 'status': 'completed', 'reason': None, 'ended_at': now(),
-                            'checkpoint': {**(job.get('checkpoint') or {}), 'stage': 'completed'}})
 
 
 if __name__ == '__main__':

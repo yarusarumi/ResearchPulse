@@ -7,8 +7,16 @@ from threading import Event
 from types import SimpleNamespace
 
 import pytest
+from recommendation_samples import empty, request, sample_analysis, sample_candidate
 
-from neuroei import accounts, desktop_daily, desktop_mail, desktop_models, project_daily_email, project_daily_schedule
+from neuroei import (
+    accounts,
+    desktop_daily,
+    desktop_mail,
+    desktop_models,
+    project_daily_email,
+    project_daily_schedule,
+)
 from neuroei import recommendation_jobs as jobs
 from neuroei.project_understanding import JournalBatch, identity
 from neuroei.recommendation_handoff import dispatch_reviewed
@@ -16,7 +24,6 @@ from neuroei.recommendation_pipeline import progress
 from neuroei.recommendation_worker import execute_understanding, execution, run_loop
 from neuroei.research_workspace import create_project, update_project_automation
 from neuroei.store import Store
-from recommendation_samples import empty, request, sample_analysis, sample_candidate
 
 STAMP = '2026-11-19T05:00:00+08:00'
 
@@ -161,7 +168,7 @@ def test_schedule_recovers_only_the_current_daily_window(workspace, monkeypatch)
     ('2026-11-20T03:00:00+08:00', '2026-11-20T02:00:00+08:00', None),
 ])
 def test_scheduled_catchup_after_newer_background_keeps_original_date(workspace, monkeypatch, started, baseline, cutoff):
-    store, account, pid = workspace
+    store, _account, _pid = workspace
     store.put('understanding_state', 'initialized', {
         'version': 'initialized', 'as_of': baseline, 'items': [], 'sources': {}, 'superseded_ids': [],
     })
@@ -169,6 +176,7 @@ def test_scheduled_catchup_after_newer_background_keeps_original_date(workspace,
 
     def read_folder(store, account, project, binding, manifest, as_of, **kwargs):
         times.append(as_of)
+        assert kwargs['image_day'] == date(2026, 11, 18)
         return {'records': [{'user_id': account['user_id'], 'project_id': project, 'source_id': 'feishu:journal',
             'available_at': as_of, 'synced_at': as_of, 'record_date': '2026-11-18',
             'blocks': [{'document_id': 'journal', 'block_id': 'block', 'text': 'Synthetic journal', 'revision': '1'}]}],
@@ -179,6 +187,7 @@ def test_scheduled_catchup_after_newer_background_keeps_original_date(workspace,
         days.append(day)
         return [], [], {}, []
 
+    monkeypatch.delenv('NEUROEI_FEISHU_IMAGE_OCR', raising=False)
     monkeypatch.setattr('neuroei.feishu_folders.folder_batch', read_folder)
     monkeypatch.setattr('neuroei.feishu_folders.daily_model_records', select_day)
     scheduled = schedule(store, email=False)
@@ -585,6 +594,58 @@ def test_opt_out_skips_scheduled_work_already_queued(workspace, mailbox):
     assert len(mailbox) == 1  # explicit one-project run still works with recurring automation off
 
 
+def test_restart_does_not_resend_after_unconfirmed_smtp_submission(workspace, mailbox, monkeypatch):
+    store, _, _ = workspace
+    key = schedule(store)['job_id']
+
+    def submit_then_stop(*message):
+        mailbox.append(message)
+        raise SystemExit('worker stopped before recording SMTP outcome')
+
+    with monkeypatch.context() as interrupt:
+        mailer = project_daily_email.account_email.SMTPMailer.configured()
+        interrupt.setattr(mailer, 'send_daily_report', submit_then_stop)
+        interrupt.setattr(project_daily_email.account_email.SMTPMailer, 'configured', lambda: mailer)
+        with pytest.raises(SystemExit):
+            jobs.process_one(store, execute=lambda job, owner: saved_event(store, job, owner))
+    assert store.get('auto_email_delivery', key)['status'] == 'sending'
+    project_daily_email.retry_pending(store)
+    jobs.reconcile_interrupted(store)
+    assert len(mailbox) == 1
+    result = store.get('auto_email_delivery', key)
+    assert result['status'] == 'unknown' and result['reason'] == 'interrupted_delivery'
+    assert result['event_id'] == store.get('recommendation_job', key)['event_id']
+    assert project_daily_email.retry_pending(store) == []
+
+
+def test_schedule_rejects_ambiguous_time_before_mail_retries(workspace, monkeypatch):
+    store, _, _ = workspace
+    monkeypatch.setattr(project_daily_email, 'retry_pending', lambda _: pytest.fail('Unexpected mail retry'))
+    with pytest.raises(ValueError, match='Timezone-aware'):
+        project_daily_schedule.run(store, as_of='2026-11-19T05:00:00')
+    assert not store.list('recommendation_job')
+
+
+def test_deleted_project_drops_out_of_schedule_and_mail_retries(workspace, mailbox, monkeypatch):
+    from neuroei import scope_deletion
+
+    store, account, pid = workspace
+    key = schedule(store)['job_id']
+    with monkeypatch.context() as offline:
+        offline.setattr(project_daily_email.account_email.SMTPMailer, 'configured', lambda: None)
+        jobs.process_one(store, execute=lambda job, owner: saved_event(store, job, owner))
+    assert store.get('auto_email_delivery', key)['status'] == 'failed'
+    monkeypatch.setattr(scope_deletion, '_answer', lambda: '12345')
+    target = {'kind': 'project', 'target_id': pid}
+    challenge = scope_deletion.create_challenge(store, account, 'session', **target)
+    scope_deletion.delete_scope(store, account, 'session', **target, **challenge, answer='12345')
+    result = project_daily_schedule.run(store, as_of='2026-11-20T05:00:00+08:00')
+    assert result['projects'] == []
+    assert store.get('auto_email_delivery', key)['status'] == 'skipped'
+    assert project_daily_email.retry_pending(store) == []
+    assert not mailbox
+
+
 def test_auto_email_serializes_overlapping_delivery(workspace, monkeypatch):
     store, account, _ = workspace
     job = store.get('recommendation_job', schedule(store)['job_id'])
@@ -618,12 +679,17 @@ def test_auto_email_serializes_overlapping_delivery(workspace, monkeypatch):
     assert recipients == ['qa@example.invalid']
 
 
-def test_automatic_search_preserves_manual_subset_and_reuses_full_results(workspace, mailbox, monkeypatch):
+@pytest.mark.parametrize('email', [False, True])
+def test_automatic_search_preserves_manual_subset_and_reuses_full_results(workspace, mailbox, monkeypatch, email):
     store, account, pid = workspace
     payload = delivery(store, account, pid)
-    parent = schedule(store)
-    manual = dispatch_reviewed(store, payload['request_id'], user_id=account['user_id'], projects=[pid],
-                               discover=empty, question_ids=['q1'])
+    jobs.enqueue(store, account, {'action': 'progress', 'request_id': payload['request_id'], 'question_ids': ['q1']},
+                 as_of='2026-11-19T04:00:00+08:00')
+    parent = schedule(store, email=email)
+    first = jobs.process_one(store, execute=lambda job, owner: dispatch_reviewed(
+        store, payload['request_id'], user_id=owner['user_id'], projects=[pid],
+        discover=empty, question_ids=job['snapshot']['review_question_ids']))
+    manual = store.get('recommendation_event', first['event_id'])
     jobs.process_one(store, execute=lambda job, owner: {
         'event_id': None, 'user_id': owner['user_id'], 'status': 'completed', 'reason': 'awaiting_review',
         '_auto_review_requests': [payload['request_id']],
@@ -638,6 +704,7 @@ def test_automatic_search_preserves_manual_subset_and_reuses_full_results(worksp
 
     monkeypatch.setattr('neuroei.recommendation_worker.discover', discover)
     child = jobs.process_one(store, execute=execution(store, sources=object(), ranker_factory=lambda *_: None))
+    assert child and child['snapshot']['scheduled_project_daily']
     full = store.get('recommendation_event', child['event_id'])
     assert full['event_id'] != manual['event_id']
     assert searches == [['q1', 'q2']]
@@ -645,8 +712,30 @@ def test_automatic_search_preserves_manual_subset_and_reuses_full_results(worksp
     assert dispatch_reviewed(store, payload['request_id'], user_id=account['user_id'], projects=[pid],
                              discover=lambda _: pytest.fail('Repeated search'), question_ids=['q1', 'q2'],
                              automatic=True) == full
-    assert len(mailbox) == 1
+    assert len(mailbox) == int(email)
     assert store.get('recommendation_job', parent['job_id'])['status'] == 'completed'
+
+
+def test_automatic_report_does_not_finish_a_queued_manual_subset(workspace, mailbox):
+    store, account, pid = workspace
+    payload = delivery(store, account, pid)
+    task = {'action': 'progress', 'request_id': payload['request_id']}
+    jobs.enqueue(store, account, {**task, 'question_ids': ['q1', 'q2'], 'auto_email': True},
+                 as_of=STAMP, scheduled_project_daily=True)
+    manual = jobs.enqueue(store, account, {**task, 'question_ids': ['q1']}, as_of='2026-11-19T06:00:00+08:00')
+
+    def search(job, owner):
+        return dispatch_reviewed(store, payload['request_id'], user_id=owner['user_id'], projects=[pid],
+                                 discover=empty, question_ids=job['snapshot']['review_question_ids'],
+                                 automatic=job['snapshot'].get('scheduled_project_daily', False))
+
+    full = jobs.process_one(store, execute=search)
+    assert store.get('recommendation_job', manual['job_id'])['status'] == 'queued'
+    subset = jobs.process_one(store, execute=search)
+    assert subset['event_id'] != full['event_id']
+    saved = store.get('recommendation_event', subset['event_id'])
+    assert [question['id'] for question in saved['input']['research_questions']] == ['q1']
+    assert len(mailbox) == 1
 
 
 def test_failed_listing_hint_and_last_delivery_are_separate(workspace, tmp_path, monkeypatch):

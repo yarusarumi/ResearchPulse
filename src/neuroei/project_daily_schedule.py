@@ -10,6 +10,7 @@ from . import accounts
 from .models import now
 from .recommendation_jobs import enqueue
 from .research_workspace import daily_enabled_on
+from .scope_deletion import deleted_scopes, scope_deleted
 from .store import Store
 
 TZ = ZoneInfo("Asia/Shanghai")
@@ -18,12 +19,18 @@ TZ = ZoneInfo("Asia/Shanghai")
 def run(store, *, submit=True, as_of=None, project_id=None, email=True):
     """Use project mail preferences in the desktop scheduler (email=None)."""
     stamp = as_of or now()
-    target_day = datetime.fromisoformat(stamp).astimezone(TZ).date().isoformat()
+    clock = datetime.fromisoformat(stamp)
+    if clock.tzinfo is None:
+        raise ValueError("Timezone-aware scheduling time required")
+    target_day = clock.astimezone(TZ).date().isoformat()
     rows = []
     from .project_daily_email import retry_pending
 
     email_retries = retry_pending(store) if email is not False and submit and project_id is None else []
+    deleted = deleted_scopes(store)
     for project in store.list("research_project"):
+        if scope_deleted(project, deleted):
+            continue
         automation = project.get("automation") or {}
         if project_id is not None and project["project_id"] != project_id:
             continue

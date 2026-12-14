@@ -136,6 +136,8 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
             if prior['status'] not in ('completed', 'partial'):
                 raise ValueError('Existing direction run needs inspection; no automatic redispatch')
             if rerun_of is None:
+                if pool_id and prior.get('pool_id') != pool_id:
+                    raise ValueError('Existing direction run uses another paper pool')
                 return {**prior, 'reused': True}
             if rerun_of != prior['run_id']:
                 raise ValueError('Requested rerun is no longer the latest run; no redispatch')

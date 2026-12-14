@@ -55,6 +55,36 @@ def test_project_edits_and_repeat_import_keep_queued_material_frozen(project):
         assert snapshot['journal_versions'] == [journal['journal_id']]
         assert snapshot['background']['blocks'][0]['text'] == background
         assert snapshot['batch']['records'][0]['blocks'][0]['text'] == text
+    other = workspace.import_journal(store, owner, {**entry, 'title': '同日补充'})
+    assert workspace.import_journal(store, owner, entry) == original
+    assert set(workspace.analysis_snapshot(store, owner, pid)['journal_versions']) == {
+        original['journal_id'], other['journal_id']}
+
+
+def test_project_brief_edits_survive_regeneration_and_can_be_restored(project):
+    store, owner, pid = project
+    edit = workspace.editable_project(workspace.project_for(store, owner, pid), owner)
+    workspace.update_project(store, owner, {**edit, 'background': ''})
+    scope = workspace.identity([owner['user_id'], pid])
+
+    def regenerate(version, kind, text):
+        store.put('understanding_state', version, {'version': version, 'items': []})
+        store.put('understanding_head', scope, {'key': version})
+        store.put('research_project_brief', scope, {'state_version': version, 'policy': 'fixture',
+            'sections': [{'kind': kind, 'title': '摘要', 'text': text, 'conditions': [], 'sources': []}]})
+        return workspace.workspace_state(store, owner)['projects'][0]
+
+    initial = regenerate('v1', 'goal', '原目标')
+    payload = {'project_id': pid, 'version': initial['brief_edits_version'], 'edits': {'goal': '手动修订'}}
+    saved = workspace.update_project_brief(store, owner, payload)
+    assert '手动修订' in workspace.analysis_snapshot(store, owner, pid)['project_context']
+    revised = regenerate('v2', 'methods', '新方法')
+    assert [s['text'] for s in revised['generated_background_sections']] == ['新方法', '手动修订']
+    with pytest.raises(workspace.ProjectChanged):
+        workspace.update_project_brief(store, owner, {**payload, 'version': saved['brief_edits_version']})
+    restored = workspace.update_project_brief(store, owner, {
+        'project_id': pid, 'version': revised['brief_edits_version'], 'edits': {}})
+    assert restored['generated_background'] == '摘要：新方法'
 
 
 def test_direction_preview_pause_resume_and_daily_deduplication(project, direction):
@@ -82,6 +112,34 @@ def test_direction_preview_pause_resume_and_daily_deduplication(project, directi
     repeat = plan('2026-11-11T15:59:00+00:00')
     assert repeat['reason'] == 'already_recorded' and repeat['job_id'] == daily['job_id']
     assert plan('2026-11-11T16:00:00+00:00')['job_id'] != daily['job_id']
+
+
+def test_direction_schedule_recognizes_successful_retry_after_failed_bootstrap(project, direction):
+    store, owner, _ = project
+    task = {'action': 'direction_bootstrap', 'direction_id': direction['direction_id']}
+    current = jobs.enqueue(store, owner, task, as_of=STAMP)
+    jobs.persist_job(store, {**current, 'queued_at': STAMP, 'status': 'completed'})
+    # An older failure may sort first by opaque ID and appear later as a raw local timestamp.
+    earlier = '2026-11-11T00:00:00+08:00'
+    store.put('recommendation_job', '0000', {**current, 'job_id': '0000', 'created_at': earlier,
+                                             'queued_at': earlier, 'status': 'failed'})
+    row, = schedule(store, owner, as_of='2026-11-12T05:00:00+08:00', submit=True)['directions']
+    assert row['action'] == 'direction_daily' and row['status'] == 'queued'
+
+
+def test_manual_direction_can_retry_if_worker_never_started(project, direction, monkeypatch):
+    from neuroei import direction_jobs
+
+    store, owner, _ = project
+
+    def unavailable(*args, **kwargs):
+        raise OSError('worker unavailable')
+
+    monkeypatch.setattr(direction_jobs.subprocess, 'Popen', unavailable)
+    first, retry = [direction_jobs.start_direction_job(store, owner['display_name'], direction['direction_id'])
+                    for _ in range(2)]
+    assert first['status'] == retry['status'] == 'failed'
+    assert retry['run_id'] != first['run_id'] and not retry['reused']
 
 
 def test_project_removal_checks_owner_session_and_queue_then_hides_history(project, direction, monkeypatch):

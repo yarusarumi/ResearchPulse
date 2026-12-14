@@ -26,12 +26,12 @@ def event_id(request):
 
 def reviewed_event_id(store, request, *, automatic=False):
     key = event_id(request)
-    if not automatic:
+    if not automatic and request['mode'] != 'progress':
         return key
     rows = store.select('recommendation_event', ('input',), key=key, decode=('input',))
     questions = sorted(q['id'] for q in request['research_questions'])
     if rows and questions != sorted(q['id'] for q in (rows[0]['input'] or {}).get('research_questions', [])):
-        # Keep the manually selected subset in history and search all questions separately.
+        # Keep the first event's ID stable whichever of the manual subset or full report ran first.
         return hashlib.sha256(json.dumps([key, questions]).encode()).hexdigest()[:32]
     return key
 

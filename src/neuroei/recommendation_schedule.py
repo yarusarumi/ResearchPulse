@@ -53,6 +53,8 @@ def schedule(store, account, *, as_of, submit=False):
             continue
         matching = [j for j in jobs if j['action'].startswith('direction_')
                     and j['snapshot']['direction_id'] == did and j['snapshot']['version'] == config['version']]
+        # Manual retries have independent IDs, so storage order cannot identify the latest attempt.
+        matching.sort(key=lambda j: datetime.fromisoformat(j.get('queued_at') or j['created_at']), reverse=True)
         first = next((j for j in matching if j['action'] == 'direction_bootstrap'), None)
         if first is None:
             row['action'] = 'direction_bootstrap'

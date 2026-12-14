@@ -178,6 +178,8 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
         record=store.get('workflow',resume)
         if record['slot']!=slot:
             raise ValueError('Resume project/date/profile mismatch')
+        if pool_id and record.get('pool_id') and record['pool_id'] != pool_id:
+            raise ValueError('Resume must use the original paper pool')
         if reader_release and reader_release != record.get('reader_release'):
             raise ValueError('Resume must use the original deployed release')
         if record.get('read_limit', read_limit) != read_limit:
@@ -220,6 +222,8 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
                   'desktop_calls':client.calls,'remote_calls':record['remote_llm_requests']})
 
     try:
+        for field in ('error_type', 'error_detail', 'ended_at'):
+            record.pop(field, None)
         record.update(status='running',phase='collect')
         save()
         if 'project_inputs' not in record:
@@ -228,13 +232,15 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
         if 'project_input_update' not in record:
             record['project_input_update']=input_update_summary(store,profile,record['project_inputs'])
             save()
+        pool_id = record.get('pool_id') or pool_id
+        pool=store.get('pool',pool_id) if pool_id else collect_pool(config,store,project,report_date,progress)
+        if pool['project_id']!=project:
+            raise ValueError('Candidate pool belongs to another project')
+        if pool['until'] > report_date:
+            raise ValueError('Stored pool is from a future reporting window')
         if 'pool_id' not in record:
-            pool=store.get('pool',pool_id) if pool_id else collect_pool(config,store,project,report_date,progress)
-            if pool['project_id']!=project:
-                raise ValueError('Candidate pool belongs to another project')
             record['pool_id']=pool['pool_id']
             save()
-        pool=store.get('pool',record['pool_id'])
         papers=latest_papers(pool)
         lookup={p.paper_id:p for p in papers}
         record['phase']='rank'
