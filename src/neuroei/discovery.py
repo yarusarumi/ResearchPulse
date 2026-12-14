@@ -17,7 +17,7 @@ from .discovery_sources import publication_basis
 from .sources import normalize_doi
 
 TZ = ZoneInfo('Asia/Shanghai')
-POLICY = 'discovery-v1.9-reviewed-coverage'
+POLICY = 'discovery-v1.10-verified-revisions'
 
 
 def keys(paper):
@@ -122,13 +122,18 @@ def in_window(paper, bounds, as_of):
                 and source.get('paper_version') not in (None, 'v1') and not source.get('updated_at')):
             return False, 'version_time_unverified'
         if source.get('selected_document') and source.get('updated_at'):
-            updated = datetime.fromisoformat(source['updated_at'])
+            try:
+                updated = datetime.fromisoformat(source['updated_at'])
+            except ValueError:
+                return False, 'version_time_unverified'
             if len(source['updated_at']) == 10:
                 if updated.date() > as_of.astimezone(TZ).date():
                     return False, 'version_after_as_of'
                 if updated.date() == as_of.astimezone(TZ).date():
                     return False, 'version_time_unverified'
-            if updated.tzinfo is not None and updated > as_of:
+            elif updated.tzinfo is None:
+                return False, 'version_time_unverified'
+            elif updated > as_of:
                 return False, 'version_after_as_of'
     if not paper.published_at or not paper.date_basis:
         return (False, 'publication_date_unverified') if bounds else (True, None)
@@ -267,16 +272,19 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
         raise ValueError('max_queries must be 1..24')
     if store and ranker is not None and not getattr(ranker, 'policy', None):
         raise ValueError('Cached ranking requires explicit ranker.policy identity')
+    # The fingerprint and the actual search must consume exactly the same inputs.
+    source_names, media_leads, media_gaps = tuple(source_names), tuple(media_leads), tuple(media_gaps)
+    known_ids, previously_recommended = tuple(known_ids), sorted(previously_recommended)
     fingerprint = hashlib.sha256(json.dumps({'request': req.model_dump(mode='json'),
-        'sources': source_names, 'max_queries': max_queries, 'media': list(media_leads),
-        'known_ids': list(known_ids), 'ranker': getattr(ranker, 'policy', 'unavailable'),
+        'sources': source_names, 'max_queries': max_queries, 'media': media_leads,
+        'known_ids': known_ids, 'ranker': getattr(ranker, 'policy', 'unavailable'),
         'source_policy': getattr(sources, 'policy', None),
         'fallback_policy': getattr(web_fallback, 'policy', None),
         **({'source_recovery_policy': source_recovery.policy,
             'media_gaps': [(row['source'], row.get('error'), row.get('blocked_articles', []))
                            for row in media_gaps]} if source_recovery else {}),
         'citation_policy': getattr(citation_expander, 'policy', None),
-        'abstract_review': abstract_review, 'previously_recommended': sorted(previously_recommended),
+        'abstract_review': abstract_review, 'previously_recommended': previously_recommended,
         'policy': POLICY}, sort_keys=True).encode()).hexdigest()
     cache_id = req.user_id+':'+fingerprint
     if store:
@@ -508,6 +516,8 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
     ranking_failed = False
     if not req.max_recommendations:
         decisions.extend({'paper_id': p.paper_id, 'reason': 'recommendation_limit_zero'} for p in eligible)
+    if eligible and req.max_recommendations and ranker is not None and on_progress and not stopped():
+        on_progress('ranking', candidates=len(eligible))
     if eligible and req.max_recommendations and not stopped():
         if ranker is None:
             ranking_failed = True
@@ -515,8 +525,6 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
             decisions.extend({'paper_id': p.paper_id, 'reason': 'ranking_unavailable'} for p in eligible)
         else:
             try:
-                if on_progress:
-                    on_progress('ranking', candidates=len(eligible))
                 rows = ranker(req, eligible)
                 ranking_audit = getattr(ranker, 'ranking_audit', [])
                 issues = getattr(ranker, 'review_errors', [])
@@ -607,7 +615,9 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
             'fallback_audit': {'calls': list(web_fallback.audit), 'used': dict(web_fallback.used)} if web_fallback else None,
             'publication_window': [x.isoformat() for x in bounds] if bounds else None})
     if store and not canceled:
-        store.put('discovery_result_v1', cache_id, result.model_dump(mode='json'), immutable=True)
+        # A transient outage should remain auditable without blocking a retry.
+        if status != 'failed':
+            store.put('discovery_result_v1', cache_id, result.model_dump(mode='json'), immutable=True)
         store.audit(req.request_id, {'event': 'discovery_result_v1', 'user_id': req.user_id,
                                     'cache_id': cache_id, 'status': status})
     return result

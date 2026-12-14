@@ -27,7 +27,7 @@ orchestration = [
 # Readers/weights are resolved and validated on the verified server, not the desktop.
 
 [dependency-groups]
-dev = ["pytest>=8,<10", "ruff>=0.14", "pypdf==6.10.0"]
+dev = ["pytest>=8,<10", "ruff>=0.14", "pypdf==6.10.0", "numpy>=1.24,<3"]
 
 [project.scripts]
 neuroei = "neuroei.cli:main"

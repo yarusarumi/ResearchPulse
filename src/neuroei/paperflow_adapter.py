@@ -117,6 +117,9 @@ def score_paperflow(profile, papers, vectors, query_vectors, mapping):
         previous_path = upstream.CONFIG_PATH
         with patch.object(upstream, 'CONFIG_PATH', str(config_dir)):
             weights = upstream.load_scoring_weights()
+        threshold = weights['threshold_maybe_interested']
+        if threshold is not None and not math.isfinite(threshold):
+            raise ValueError('Non-finite PaperFlow threshold')
         prepared, scored = [], []
         for paper, vector in zip(papers, pv):
             matches = topic_matches(paper.title, paper.abstract, mapping)
@@ -128,12 +131,16 @@ def score_paperflow(profile, papers, vectors, query_vectors, mapping):
                     'topics': sorted(set(native_topics + [m['topic_id'] for m in matches]))}
             item['quality_score'] = upstream.estimate_quality_score(item)
             score = upstream.calculate_paper_score(item, mapped, weights)
+            if not math.isfinite(score):
+                raise ValueError('Non-finite PaperFlow relevance score')
             scored.append({'paper_id': paper.paper_id, 'version': paper.version, 'score': score,
                 'topic_matches': [m['topic_id'] for m in matches], 'topic_match_provenance': matches,
                 'native_topics': native_topics, 'quality_prior': item['quality_score']})
             prepared.append(item)
         scored.sort(key=lambda r: (-r['score'], r['paper_id']))
-        raw = upstream.sort_and_categorize(copy.deepcopy(prepared), copy.deepcopy(mapped), copy.deepcopy(weights))
+        raw = list(upstream.sort_and_categorize(copy.deepcopy(prepared), copy.deepcopy(mapped), copy.deepcopy(weights)))
+        if any(not math.isfinite(p.score) for p in raw):
+            raise ValueError('Non-finite PaperFlow shortlist score')
         if original != mapped:
             raise ValueError('Fixed interest profile was mutated')
     return {'scored': scored,
