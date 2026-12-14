@@ -252,3 +252,99 @@ def test_daily_scope_date_review_reserves_an_analysis_call_and_never_substitutes
         assert audit['failure'] == ('scope_backend_unavailable' if secondary == 'astra-high' else None)
         assert audit['calls'] == client.calls
     assert job['work_observed']['reading_journal_images']['done'] == 1
+
+
+@pytest.mark.parametrize('disable_crossref', [False, True])
+def test_supplemental_queries_retain_enabled_custom_sources_with_default_settings(project, monkeypatch, disable_crossref):
+    store, owner, pid = project
+    req = delivery(store, owner, pid)
+    source = {'id': 'extra', 'kind': 'preprint', 'name': 'bioRxiv', 'enabled': True}
+    policy = {'sources': [source], 'overrides': {'crossref': False} if disable_crossref else {}}
+    store.put('literature_scope_preferences', f"{owner['user_id']}:project:{pid}", policy)
+    jobs.enqueue(store, owner, {'action': 'progress', 'request_id': req['request_id']})
+    observed = []
+
+    def capture(wire, sources, **kw):
+        observed.append((tuple(kw['source_names']), tuple(sources.custom_venues)))
+        return SimpleNamespace(model_dump=lambda **kw: empty(wire))
+
+    def expand(wire, first, *, run, plan, **kw):
+        assert plan.calls == 0 and not plan.should_stop()
+        return run({**wire, 'queries': ['robot policy']}, 1)
+
+    monkeypatch.setattr(worker, 'discover', capture)
+    monkeypatch.setattr('neuroei.discovery_adaptive.expand_empty_discovery', expand)
+    with closing(worker.DiscoverySources(max_results=2)) as sources:
+        execute = worker.execution(store, sources=sources, ranker_factory=lambda *_: None, adaptive_search=True)
+        assert jobs.process_one(store, execute=execute)['status'] == 'completed'
+    first, supplemental = observed
+    assert first[1] == ('custom-preprint:extra',) and ('crossref' in first[0]) != disable_crossref
+    assert supplemental == first
+
+
+def test_direction_retry_preserves_incomplete_wechat_provenance_and_closes_clients(project, monkeypatch):
+    from neuroei import recommendation_pipeline as pipeline
+
+    store, owner, pid = project
+    setting = pipeline.save_direction_for_account(store, owner, {'title': 'Control', 'project_id': pid,
+        'questions': ['How to improve robot control?'], 'public_queries': ['robot control']})
+    did = setting['direction_id']
+    account = {'id': 'feed', 'name': 'example', 'kind': 'wechat'}
+    policy = {'sources': [account], 'overrides': {'crossref': False}}
+    store.put('literature_scope_preferences', f"{owner['user_id']}:direction:{did}", policy)
+    task = {'action': 'direction_daily', 'direction_id': did}
+    queued = jobs.enqueue(store, owner, task, as_of=STAMP)
+    assert jobs.enqueue(store, owner, task, as_of=STAMP) == queued
+    closed = []
+    article = {'url': 'https://offline.invalid/first', 'identifiers': ['doi:10.1234/example']}
+    run = {'source': 'wechat:example', 'status': 'failed', 'query': 'robot control', 'count': 0,
+           'truncated': False, 'error': 'unavailable', 'fetched_at': STAMP, 'coverage_complete': False}
+
+    def lookup(wire, provider, *, accounts, **kw):
+        assert [a['name'] for a in accounts] == ['example']
+        assert not provider.should_stop()
+        return [run], [article]
+
+    def discover(wire, sources, **kw):
+        assert tuple(kw['source_names']) == ('arxiv',)
+        assert kw['media_gaps'] == [run]
+        assert kw['media_leads'] == [{'source_ref': article['url'], 'identifiers': article['identifiers']}]
+        return SimpleNamespace(model_dump=lambda **kw: {**empty(wire), 'audit': {'codex_wechat_articles': [article]}})
+
+    def resource(name):
+        return SimpleNamespace(close=lambda: closed.append(name))
+
+    monkeypatch.setattr(worker, 'discover_wechat_accounts', lookup)
+    monkeypatch.setattr(pipeline, 'discover', discover)
+    execute = worker.execution(store, sources=None, ranker_factory=lambda *_: None,
+        reader_factory=lambda *_: resource('reader'), custom_wechat_factory=lambda *_: resource('wechat'),
+        source_recovery_factory=lambda *_: resource('provider'))
+    first = jobs.process_one(store, execute=execute)
+    assert first['status'] == 'partial'
+    event = store.get('recommendation_event', first['event_id'])
+    assert event['discovery']['warnings'] == ['wechat_account_source_incomplete']
+    assert event['discovery']['audit']['wechat_account_articles'] == [article]
+    assert event['discovery']['audit']['source_overrides'] == policy['overrides']
+    assert sorted(closed) == ['provider', 'reader', 'wechat']
+    retry = jobs.enqueue(store, owner, task, as_of=STAMP)
+    assert retry['job_id'] != first['job_id'] and retry['snapshot']['retry_token'] == first['job_id']
+    assert jobs.enqueue(store, owner, task, as_of=STAMP) == retry
+
+
+def test_recovery_does_not_overwrite_other_project_history_even_with_same_event_link(project):
+    store, owner, pid = project
+    event = two_papers(store, owner, pid)
+    other = {'job_id': 'other', 'event_id': event['event_id'], 'user_id': owner['user_id'],
+             'snapshot': {'project_id': 'another'}, 'action': 'progress', 'status': 'partial',
+             'reason': 'analysis_incomplete'}
+    jobs.persist_job(store, other)
+
+    class Reader:
+        __call__ = staticmethod(lifecycle.finished)
+
+        def close(self):
+            pass
+
+    result = worker.recover_readings(store, event['event_id'], owner['user_id'], reader_factory=lambda job: Reader())
+    assert result['status'] == 'completed'
+    assert store.get('recommendation_job', 'other') == other

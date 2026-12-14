@@ -11,7 +11,6 @@ from .models import now
 from .recommendation_events import authorize, has_resolvable_versions
 from .recommendation_pipeline import saved_direction_configuration
 
-
 IMPORT_RESTART_REASONS = RETRYABLE_MODEL_AVAILABILITY | {'interrupted', 'worker_failed'}
 
 
@@ -23,14 +22,22 @@ def understanding_model_config(max_calls=1):
 
 
 def understanding_profile():
+    from . import ai_backend
     from .project_understanding import POLICY
     from .project_understanding_spans import SPAN_PROVIDER
-
-    from . import ai_backend
 
     config = ai_backend.model_config(understanding_model_config(), ai_backend.selected())
     return {**{key: getattr(config, key) for key in ('model', 'reasoning_effort', 'max_tokens', 'timeout_seconds')},
             'provider_protocol': SPAN_PROVIDER, 'extraction_policy': POLICY}
+
+
+def _timestamp(value):
+    """An undated legacy row must not hide the queue or contribute to an ETA."""
+    try:
+        stamp = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return stamp if stamp.tzinfo else None
 
 
 def worker_status(store):
@@ -38,11 +45,21 @@ def worker_status(store):
         row = store.get('recommendation_worker', 'current')
     except ValueError:
         return {'status': 'unconfigured', 'paid_model_calls_enabled': False}
-    age = (datetime.now(UTC) - datetime.fromisoformat(row['updated_at'])).total_seconds()
+    stamp = _timestamp(row.get('updated_at'))
+    age = (datetime.now(UTC) - stamp).total_seconds() if stamp else -1
     heartbeat_limit = {'ready': 20, 'starting': 300}.get(row['status'])
     if heartbeat_limit is not None and not 0 <= age <= heartbeat_limit:
         return {**row, 'status': 'offline'}
     return row
+
+
+def matches_job_event(job, event):
+    # Older checkpoints and result summaries can omit optional scope fields.
+    expected = job.get('snapshot')
+    return (event.get('user_id') == job['user_id']
+            and (expected is None or all(event[key] == expected.get(key)
+                                         for key in ('project_id', 'direction_id') if key in event))
+            and (not job.get('event_id') or event.get('event_id', job['event_id']) == job['event_id']))
 
 
 def understanding_budget_details(store, job):
@@ -93,11 +110,11 @@ def member_job(job):
                 bool(snapshot.get('batch_gaps') or snapshot.get('image_analysis_pending'))
                 or job['reason'] in ('feishu_attachments_pending', 'feishu_documents_unavailable'))
         )
-        if checkpoint := job.get('checkpoint'):
-            if not public.get('work_observed') and checkpoint.get('total') and checkpoint['stage'] in (
-                    'reading_journal_images', 'analyzing_journals'):
-                public['work_observed'] = {checkpoint['stage']: {
-                    key: checkpoint[key] for key in ('done', 'total', 'document') if key in checkpoint}}
+        checkpoint = job.get('checkpoint') or {}
+        if not public.get('work_observed') and checkpoint.get('total') and checkpoint['stage'] in (
+                'reading_journal_images', 'analyzing_journals'):
+            public['work_observed'] = {checkpoint['stage']: {
+                key: checkpoint[key] for key in ('done', 'total', 'document') if key in checkpoint}}
     return public
 
 
@@ -118,7 +135,8 @@ def member_jobs(store, jobs, worker):
             budget = retry_call_limit(store, job, worker)
         except ValueError:
             return False
-        retries = [other for other in jobs if other['snapshot'].get('retry_job_id') == job['job_id']]
+        retries = [other for other in jobs if other['snapshot'].get('retry_job_id') == job['job_id']
+                   and not (other['status'] == 'canceled' and not other.get('started_at'))]
         return not any(budget is None or other['snapshot'].get('retry_call_limit') == budget
                        or other['status'] in ('queued', 'processing', 'completed') for other in retries)
 
@@ -156,7 +174,8 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
         run_id = previous.get('understanding_run_id')
         if run_id and previous['snapshot'].get('understanding_model_config') != understanding_profile():
             raise ValueError('分析方式已更新，请展开“项目资料与背景”重新发起分析。')
-        if not run_id and previous['reason'] not in ('model_budget_insufficient', 'model_not_configured'):
+        if not previous.get('understanding_phase') or (
+                not run_id and previous['reason'] not in ('model_budget_insufficient', 'model_not_configured')):
             raise ValueError('请联系管理员核对这次分析的恢复条件。')
         snapshot = {**previous['snapshot'], 'retry_run_id': run_id, 'retry_job_id': previous['job_id'],
                     'retry_phase': previous['understanding_phase'],
@@ -274,21 +293,19 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
             raise ValueError('Explicit request required')
         if 'auto_email' in payload and not isinstance(payload['auto_email'], bool):
             raise ValueError('自动邮件参数无效。')
-        delivery = store.get('recommendation_delivery', payload['request_id'])
-        allowed = accounts.projects_for(store, account)
-        authorize(delivery['request'], account['user_id'],
-                  [delivery['project_id']] if allowed is None else allowed, ())
-        snapshot = delivery
-        from .recommendation_handoff import initial_review_questions, select_review_questions
+        from .recommendation_handoff import (
+            initial_review_questions,
+            reviewed_delivery,
+            select_review_questions,
+        )
 
-        suggested = initial_review_questions(store, delivery)
+        delivery = reviewed_delivery(store, payload['request_id'], account['user_id'], accounts.projects_for(store, account))
+        snapshot = delivery
         if 'question_ids' in payload:
             chosen = payload['question_ids']
-        elif suggested:
-            chosen = suggested
         else:
-            chosen = None
-        if chosen is not None:
+            chosen = initial_review_questions(store, delivery)
+        if chosen or 'question_ids' in payload:
             request = select_review_questions(delivery['request'], chosen)
             snapshot = {**delivery, 'request': request, 'review_question_ids': [q['id'] for q in request['research_questions']]}
         if payload.get('auto_email'):
@@ -364,16 +381,23 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
 
         db.execute('BEGIN IMMEDIATE')
         require_active(store, project_id=snapshot.get('project_id'), direction_id=snapshot.get('direction_id'), db=db)
-        if not scheduled_project_daily and action in ('progress', 'reading_recovery', 'discovery_recovery'):
+        if not scheduled_project_daily and action in (
+                'progress', 'project_understanding_retry', 'reading_recovery', 'discovery_recovery'):
             # A queued attempt canceled before it reached an event must not consume the user's retry.
             while row := db.execute("SELECT body FROM objects WHERE kind='recommendation_job' AND id=?", (key,)).fetchone():
                 prior = json.loads(row[0])
                 # A recovery changes its key once it claims the event. A terminal job
                 # at this same key stopped before the claim (e.g. reader startup).
-                if action != 'progress' and prior['status'] in ('failed', 'partial', 'canceled'):
+                if action in ('reading_recovery', 'discovery_recovery') and prior['status'] in ('failed', 'partial', 'canceled'):
                     key = sha256((key+':restart-unclaimed-recovery').encode()).hexdigest()[:32]
                     continue
-                if prior['status'] != 'canceled' or prior.get('event_id') or prior.get('started_at'):
+                if action == 'project_understanding_retry' and (prior['status'] != 'canceled' or prior.get('started_at')):
+                    break
+                if prior['status'] not in ('failed', 'canceled') or not prior.get('ended_at'):
+                    break
+                if prior.get('event_id') and db.execute(
+                        "SELECT 1 FROM objects WHERE kind='recommendation_event' AND id=?",
+                        (prior['event_id'],)).fetchone():
                     break
                 key = sha256((key+':restart-canceled-review').encode()).hexdigest()[:32]
             job['job_id'] = key
@@ -452,6 +476,10 @@ def persist_job(store, job):
                            (job['job_id'],)).fetchone()
         current = json.loads(saved[0]) if saved else {}
         if current.get('status') == 'canceled':
+            if current.get('ended_at') and not job.get('ended_at'):
+                job.clear()
+                job.update(current)
+                return job
             job.update(status='canceled', reason=current.get('reason') or 'canceled_by_user')
             if current.get('canceled_at'):
                 job['canceled_at'] = current['canceled_at']
@@ -489,18 +517,15 @@ def jobs_with_progress(store, jobs, *, worker_ready, clock=None):
         return (job['user_id'], action, snapshot.get('analysis_mode'),
                 snapshot.get('project_id'), snapshot.get('direction_id'), total)
 
-    past = sorted((job for job in jobs if job['action'] in modes and job.get('started_at') and job.get('ended_at')
-                   and (job['status'] == 'completed'
-                        or job['status'] == 'partial' and job['action'] not in journal_actions)),
-                  key=lambda job: job['started_at'], reverse=True)
-    for job in past:
+    past = [(start, job) for job in jobs if job['action'] in modes and job.get('ended_at')
+            and (job['status'] == 'completed' or job['status'] == 'partial' and job['action'] not in journal_actions)
+            and (start := _timestamp(job.get('started_at')))]
+    for start, job in sorted(past, key=lambda row: row[0], reverse=True):
         if (key := timing_key(job)) is None:
             continue
         samples = durations.setdefault(key, [])
-        if len(samples) < 6:
-            seconds = (datetime.fromisoformat(job['ended_at']) - datetime.fromisoformat(job['started_at'])).total_seconds()
-            if seconds > 0:
-                samples.append(seconds)
+        if len(samples) < 6 and (end := _timestamp(job['ended_at'])) and end > start:
+            samples.append((end - start).total_seconds())
 
     def project(job):
         mode = job['action']
@@ -514,14 +539,14 @@ def jobs_with_progress(store, jobs, *, worker_ready, clock=None):
                     event = store.get('recommendation_event', key)
                 except ValueError:
                     pass  # The worker links the ID immediately before creating the event.
-                if event and event['user_id'] != job['user_id']:
+                if event and not matches_job_event(job, event):
                     event = None
                 if event and mode == 'discovery_recovery' and not event.get('discovery_recovery_attempts'):
                     event = None
             progress.update(stage='preparing', percent=None, eta_status='insufficient_history')
             checkpoint = job.get('checkpoint', {})
             progress.update(checkpoint)
-            updated_at = progress.pop('updated_at', None)
+            updated_at = _timestamp(progress.pop('updated_at', None))
             if event:
                 discovery = None if event.get('reason') == 'recovering_discovery' else event.get('discovery')
                 total = len(discovery['recommendations']) if discovery else 0
@@ -533,13 +558,15 @@ def jobs_with_progress(store, jobs, *, worker_ready, clock=None):
                 elif not checkpoint:
                     progress.update(stage='searching')
             if updated_at and progress['stage'] == checkpoint.get('stage'):
-                progress['checkpoint_minutes'] = max(0, int((clock - datetime.fromisoformat(updated_at)).total_seconds() // 60))
-            elapsed = max(0, (clock - datetime.fromisoformat(job['started_at'])).total_seconds())
-            progress['elapsed_minutes'] = int(elapsed // 60)
+                progress['checkpoint_minutes'] = max(0, int((clock - updated_at).total_seconds() // 60))
+            started = _timestamp(job.get('started_at'))
+            if started:
+                elapsed = max(0, (clock - started).total_seconds())
+                progress['elapsed_minutes'] = int(elapsed // 60)
             samples = durations.get(timing_key(job), [])
             if mode in journal_actions and not progress.get('done'):
                 samples = []
-            if len(samples) >= 2:
+            if started and len(samples) >= 2:
                 latest = ceil((max(samples) - elapsed) / 60)
                 earliest = max(1, ceil((min(samples) - elapsed) / 60))
                 if latest <= 0:
@@ -573,20 +600,21 @@ def cancel(store, account, job_id):
             job['ended_at'] = job['canceled_at']
         db.execute("UPDATE objects SET body=? WHERE kind='recommendation_job' AND id=?",
                    (json.dumps(job), job['job_id']))
-    event_id = job.get('event_id')
-    if event_id:
-        try:
-            event = store.get('recommendation_event', event_id)
-        except ValueError:
-            event = None
-        if event and event.get('status') in ('queued', 'processing'):
+        event_id = job.get('event_id')
+        row = event_id and db.execute("SELECT body FROM objects WHERE kind='recommendation_event' AND id=?",
+                                      (event_id,)).fetchone()
+        event = json.loads(row[0]) if row else None
+        cancel_event = event and matches_job_event(job, event) and event.get('status') in ('queued', 'processing')
+        if cancel_event:
             event.update(status='partial', reason='canceled_by_user', ended_at=now())
             warnings = list(event.get('warnings') or [])
             if 'canceled_by_user' not in warnings:
                 warnings.append('canceled_by_user')
             event['warnings'] = warnings
-            store.put('recommendation_event', event_id, event)
-            store.audit(event_id, {'event': 'event_canceled', 'job_id': job['job_id']})
+            db.execute("UPDATE objects SET body=? WHERE kind='recommendation_event' AND id=?",
+                       (json.dumps(event), event_id))
+    if cancel_event:
+        store.audit(event_id, {'event': 'event_canceled', 'job_id': job['job_id']})
     store.audit(job['job_id'], {'event': 'job_canceled', 'previous_status': previous})
     return job
 
@@ -620,9 +648,9 @@ def _same_day_manual_request(store, job):
                      key=lambda prior: datetime.fromisoformat(prior['created_at']), reverse=True)
     for prior in matches:
         rows = store.select('understanding_run', ('request',), key=prior['understanding_run_id'], decode=('request',))
-        if rows and (request := rows[0]['request']):
-            if store.select('recommendation_delivery', ('request_id',), key=request['request_id']):
-                return request['request_id']
+        if (rows and (request := rows[0]['request'])
+                and store.select('recommendation_delivery', ('request_id',), key=request['request_id'])):
+            return request['request_id']
     return None
 
 
@@ -649,6 +677,14 @@ def _automatic_followup(store, job, account=None):
             from .project_daily_email import send_daily_report
 
             send_daily_report(store, account, job)
+        if followup.get('continue_import'):
+            try:
+                enqueue(store, account, {'action': 'project_understanding', 'analysis_mode': 'imported',
+                        'project_id': job['snapshot']['project_id']}, as_of=job['created_at'],
+                        resume_feishu_job=job['job_id'])
+            except (ValueError, PermissionError):
+                # The completed batch is durable. The owner can retry when Feishu is available.
+                store.audit(job['job_id'], {'event': 'automatic_import_enqueue_failed'})
     del job['automatic_followup']
     persist_job(store, job)
 
@@ -659,7 +695,7 @@ def process_one(store, *, execute, recommendations_enabled=True):
         row = db.execute("SELECT id,body FROM objects WHERE kind='recommendation_job' "
                          "AND json_extract(body,'$.status')='queued' "
                          "AND (? OR json_extract(body,'$.action') IN ('project_understanding','project_understanding_retry')) "
-                         "ORDER BY json_extract(body,'$.created_at') LIMIT 1", (recommendations_enabled,)).fetchone()
+                         "ORDER BY julianday(json_extract(body,'$.created_at')), rowid LIMIT 1", (recommendations_enabled,)).fetchone()
         if not row:
             return None
         key, body = row
@@ -701,8 +737,8 @@ def process_one(store, *, execute, recommendations_enabled=True):
         with ai_backend.task_selection(report_fallback):
             event = execute(job, account)
         auto_requests = event.pop('_auto_review_requests', [])
-        if event['user_id'] != account['user_id']:
-            raise PermissionError('Worker result owner mismatch')
+        if not matches_job_event(job, event):
+            raise PermissionError('Worker result scope mismatch')
         try:
             canceled = (store.get('recommendation_job', key) or {}).get('status') == 'canceled'
         except ValueError:
@@ -719,7 +755,8 @@ def process_one(store, *, execute, recommendations_enabled=True):
             if auto_requests:
                 job.update(status='completed', reason='awaiting_review', event_id=None)
     except PermissionError:
-        job.update(status='failed', reason='access_denied')
+        job.update(status='failed', reason='access_denied', event_id=None)
+        job.pop('resume_event_id', None)
     except Exception:  # noqa: BLE001 -- persist safe worker failure without leaking provider exceptions
         job.update(status='failed', reason='worker_failed')
     job['ended_at'] = now()
@@ -727,8 +764,6 @@ def process_one(store, *, execute, recommendations_enabled=True):
         job['automatic_followup'] = {'request_ids': list(dict.fromkeys(auto_requests))}
     elif account and job['snapshot'].get('auto_email') and job.get('event_id') and job['status'] != 'canceled':
         job['automatic_followup'] = {'email': True}
-    persist_job(store, job)
-    _automatic_followup(store, job, account)
     pending = job['snapshot'].get('feishu_attachments_pending', 0)
     previous_pending = job['snapshot'].get('feishu_attachment_previous_pending')
     snapshot = job['snapshot']
@@ -739,13 +774,9 @@ def process_one(store, *, execute, recommendations_enabled=True):
                         and gaps.get('stop_reason') == 'model_budget_insufficient'
                         and gaps.get('accepted', 0) > 0 and gaps.get('unprocessed', 0) > 0)
     if job['status'] == 'partial' and (attachment_progress or journal_progress):
-        try:
-            enqueue(store, account, {'action': 'project_understanding', 'analysis_mode': 'imported',
-                    'project_id': job['snapshot']['project_id']}, as_of=job['created_at'],
-                    resume_feishu_job=job['job_id'])
-        except (ValueError, PermissionError):
-            # The completed batch is durable. The owner can retry when Feishu is available.
-            pass
+        job.setdefault('automatic_followup', {})['continue_import'] = True
+    persist_job(store, job)
+    _automatic_followup(store, job, account)
     return job
 
 
@@ -763,9 +794,10 @@ def reconcile_interrupted(store):
                 event = store.get('recommendation_event', job['event_id'])
             except ValueError:
                 pass  # Worker stopped before creating its event.
-        if event and event['user_id'] != job['user_id']:
-            raise PermissionError('Job checkpoint owner mismatch')
-        if event and event['status'] != 'processing':
+        if event and not matches_job_event(job, event):
+            job.update(status='failed', reason='access_denied', event_id=None)
+            job.pop('resume_event_id', None)
+        elif event and event['status'] != 'processing':
             job.update(status=event['status'], reason=event['reason'])
             if job['snapshot'].get('auto_email') and event['reason'] != 'automation_disabled':
                 job['automatic_followup'] = {'email': True}
@@ -774,6 +806,8 @@ def reconcile_interrupted(store):
             job.pop('checkpoint', None)
             if event:
                 job['resume_event_id'] = event['event_id']
+            else:
+                job.pop('resume_event_id', None)
             persist_job(store, job)
             store.audit(job['job_id'], {'event': 'interrupted_job_reconciled', 'status': job['status']})
             continue

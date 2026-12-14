@@ -395,3 +395,306 @@ def test_desktop_worker_without_reading_assets_preserves_the_queue(project, monk
     assert store.get('recommendation_job', pending['job_id']) == pending
     assert store.get('recommendation_job', analysis['job_id'])['reason'] == 'no_imported_update'
     assert jobs.worker_status(store)['status'] == 'stopped'
+
+
+@pytest.mark.parametrize('scope', ['user_id', 'project_id', 'direction_id'])
+def test_cancel_cannot_change_unrelated_event_via_stale_checkpoint(project, scope):
+    store, owner, pid = project
+    req = delivery(store, owner, pid)
+    job = jobs.enqueue(store, owner, {'action': 'progress', 'request_id': req['request_id']})
+    job.update(event_id='stale', status='processing', started_at=STAMP)
+    jobs.persist_job(store, job)
+    other = {'event_id': 'stale', 'project_id': pid, 'user_id': owner['user_id'], 'direction_id': None,
+             'reason': 'processing', 'status': 'processing', 'discovery': None, 'analyses': [], 'errors': []}
+    other[scope] = 'another'
+    store.put('recommendation_event', 'stale', other)
+    jobs.cancel(store, owner, job['job_id'])
+    assert store.get('recommendation_event', 'stale') == other
+    jobs.reconcile_interrupted(store)
+    assert store.get('recommendation_job', job['job_id'])['ended_at']
+
+
+@pytest.mark.parametrize('scope', ['user_id', 'project_id', 'direction_id'])
+def test_reconcile_quarantines_bad_checkpoint_and_continues_restoring_others(project, scope):
+    store, owner, pid = project
+    req = delivery(store, owner, pid)
+    job = jobs.enqueue(store, owner, {'action': 'progress', 'request_id': req['request_id']})
+    failed = {**job, 'job_id': '0', 'status': 'processing', 'started_at': STAMP,
+              'event_id': 'bad', 'resume_event_id': 'bad'}
+    jobs.persist_job(store, failed)
+    jobs.persist_job(store, {**job, 'status': 'processing', 'started_at': STAMP, 'event_id': 'missing'})
+    event = {'user_id': owner['user_id'], 'project_id': pid, 'direction_id': None, 'event_id': 'bad',
+             'status': 'completed', 'reason': 'results'}
+    event[scope] = 'another'
+    store.put('recommendation_event', 'bad', event)
+    jobs.reconcile_interrupted(store)
+    saved = store.get('recommendation_job', failed['job_id'])
+    assert saved['status'] == 'failed' and saved['reason'] == 'access_denied'
+    assert not saved.get('event_id') and not saved.get('resume_event_id')
+    assert store.get('recommendation_event', 'bad') == event
+    recovered = store.get('recommendation_job', job['job_id'])
+    assert recovered['status'] == 'queued' and not recovered.get('resume_event_id')
+
+
+def test_delayed_progress_callback_cannot_erase_cancellation_completion(project):
+    store, owner, pid = project
+    queued = jobs.enqueue(store, owner, {'action': 'project_understanding', 'project_id': pid})
+    running = {**queued, 'status': 'processing', 'started_at': STAMP}
+    jobs.persist_job(store, running)
+    jobs.cancel(store, owner, running['job_id'])
+    jobs.reconcile_interrupted(store)
+    saved = store.get('recommendation_job', running['job_id'])
+    assert jobs.member_job(saved)['can_continue_import']
+    jobs.save_job_progress(store, running, 'analyzing_journals', None, done=1, total=2)
+    assert store.get('recommendation_job', running['job_id']) == saved
+    assert running['status'] == 'canceled'
+
+
+@pytest.mark.parametrize('failure', ['cancel', 'failed'])
+def test_progress_can_be_submitted_again_when_worker_stops_before_event_creation(project, failure):
+    store, owner, pid = project
+    req = delivery(store, owner, pid)
+    task = {'action': 'progress', 'request_id': req['request_id']}
+    first = jobs.enqueue(store, owner, task)
+
+    def before_event(job, account):
+        job['event_id'] = 'reserved-but-not-created'
+        jobs.persist_job(store, job)
+        if failure == 'cancel':
+            jobs.cancel(store, account, job['job_id'])
+            assert jobs.enqueue(store, owner, task)['job_id'] == job['job_id']
+        raise RuntimeError('reader startup')
+
+    previous = jobs.process_one(store, execute=before_event)
+    assert previous['status'] == ('canceled' if failure == 'cancel' else 'failed')
+    retry = jobs.enqueue(store, owner, task)
+    assert retry['job_id'] != first['job_id'] and retry['status'] == 'queued'
+    assert jobs.enqueue(store, owner, task) == retry
+    assert store.get('recommendation_job', first['job_id']) == previous
+
+
+def test_worker_result_from_another_project_cannot_trigger_followup(project, monkeypatch):
+    store, owner, pid = project
+    req = delivery(store, owner, pid)
+    jobs.enqueue(store, owner, {'action': 'progress', 'request_id': req['request_id'], 'auto_email': True})
+    monkeypatch.setattr('neuroei.project_daily_email.send_daily_report',
+                        lambda *_: pytest.fail('unrelated email handoff'))
+    result = jobs.process_one(store, execute=lambda job, account: {
+        'user_id': owner['user_id'], 'project_id': 'other', 'status': 'completed',
+        'event_id': 'wrong', 'reason': 'results'})
+    assert result['reason'] == 'access_denied' and not result.get('event_id')
+
+
+def test_journal_estimates_require_comparable_samples_and_track_indeterminate_work(project):
+    store, owner, pid = project
+    clock = datetime.fromisoformat(STAMP)
+    job = jobs.enqueue(store, owner, {'action': 'project_understanding', 'project_id': pid})
+    checkpoint = {'stage': 'analyzing_journals', 'percent': None, 'done': 1, 'total': 3, 'document': 'one'}
+    active = {**job, 'started_at': (clock - timedelta(minutes=3)).isoformat(),
+              'status': 'processing', 'checkpoint': checkpoint}
+    assert jobs.member_job(active)['work_observed']['analyzing_journals'] == {
+        'done': 1, 'total': 3, 'document': 'one'}
+
+    def history(duration):
+        return {**active, 'status': 'completed', 'started_at': (clock - timedelta(minutes=duration)).isoformat(),
+                'ended_at': STAMP}
+
+    def eta(*samples):
+        return jobs.jobs_with_progress(store, [*samples, active], worker_ready=True, clock=clock)[-1]['progress']
+
+    wrong_size = {**history(4), 'checkpoint': {**checkpoint, 'total': 4}}
+    assert eta(wrong_size, history(8), {**history(3), 'checkpoint': {}})['eta_status'] == 'insufficient_history'
+    assert eta(history(1), history(2))['eta_status'] == 'beyond_history'
+    assert eta(history(4), history(40))['eta_status'] == 'variable_history'
+    assert eta(history(6), history(9))['eta_minutes'] == [3, 6]
+    active['checkpoint'] = {**checkpoint, 'done': 0}
+    assert eta(history(6), history(9))['eta_status'] == 'insufficient_history'
+
+
+@pytest.mark.parametrize('bad_time', ['2026-11-06T12:00:00', 'broken'])
+def test_invalid_timestamp_does_not_hide_other_jobs_or_enable_a_stale_worker(project, bad_time):
+    store, owner, pid = project
+    req = delivery(store, owner, pid)
+    task = jobs.enqueue(store, owner, {'action': 'progress', 'request_id': req['request_id']})
+    store.put('recommendation_worker', 'current', {'status': 'ready', 'updated_at': bad_time})
+    assert jobs.worker_status(store)['status'] == 'offline'
+    past = {**task, 'started_at': bad_time, 'ended_at': STAMP, 'status': 'completed'}
+    active = {**task, 'started_at': bad_time, 'status': 'processing',
+              'checkpoint': {'stage': 'searching', 'updated_at': bad_time}}
+    history, running, queued = jobs.jobs_with_progress(store, [past, active, task], worker_ready=True)
+    assert history == past and queued['progress']['stage'] == 'queued'
+    assert running['progress']['stage'] == 'searching' and 'eta_minutes' not in running['progress']
+    assert 'checkpoint_minutes' not in running['progress'] and 'elapsed_minutes' not in running['progress']
+
+
+@pytest.mark.parametrize('snapshot,reason,status,error', [
+    ({'image_analysis_pending': True}, 'image_analysis_pending', 'partial', '图片'),
+    ({'batch_gaps': {'unprocessed': 2}}, 'extraction_partial', 'partial', '剩余日报'),
+    ({}, 'feishu_documents_unavailable', 'partial', '重新读取'),
+    ({'feishu': True, 'analysis_mode': 'daily'}, 'worker_failed', 'failed', '昨日'),
+    ({'daily_scope_unverified': 1}, 'scope', 'partial', '日期标题'),
+    ({}, 'worker_failed', 'failed', '恢复条件'),
+])
+def test_disabled_retry_in_project_card_is_also_rejected_by_worker_queue(project, snapshot, reason, status, error):
+    store, owner, pid = project
+    job = jobs.enqueue(store, owner, {'action': 'project_understanding', 'project_id': pid})
+    job['snapshot'].update(snapshot)
+    job.update(status=status, reason=reason, understanding_phase='incremental')
+    jobs.persist_job(store, job)
+    assert not jobs.member_jobs(store, [job], {})[0]['retry_available']
+    with pytest.raises(ValueError, match=error):
+        jobs.enqueue(store, owner, {'action': 'project_understanding_retry', 'job_id': job['job_id']})
+    assert store.list('recommendation_job') == [job]
+
+
+def test_explicit_retry_stays_owner_model_and_phase_bound(project):
+    store, owner, pid = project
+    job = jobs.enqueue(store, owner, {'action': 'project_understanding', 'project_id': pid})
+    retry = {'action': 'project_understanding_retry', 'job_id': job['job_id']}
+    with pytest.raises(PermissionError):
+        jobs.enqueue(store, {'user_id': 'other'}, retry)
+    with pytest.raises(ValueError, match='失败'):
+        jobs.enqueue(store, owner, retry)
+    job.update(status='failed', reason='model_not_configured')
+    jobs.persist_job(store, job)
+    assert not jobs.member_jobs(store, [job], {})[0]['retry_available']
+    with pytest.raises(ValueError):
+        jobs.enqueue(store, owner, retry)
+    job.update(understanding_phase='incremental', understanding_run_id='old')
+    job['snapshot']['understanding_model_config'] = {'model': 'other'}
+    jobs.persist_job(store, job)
+    assert not jobs.member_jobs(store, [job], {})[0]['retry_available']
+    with pytest.raises(ValueError, match='方式'):
+        jobs.enqueue(store, owner, retry)
+    job['snapshot']['understanding_model_config'] = jobs.understanding_profile()
+    jobs.persist_job(store, job)
+    assert jobs.member_jobs(store, [job], {})[0]['retry_available']
+    resumed = jobs.enqueue(store, owner, retry)
+    assert resumed['snapshot']['retry_run_id'] == 'old'
+    assert jobs.enqueue(store, owner, retry) == resumed
+
+
+def test_canceled_queued_understanding_retry_does_not_consume_the_only_retry(project):
+    store, owner, pid = project
+    job = jobs.enqueue(store, owner, {'action': 'project_understanding', 'project_id': pid})
+    job.update(status='failed', reason='model_not_configured', understanding_phase='incremental')
+    jobs.persist_job(store, job)
+    task = {'action': 'project_understanding_retry', 'job_id': job['job_id']}
+    canceled = jobs.cancel(store, owner, jobs.enqueue(store, owner, task)['job_id'])
+    assert jobs.member_jobs(store, [job, canceled], {})[0]['retry_available']
+    retried = jobs.enqueue(store, owner, task)
+    assert retried['status'] == 'queued' and retried['job_id'] != canceled['job_id']
+    assert not jobs.member_jobs(store, [job, canceled, retried], {})[0]['retry_available']
+    assert jobs.enqueue(store, owner, task) == retried
+
+
+@pytest.fixture
+def import_queue(project, monkeypatch):
+    store, _, pid = project
+    project_row = store.get('research_project', pid)
+    store.put('research_project', pid, {**project_row, 'feishu': {'url': 'https://offline.invalid/folder'}})
+    manifest = [{'token': 'journal', 'revision': '1'}]
+    monkeypatch.setattr('neuroei.feishu_user_auth.current_grant_id', lambda *a: 'test')
+    monkeypatch.setattr('neuroei.feishu_folders.freeze_folder', lambda *args: manifest)
+    return {'action': 'project_understanding', 'project_id': pid}, manifest
+
+
+@pytest.mark.parametrize('stage', ['attachments', 'journals', 'changed_source'])
+def test_restart_schedules_only_unfinished_import_work_on_the_same_manifest(
+        project, import_queue, monkeypatch, stage):
+    store, owner, _ = project
+    task, manifest = import_queue
+    first = jobs.enqueue(store, owner, task, as_of=STAMP)
+    save = jobs.persist_job
+
+    def interrupted(store, job):
+        save(store, job)
+        if job['status'] == 'partial':
+            raise SystemExit('crash before next batch was scheduled')
+
+    def batch(job, account):
+        if stage == 'journals':
+            job['snapshot']['batch_gaps'] = {'stop_reason': 'model_budget_insufficient',
+                                             'accepted': 1, 'unprocessed': 2}
+            reason = 'extraction_partial'
+        else:
+            job['snapshot']['feishu_attachments_pending'] = 3
+            reason = 'feishu_attachments_pending'
+        return {'user_id': account['user_id'], 'status': 'partial', 'event_id': None, 'reason': reason}
+
+    with monkeypatch.context() as crash:
+        crash.setattr(jobs, 'persist_job', interrupted)
+        with pytest.raises(SystemExit):
+            jobs.process_one(store, execute=batch)
+    if stage == 'changed_source':
+        manifest[0]['revision'] = '2'
+    jobs.reconcile_interrupted(store)
+    jobs.reconcile_interrupted(store)
+    active = [job for job in store.list('recommendation_job') if job['status'] == 'queued']
+    if stage == 'changed_source':
+        assert not active
+        return
+    resumed, = active
+    assert resumed['created_at'] == STAMP and resumed['job_id'] != first['job_id']
+    if stage == 'attachments':
+        assert resumed['snapshot']['feishu_attachment_continuation']
+        assert resumed['snapshot']['feishu_attachment_previous_pending'] == 3
+        assert jobs.process_one(store, execute=batch)['status'] == 'partial'
+        assert jobs.process_one(store, execute=None) is None
+
+
+def test_explicit_retry_after_missing_documents_clears_attachment_only_mode(project, import_queue):
+    store, owner, _ = project
+    task, _ = import_queue
+    queued = jobs.enqueue(store, owner, task, as_of=STAMP)
+    queued['snapshot']['feishu_attachments_pending'] = 3
+    jobs.persist_job(store, {**queued, 'status': 'partial', 'reason': 'feishu_attachments_pending'})
+    second = jobs.enqueue(store, owner, task, as_of=STAMP)
+    assert second['snapshot']['feishu_attachment_continuation']
+    jobs.persist_job(store, {**second, 'status': 'partial', 'reason': 'feishu_documents_unavailable'})
+    retry = jobs.enqueue(store, owner, task, as_of=STAMP)
+    assert 'feishu_attachment_continuation' not in retry['snapshot']
+    assert 'feishu_attachment_previous_pending' not in retry['snapshot']
+
+
+@pytest.mark.parametrize('stage', ['images', 'brief'])
+def test_explicit_import_continues_pending_images_or_truncated_brief_only_once(project, stage):
+    store, owner, pid = project
+    task = {'action': 'project_understanding', 'project_id': pid}
+    first = jobs.enqueue(store, owner, task, as_of=STAMP)
+    if stage == 'images':
+        first.update(status='partial', reason='image_analysis_pending')
+        first['snapshot']['image_analysis_pending'] = True
+    else:
+        first.update(status='completed', reason='results')
+        first['snapshot']['project_brief_status'] = 'output_truncated'
+    jobs.persist_job(store, first)
+    second = jobs.enqueue(store, owner, task, as_of=STAMP)
+    assert second['job_id'] != first['job_id'] and jobs.enqueue(store, owner, task, as_of=STAMP) == second
+    jobs.persist_job(store, {**second, 'status': 'completed'})
+    assert jobs.enqueue(store, owner, task, as_of=STAMP)['status'] == 'completed'
+
+
+def test_queue_orders_different_timezones_by_instant_then_claims_only_once(project):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, owner, pid = project
+    req = delivery(store, owner, pid)
+    task = {'action': 'progress', 'request_id': req['request_id']}
+    earlier = jobs.enqueue(store, owner, task, as_of=STAMP)
+    later = jobs.enqueue(store, owner, {'action': 'project_understanding', 'project_id': pid},
+                         as_of='2026-11-06T05:00:00Z')
+    calls = []
+
+    def complete(job, account):
+        calls.append(job['job_id'])
+        return {'status': 'completed', 'user_id': account['user_id'], 'event_id': None, 'reason': 'results'}
+
+    def claim(_):
+        with closing(Store(store.root)) as connection:
+            return jobs.process_one(connection, execute=complete)
+
+    assert claim(0)['job_id'] == earlier['job_id']
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(claim, range(2)))
+    assert len([r for r in results if r]) == 1 and calls == [earlier['job_id'], later['job_id']]

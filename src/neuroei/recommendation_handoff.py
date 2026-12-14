@@ -67,7 +67,7 @@ def receive_pending(store, *, user_id, project_id, projects):
     deliveries = []
     for run in pending_recommendation_requests(store, user_id=user_id, project_id=project_id):
         request = RecommendationRequest.model_validate(run['request']).model_dump(mode='json')
-        authorize(request, user_id, projects, ())
+        authorize(request, user_id, [project_id], ())
         refs = run['source_refs']
         if any(ref not in refs for q in request['research_questions'] for ref in q['source_refs']):
             raise ValueError('Unresolvable request evidence')
@@ -81,12 +81,23 @@ def receive_pending(store, *, user_id, project_id, projects):
             db.execute('INSERT OR IGNORE INTO objects VALUES (?,?,?)',
                        ('recommendation_delivery', key, json.dumps(delivery)))
         saved = store.get('recommendation_delivery', key)
-        if saved['user_id'] != user_id or saved['project_id'] != project_id or saved['request'] != request:
+        if any(saved.get(field) != delivery[field] for field in
+               ('request_id', 'user_id', 'project_id', 'request', 'source_refs', 'trigger_details')):
             raise ValueError('Delivery identity collision')
         acknowledge_recommendation_request(store, user_id=user_id, project_id=project_id,
                                            request_id=key, event_id=saved.get('receipt_id', 'recommendation_delivery:'+key))
         deliveries.append(saved)
     return deliveries
+
+
+def reviewed_delivery(store, request_id, user_id, projects):
+    saved = store.get('recommendation_delivery', request_id)
+    request = saved['request']
+    authorize(request, user_id, projects if projects is not None else [saved['project_id']], ())
+    if saved['request_id'] != request_id or any(
+            saved[key] != request[key] for key in ('user_id', 'project_id', 'request_id')):
+        raise PermissionError('Delivery scope mismatch')
+    return saved
 
 
 def dispatch_reviewed(store, request_id, *, user_id, projects, discover, analyze=None, question_ids=None,
@@ -95,10 +106,7 @@ def dispatch_reviewed(store, request_id, *, user_id, projects, discover, analyze
     """Explicit content approval; authorization precedes all external callbacks."""
     from .recommendation_events import run_event
 
-    saved = store.get('recommendation_delivery', request_id)
-    authorize(saved['request'], user_id, projects, ())
-    if saved['user_id'] != user_id:
-        raise PermissionError('Delivery owner mismatch')
+    saved = reviewed_delivery(store, request_id, user_id, projects)
     request = saved['request'] if question_ids is None else select_review_questions(saved['request'], question_ids)
     if max_recommendations is not None:
         request = {**request, 'max_recommendations': max_recommendations}

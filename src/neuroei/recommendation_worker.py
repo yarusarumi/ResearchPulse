@@ -14,6 +14,7 @@ from .discovery_sources import DiscoverySources
 from .models import now
 from .recommendation_handoff import dispatch_reviewed
 from .recommendation_jobs import (
+    matches_job_event,
     persist_job,
     process_one,
     reconcile_interrupted,
@@ -242,7 +243,7 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
                                             concept_categories=sources.concept_categories)
                     lane.coordination_dir = sources.coordination_dir
                     try:
-                        if overrides:
+                        if custom_sources:
                             lane.configure_custom_venues(custom_sources)
                         return discover(patched, lane, source_names=supplemental_names, ranker=ranker,
                                         max_queries=limit, store=store, previously_recommended=history,
@@ -316,8 +317,10 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
                     names = tuple(dict.fromkeys((*names, *journal_plan['source_names'])))
                 job['journal_source_plan'] = journal_plan
                 persist_job(store, job)
-            supplemental_names = ('arxiv', 'crossref') if not overrides else tuple(
+            supplemental_names = tuple(
                 name for name in names if name in ('arxiv', 'crossref') or name.startswith('custom-'))
+            if not overrides and 'crossref' not in supplemental_names:
+                supplemental_names += ('crossref',)
             if job['action'] == 'progress':
                 req = snapshot['request']
                 ranker = ranker_factory(req, job['job_id'])
@@ -638,7 +641,7 @@ def recover_readings(store, event_id, user_id, *, reader_factory, discover=None,
             recovered = recover_discovery(store, event_id, user_id=user_id, projects=projects,
                                           directions=directions, discover=discover, analyze=reader, should_stop=should_stop)
         for job in store.list('recommendation_job'):
-            if (job.get('event_id') == event_id and job['user_id'] == user_id
+            if (job.get('event_id') == event_id and matches_job_event(job, recovered)
                     and job['action'] not in ('reading_recovery', 'discovery_recovery') and job['status'] != 'canceled'):
                 store.audit(job['job_id'], {'event': 'discovery_recovered' if discover else 'reading_recovered', 'previous_status': job['status'],
                                              'previous_reason': job['reason']})
