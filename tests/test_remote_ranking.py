@@ -1,14 +1,11 @@
 """Replay the SSH/SFTP CPU ranker without contacting a server or launching a process."""
 import json
-from contextlib import contextmanager
-from io import BytesIO
-from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from remote_samples import relay_fixture
 
 from neuroei import remote_ranking as relay
-from neuroei.models import PaperRecord, ProjectProfile
 
 JOB = 'rankjob-'+'c'*32
 PATH = relay.ROOT + '/data/workflow-rank-jobs/' + JOB
@@ -17,51 +14,20 @@ INPUT, OUTPUT = PATH+'.json', PATH+'.result.json'
 
 @pytest.fixture
 def remote(monkeypatch):
-    profile = ProjectProfile(project_id='study', version='p1',
-        blocks=[{'document_id': 'doc', 'block_id': name, 'text': name, 'revision': '1'} for name in ('task', 'extra')],
-        facts=[{'id': 'q', 'kind': 'question', 'text': '方向', 'source_blocks': ['task']}])
-    paper = PaperRecord(paper_id='arxiv:2610.00001', version='v1', title='Fixture',
-                        published='2026-10-01', sources=['arxiv'], url='https://arxiv.org/abs/2610.00001v1')
+    remote = relay_fixture(monkeypatch)
+    profile, paper = remote.profile, remote.paper
     mapping = {'project_id': 'study', 'profile_version': 'p1', 'mapping_version': 'm1', 'provenance': 'fixture',
                'topics': [{'topic_id': 'neuroei-task', 'label': 'Task', 'fact_ids': ['q'],
                            'aliases': ['task'], 'weight': 1}]}
-    files = {}
-    terminal = {'status': 'completed', 'job_id': JOB, 'code_revision': 'r1', 'profile_version': 'p1',
-                'mapping_version': 'm1', 'paper_versions': [[paper.paper_id, 'v1']],
-                'candidate_ids': [paper.paper_id], 'llm_requests': 0}
-    session, sftp = Mock(), Mock()
-
-    @contextmanager
-    def opened(path, mode):
-        if mode == 'x+':
-            assert path == INPUT and path not in files
-            with BytesIO() as handle:
-                yield handle
-                files[path] = handle.getvalue()
-        elif path in files:
-            assert mode == 'rb'
-            yield BytesIO(files[path])
-        else:
-            raise FileNotFoundError(path)
-
-    @contextmanager
-    def connect():
-        yield sftp
-
-    sftp.open = opened
-    session.open_sftp = connect
-    stdin, stdout = Mock(), Mock()
-    session.exec_command.return_value = stdin, stdout, Mock()
-    stdout.channel.recv_exit_status.return_value = 0
-    stdout.read.side_effect = TimeoutError
-    monkeypatch.setattr(relay.paramiko, 'SSHClient', lambda: session)
-    monkeypatch.setenv('NEUROEI_SSH_PASSWORD', 'offline')
+    remote.terminal = {'status': 'completed', 'job_id': JOB, 'code_revision': 'r1', 'profile_version': 'p1',
+                       'mapping_version': 'm1', 'paper_versions': [[paper.paper_id, 'v1']],
+                       'candidate_ids': [paper.paper_id], 'llm_requests': 0}
 
     def rank(resume=True, papers=None):
         return relay.rank_remote(profile, papers or [paper], mapping, release='r1', job_id=JOB, resume_only=resume)
 
-    return SimpleNamespace(rank=rank, paper=paper, files=files, session=session, sftp=sftp,
-                           terminal=terminal, stdout=stdout)
+    remote.rank = rank
+    return remote
 
 
 def test_duplicate_versions_are_ambiguous_before_dispatch(remote):
