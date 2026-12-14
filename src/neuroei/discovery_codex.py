@@ -54,8 +54,8 @@ def _scope(source, paper, sources):
         return bool(known_dois([paper.doi or ''], journal))
     venue = getattr(sources, 'custom_venues', {}).get(source)
     if venue:
-        return any(source_label(name.removeprefix('crossref:')) == source_label(venue['name'])
-                   for name in paper.sources if name.startswith('crossref:'))
+        return any(source_label(name.partition(':')[2]) == source_label(venue['name'])
+                   for name in paper.sources if name.startswith(('crossref:', 'openalex:')))
     # Conference edition and WeChat publisher identity require their own evidence.
     return False
 

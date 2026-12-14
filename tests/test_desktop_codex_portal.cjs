@@ -441,7 +441,7 @@ async function checkScopedSourceSettings(page) {
             assert.equal(body.identifier,'');
             assert.equal(body.name,'BIORXIV');
             data.sources.push({id:'added-preprint',kind:body.kind,name:'bioRxiv',enabled:true,inherited:false,
-                verification:{title:'预印本样本',venue:'bioRxiv',url:'https://doi.org/10.1101/example'}});
+                verification:{provider:'OpenAlex',title:'预印本样本',venue:'bioRxiv',url:'https://doi.org/10.1101/example'}});
         } else if (body.kind) {
             assert.equal(body.kind,'wechat');
             assert.equal(body.identifier,'https://mp.weixin.qq.com/s/browsefixture');
@@ -476,6 +476,7 @@ async function checkScopedSourceSettings(page) {
         await form.getByLabel('名称',{exact:true}).fill('BIORXIV');
         await form.getByRole('button',{name:'验证并添加'}).click();
         await dialog.getByRole('link',{name:'预印本样本'}).waitFor();
+        await dialog.getByText(/已核对样本文献信息 · OpenAlex · bioRxiv/).waitFor();
         assert.equal(await dialog.getByRole('checkbox',{name:'bioRxiv',exact:true}).isChecked(),true);
         await form.getByLabel('类型').selectOption('wechat');
         await form.getByLabel('名称',{exact:true}).fill('验收公众号');

@@ -251,9 +251,9 @@ class Sources:
     def close(self):
         self.http.close()
 
-    def get(self, url, **kwargs):
+    def get(self, url, *, attempts=_RETRY_ATTEMPTS, **kwargs):
         last_status = None
-        for attempt in range(_RETRY_ATTEMPTS):
+        for attempt in range(attempts):
             if getattr(self, 'source_stop_requested', lambda: False)():
                 raise RuntimeError('Source collection stopped')
             try:
@@ -268,9 +268,9 @@ class Sources:
                     response.raise_for_status()
                     return response
             except httpx.TransportError:
-                if attempt == _RETRY_ATTEMPTS - 1:
+                if attempt == attempts - 1:
                     raise
-            if attempt < _RETRY_ATTEMPTS - 1:
+            if attempt < attempts - 1:
                 time.sleep(_retry_delay(attempt))
         raise PublicSourceUnavailable(last_status)
 

@@ -201,7 +201,7 @@ def cached_provider(monkeypatch, handler):
 def test_journal_catalog_replays_public_crossref_samples(tmp_path, monkeypatch):
     # Rows contain the input, registered title, ISSN and a DOI observed together. No article text.
     rows = json.loads((Path(__file__).parent / 'fixtures/crossref_journals.json').read_text(encoding='utf-8'))
-    assert {row[1] for row in rows} == set(preferences.JOURNALS)
+    assert {row[1] for row in rows} == set(preferences.JOURNALS) - {preferences.JMLR}
     records = {issn: {'type': 'journal-article', 'title': ['Sample'], 'author': [{'family': 'Example'}],
                       'ISSN': [issn], 'container-title': [title], 'DOI': doi} for _, title, issn, doi in rows}
 
@@ -248,6 +248,10 @@ def test_new_journal_resolves_once_and_rejects_ambiguous_names(tmp_path, monkeyp
 
 def test_catalogue_entry_without_works_cannot_pass_verification(tmp_path, monkeypatch):
     def empty_journal(req):
+        if req.url.host == 'www.ebi.ac.uk':
+            return httpx.Response(200, json={'hitCount': 0, 'resultList': {'result': []}})
+        if req.url.host == 'api.openalex.org':
+            return httpx.Response(200, json={'meta': {'count': 0}, 'results': []})
         result = {'items': [], 'total-results': 0}
         if req.url.path == '/journals':
             result = {'items': [{'title': 'Empty Journal', 'ISSN': ['1234-5679']}]}
@@ -352,6 +356,10 @@ def test_add_requires_a_live_sample_and_existing_sources_can_be_rechecked(tmp_pa
     matches = False
 
     def crossref(req):
+        if req.url.host == 'www.ebi.ac.uk':
+            return httpx.Response(200, json={'hitCount': 0, 'resultList': {'result': []}})
+        if req.url.host == 'api.openalex.org':
+            return httpx.Response(200, json={'meta': {'count': 0}, 'results': []})
         assert req.url.host == 'api.crossref.org' and 'query.bibliographic' not in req.url.params
         items = [public] if matches else [{**public, 'ISSN': ['1111-1111']}]
         return httpx.Response(200, json={'message': {'items': items, 'total-results': len(items)}})

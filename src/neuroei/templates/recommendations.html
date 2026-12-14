@@ -752,7 +752,9 @@ function sourceRunDetails(s) {
         {timeZone:'Asia/Shanghai',dateStyle:'short',timeStyle:'short',hour12:false}).format(time)+' 北京时间';
     const since = s.since === '1900-01-01' ? '不限起始日期' : (s.since || '不限起始日期');
     const error = sourceIssue(s);
-    const dateCaveat = s.source === 'crossref' ? '<br>登记可能滞后。每日推荐需要可核实的发表时间。' : '';
+    const jmlr = (s.search_lanes||[]).some(row=>row.provider==='JMLR');
+    const dateCaveat = jmlr ? '<br>官网订阅仅提供年份，无法按日确认新发表的论文。' :
+        s.source === 'crossref' ? '<br>登记可能滞后。每日推荐需要可核实的发表时间。' : '';
     return `<strong>${escape(query||'检索词未记录')}</strong><br>${escape(timestamp)} · ${escape(since)} 至 ${escape(s.until||'不限结束日期')}
         · ${escape(s.count??'未知')} 条${error?`<br>${escape(error)}`:''}${s.truncated?'<br>本次按检索上限取样。':''}${dateCaveat}${s.warning?'<br>该记录还有待核验项。':''}`;
 }
@@ -770,7 +772,10 @@ function sourceRunListHTML(runs) {
         groups.get(key).records.push(run);
     }
     return [...groups.values()].map(({lane,records}) => {
-        const run = records[0], name = run.source_label || sourceName(run.source);
+        const run = records[0];
+        const indexes = [...new Set(records.flatMap(row=>(row.search_lanes||[]).map(item=>item.provider).filter(Boolean)))];
+        const name = (run.source_label || sourceName(run.source)) + (indexes.length && run.source!=='crossref' ? ' · '+indexes.join(' → ') :
+            run.source==='crossref' && indexes.includes('OpenAlex') ? ' → OpenAlex' : '');
         if (lane) {
             const limit = (lane.truncated ? ' · 按上限取样' : '') + (records.some(row => row.error) ? ' · 读取有缺口' : '');
             const description = records.length > 1 ? '本卷 '+records.length+' 组检索词共用详情读取额度。' : '';
@@ -1929,7 +1934,7 @@ function sourceGroup(source, type='') {
 }
 const literatureKinds = {journal:'期刊', preprint:'预印本', conference:'会议', wechat:'公众号'};
 function literatureSampleHTML(sample, kind) {
-    return sample ? `${kind==='wechat'?'已核对公众号样本':'已核对样本文献信息'}${sample.venue?' · '+escape(sample.venue):''} · <a href="${escape(safeURL(sample.url))}" target="_blank" rel="noreferrer">${escape(sample.title)}</a>`
+    return sample ? `${kind==='wechat'?'已核对公众号样本':'已核对样本文献信息'}${sample.provider?' · '+escape(sample.provider):''}${sample.venue?' · '+escape(sample.venue):''} · <a href="${escape(safeURL(sample.url))}" target="_blank" rel="noreferrer">${escape(sample.title)}</a>${sample.provider==='JMLR'?' · 官网仅标年份，无法按日筛选':''}`
         : '尚未验证';
 }
 function literatureSourceFormHTML(id) {

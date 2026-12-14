@@ -19,9 +19,10 @@ def _journal_issn(discovery, name):
     try:
         response = discovery.get('https://api.crossref.org/journals', params={'query': name, 'rows': 20})
         items = response.json()['message']['items']
-    except (httpx.HTTPError, RuntimeError, ValueError, KeyError, TypeError):
+        matches = [set(item['ISSN']) for item in items if isinstance(item, dict) and item.get('ISSN')
+                   and source_label(item.get('title') or '') == label]
+    except (httpx.HTTPError, RuntimeError, ValueError, KeyError, TypeError, AttributeError):
         return ''
-    matches = [set(item['ISSN']) for item in items if item.get('ISSN') and source_label(item.get('title') or '') == label]
     if not matches:
         return ''
     common = set.intersection(*matches)
@@ -67,13 +68,17 @@ def verify_source(source, *, wechat_key=None):
         lane = next(iter(discovery.custom_venues))
         result = discovery.collect(lane, '', '1900-01-01', date.today().isoformat())
     if paper := next((item for item in result.papers if item.title.strip() and any(item.authors)), None):
+        metadata = discovery.resolved_venue
         return {'checked_at': now(), 'title': paper.title[:300], 'url': paper.url,
-                **({'issn': source['identifier']} if source['kind'] == 'journal' else {}),
-                'venue': paper.sources[0].removeprefix('crossref:')}
+                'provider': discovery.lane_runs[-1]['provider'],
+                **({'issn': source['identifier'] or metadata.get('issn', '')} if source['kind'] == 'journal' else {}),
+                **({'openalex_id': metadata['openalex_id']} if metadata.get('openalex_id') else {}),
+                'venue': paper.sources[0].partition(':')[2]}
+    providers = '、'.join(run['provider'] for run in discovery.lane_runs)
     if result.error:
-        raise ValueError('Crossref 暂时无法完成验证，请稍后再试。')
+        raise ValueError(f'{providers} 暂时无法完成验证，请稍后再试。')
     if source['kind'] == 'journal' and source['identifier'] and not result.papers and not result.truncated:
-        raise ValueError(f"Crossref 没有返回匹配论文（ISSN {source['identifier']}）。请核对刊号，可能尚未收录论文。")
+        raise ValueError(f"{providers} 没有返回匹配论文（ISSN {source['identifier']}）。请核对刊号，可能尚未收录论文。")
     hint = {'journal': '期刊正式名称或 ISSN', 'preprint': '预印本平台名称',
             'conference': '会议正式名称或简称'}[source['kind']]
-    raise ValueError(f'Crossref 没有返回匹配论文，请核对{hint}。')
+    raise ValueError(f'{providers} 没有返回匹配论文，请核对{hint}。')

@@ -12,7 +12,7 @@ MAX_WECHAT_ARTICLE_LIMIT = 20
 MAX_VENUES = 12
 MAX_WECHAT = 5
 BUILTINS = {
-    'arxiv': 'arXiv', 'crossref': 'Crossref',
+    'arxiv': 'arXiv', 'crossref': 'Crossref / OpenAlex',
     'official-rss': 'RSS 机器人会议', 'pmlr': 'PMLR／ICML', 'neurips': 'NeurIPS',
     'journal:Nature': 'Nature', 'journal:Science Robotics': 'Science Robotics', 'journal:Cell': 'Cell',
     'pubmed': 'PubMed 期刊摘要补查', 'web-fallback': 'AI 联网补查',
@@ -82,15 +82,21 @@ def source_label(value):
     return ' '.join(normalize('NFKC', value).split()).casefold()
 
 
+JMLR = 'Journal of Machine Learning Research'
 JOURNALS = json.loads(Path(__file__).with_name('journal_catalog.json').read_text(encoding='utf-8'))
 JOURNAL_NAMES = {source_label(title): title for title in JOURNALS}
 JOURNAL_NAMES.update({name[4:]: title for name, title in JOURNAL_NAMES.items() if name.startswith('the ')})
-JOURNAL_NAMES.update({'pnas': 'Proceedings of the National Academy of Sciences',
+JOURNAL_NAMES.update({'jmlr': JMLR, 'pnas': 'Proceedings of the National Academy of Sciences',
                       'ieee t-ro': 'IEEE Transactions on Robotics',
                       'ieee ra-l': 'IEEE Robotics and Automation Letters',
                       'ieee tpami': 'IEEE Transactions on Pattern Analysis and Machine Intelligence',
                       'ijrr': 'The International Journal of Robotics Research'})
 PREPRINTS = {'biorxiv': 'bioRxiv', 'medrxiv': 'medRxiv'}
+
+
+def expected_journal(venue):
+    return (JOURNAL_NAMES.get(source_label(venue['name'])) or venue.get('registered_title')
+            or venue.get('verification', {}).get('venue'))
 
 
 def load(store, user_id, *, default_limit=DEFAULT_LIMIT):

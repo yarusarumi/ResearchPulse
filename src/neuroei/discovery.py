@@ -79,7 +79,8 @@ def candidate(group, fulltext_candidates=None, official_evidence=None):
                      title=first.title, authors=first.authors,
                      doi=doi, arxiv_id=arxiv,
                      venue=next((s.split(':', 1)[1] for p in ordered for s in p.sources
-                                 if s.startswith(('crossref:', 'official-rss:', 'pmlr:', 'neurips:', 'journal-detail:', 'pubmed-exact:'))), None),
+                                 if s.startswith(('crossref:', 'openalex:', 'europepmc:', 'jmlr:', 'official-rss:',
+                                                  'pmlr:', 'neurips:', 'journal-detail:', 'pubmed-exact:'))), None),
                      published_at=date_paper.published if date_paper else None,
                      date_basis=publication_basis(date_paper) if date_paper else None,
                      abstract=first.abstract or None,
@@ -307,7 +308,7 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
                   if type(sources) is DiscoverySources else {})
     for name in source_names:
         if journal_plan and journal_plan.get('pubmed_exact') and name in journal_plan['source_names']:
-            sources.journal_doi_leads = tuple(p.doi for p in raw if p.doi and any(s.startswith('crossref:') for s in p.sources))
+            sources.journal_doi_leads = tuple(p.doi for p in raw if p.doi and any(s.startswith(('crossref:', 'openalex:')) for s in p.sources))
         for query in (custom_queries if name in custom_venues else queries):
             if stopped() and (name, query) not in prefetched:
                 break

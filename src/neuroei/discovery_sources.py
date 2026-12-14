@@ -9,10 +9,19 @@ from urllib.parse import quote
 
 import httpx
 
-from .models import PaperRecord
-from .sources import PublicSourceUnavailable, Sources, normalize_doi, paper_title_text
+from . import discovery_alternatives as alternatives
+from .models import PaperRecord, SourceResult
+from .sources import (
+    PublicSourceUnavailable,
+    Sources,
+    _ensure_supported_query,
+    normalize_doi,
+    paper_title_text,
+)
 
 NS = {'a': 'http://www.w3.org/2005/Atom', 'o': 'http://a9.com/-/spec/opensearch/1.1/'}
+PROVIDER_ERRORS = (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, ET.ParseError)
+INDEX_HOSTS = {'api.crossref.org', 'api.openalex.org', 'www.ebi.ac.uk'}
 
 
 class DiscoverySources(Sources):
@@ -26,7 +35,8 @@ class DiscoverySources(Sources):
         self.concept_categories = tuple(concept_categories)
         self.rate_limited_until = {}
         self.request_log = []
-        self.policy = {'adapter': 'discovery-sources-v5-registered-venues', 'page_size': max_results, 'max_pages': max_pages,
+        self.jmlr_feed = None
+        self.policy = {'adapter': 'discovery-sources-v6-independent-indexes', 'page_size': max_results, 'max_pages': max_pages,
                        'concept_categories': self.concept_categories}
         self.configure_official_plan(official_plan)
         self.configure_journal_plan(journal_plan)
@@ -117,8 +127,8 @@ class DiscoverySources(Sources):
         self.journal_recovery = None
         if not hasattr(self, 'fulltext_candidates'):
             self.fulltext_candidates = {}
-        if source in self.custom_venues:
-            return self.collect_custom_venue(source, query, since, until)
+        if source in self.custom_venues or source == 'crossref':
+            return self.collect_metadata(source, query, since, until)
         if source.startswith('journal:'):
             from .discovery_journals import collect_journal
             return collect_journal(self, source, query, since, until)
@@ -126,7 +136,6 @@ class DiscoverySources(Sources):
             raise ValueError('Source not enabled by discovery policy')
         if source.startswith(('official-rss:', 'pmlr:', 'neurips:')):
             from .discovery_proceedings import collect_volume
-            from .models import SourceResult
             result = SourceResult(source=source, query=query, since=since, until=until, status='failed')
             try:
                 result.papers, result.truncated = collect_volume(self, source, query)
@@ -143,16 +152,69 @@ class DiscoverySources(Sources):
             result.status = 'partial' if result.papers else 'failed'
         return result
 
-    def collect_custom_venue(self, source, query, since, until):
-        from .literature_preferences import JOURNAL_NAMES, JOURNALS, source_label
-        from .models import SourceResult
+    def collect_metadata(self, source, query, since, until):
+        from .literature_preferences import JMLR, JOURNALS
 
-        venue = self.custom_venues[source]
+        venue = self.custom_venues.get(source)
+        self.resolved_venue = {}
+        if not venue or query.strip():
+            try:
+                _ensure_supported_query(query)
+            except ValueError as exc:
+                return SourceResult(source=source, query=query, since=since, until=until,
+                                    status='failed', error=type(exc).__name__)
+        providers = {'Crossref': None, 'OpenAlex': alternatives.openalex}
+        if venue and venue['kind'] == 'journal' and venue['identifier'] in JOURNALS[JMLR]:
+            providers = {'JMLR': alternatives.jmlr}
+        elif venue and (venue['kind'] == 'preprint' or (venue['kind'] == 'journal' and venue['identifier'])):
+            providers['Europe PMC'] = alternatives.europe_pmc
+        preferred = venue and venue.get('verification', {}).get('provider')
+        undated = None
+        for provider in sorted(providers, key=lambda name: name != preferred):
+            if getattr(self, 'source_stop_requested', lambda: False)():
+                raise RuntimeError('Source collection stopped')
+            self.source_errors = []
+            result = SourceResult(source=source, query=query, since=since, until=until, status='failed')
+            try:
+                if provider == 'Crossref' and not venue:
+                    result = super().collect(source, query, since, until)
+                elif provider == 'Crossref':
+                    self.collect_custom_venue(result, venue)
+                else:
+                    providers[provider](self, result, venue)
+                if venue or provider != 'Crossref':
+                    result.status = 'partial' if result.truncated else 'ok' if result.papers else 'empty'
+            except PROVIDER_ERRORS as exc:
+                self.source_errors.append(f'HTTP {exc.status_code}' if isinstance(exc, PublicSourceUnavailable)
+                                          else type(exc).__name__)
+            if self.source_errors:
+                result.error = ';'.join(self.source_errors)
+                result.status = 'partial' if result.papers else 'failed'
+            self.lane_runs.append({'provider': provider, 'status': result.status, 'count': len(result.papers),
+                                   'error': result.error, 'truncated': result.truncated})
+            if not query.strip():
+                if any(p.title and any(p.authors) for p in result.papers):
+                    return result
+            elif any(p.title and (since == '1900-01-01' or since <= p.published <= until) for p in result.papers):
+                return result
+            elif result.papers and not undated:
+                undated = result
+        result = undated or result
+        failures = [run['provider']+':'+run['error'] for run in self.lane_runs if run['status'] == 'failed']
+        if failures:
+            result.error = ';'.join(failures)
+            result.status = 'partial' if result.papers else 'failed'
+        return result
+
+    def collect_custom_venue(self, result, venue):
+        from .literature_preferences import JOURNAL_NAMES, JOURNALS, expected_journal, source_label
+
+        query, since, until = result.query, result.since, result.until
         kind = {'journal': 'journal-article', 'conference': 'proceedings-article',
                 'preprint': 'posted-content'}[venue['kind']]
         name = source_label(venue['name'])
         registered = JOURNAL_NAMES.get(name)
-        expected_title = registered or venue.get('registered_title') or venue.get('verification', {}).get('venue')
+        expected_title = expected_journal(venue)
         identifier = venue['identifier']
         params = {'rows': self.max_results, 'filter': f'from-pub-date:{since},until-pub-date:{until},type:{kind}'}
         if query.strip():
@@ -169,14 +231,13 @@ class DiscoverySources(Sources):
             params['filter'] += ',issn:' + identifier
         else:
             params['query.container-title'] = venue['name']
-        result = SourceResult(source=source, query=query, since=since, until=until, status='failed')
-        try:
-            response = self.get('https://api.crossref.org/works', params=params)
-            if len(response.content) > 5_000_000:
-                raise ValueError('Metadata size limit')
-            message = response.json()['message']
-            result.truncated = int(message['total-results']) > len(message['items'])
-            for item in message['items']:
+        response = self.get('https://api.crossref.org/works', params=params)
+        if len(response.content) > 5_000_000:
+            raise ValueError('Metadata size limit')
+        message = response.json()['message']
+        result.truncated = int(message['total-results']) > len(message['items'])
+        for item in message['items']:
+            try:
                 if item.get('type') != kind:
                     continue
                 containers = [source_label(title) for title in item.get('container-title', [])]
@@ -194,21 +255,11 @@ class DiscoverySources(Sources):
                                   for label in labels)
                     matched |= bool(identifier and source_label(event.get('acronym') or '') == source_label(identifier))
                 if matched:
-                    try:
-                        paper = self.crossref_item(item)
-                        paper.sources.append(source)
-                        result.papers.append(paper)
-                    except (ValueError, KeyError, TypeError, AttributeError) as exc:
-                        self.source_errors.append(type(exc).__name__)
-            result.status = ('partial' if result.truncated or self.source_errors else
-                             'ok' if result.papers else 'empty')
-            result.error = ';'.join(self.source_errors) or None
-        except (httpx.HTTPError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-            result.error = (f'HTTP {exc.status_code}' if isinstance(exc, PublicSourceUnavailable)
-                            else type(exc).__name__)
-            if result.papers:
-                result.status = 'partial'
-        return result
+                    paper = self.crossref_item(item)
+                    paper.sources.append(result.source)
+                    result.papers.append(paper)
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                self.source_errors.append(type(exc).__name__)
 
     def prefetch_independent(self, names, queries, since, until, should_stop):
         """Overlap independent providers while keeping each provider's pacing and audit."""
@@ -246,10 +297,16 @@ class DiscoverySources(Sources):
         if hasattr(self, 'request_log'):
             self.request_log.append({'endpoint': url, 'params': kwargs.get('params', {})})
         try:
+            if host in INDEX_HOSTS:
+                # Switch indexes promptly instead of exhausting all retries on a dead host.
+                kwargs['attempts'] = 1
+                kwargs.setdefault('timeout', min(self.http.timeout.read or 10, 10))
             return super().get(url, **kwargs)
-        except PublicSourceUnavailable as exc:
-            if exc.status_code == 429:
+        except (PublicSourceUnavailable, httpx.TransportError) as exc:
+            if isinstance(exc, PublicSourceUnavailable) and exc.status_code == 429:
                 self.rate_limited_until[host] = time.monotonic()+300
+            elif host in INDEX_HOSTS:
+                self.rate_limited_until[host] = time.monotonic()+30
             raise
 
     def _arxiv_papers(self, expression, since, until, *, start_offset=0, sort_by=None, sort_order='descending'):
@@ -343,8 +400,14 @@ class DiscoverySources(Sources):
         doi = normalize_doi(value)
         if not doi or not re.fullmatch(r'10\.\d{4,9}/\S+', doi):
             raise ValueError('Invalid DOI')
-        data = self.get('https://api.crossref.org/works/'+quote(doi, safe='')).json()['message']
-        return [self.crossref_item(data)]
+        try:
+            data = self.get('https://api.crossref.org/works/'+quote(doi, safe='')).json()['message']
+            paper = self.crossref_item(data)
+            if paper.doi == doi and paper.title:
+                return [paper]
+        except PROVIDER_ERRORS:
+            pass
+        return alternatives.resolve_doi(self, doi)
 
     @staticmethod
     def crossref_item(item):
@@ -363,7 +426,7 @@ class DiscoverySources(Sources):
         return PaperRecord(paper_id='doi:'+doi, version='metadata',
                            title=clean(paper_title_text(' '.join(item.get('title', [])))),
                            abstract=clean(item.get('abstract', '')),
-                           authors=[clean(' '.join(filter(None, [a.get('given'), a.get('family')])))
+                           authors=[clean(a.get('name') or ' '.join(filter(None, [a.get('given'), a.get('family')])))
                                     for a in item.get('author', [])],
                            doi=doi, published=min(dates) if dates else '',
                            sources=['crossref:'+venue], is_preprint=preprint,
@@ -391,6 +454,10 @@ class DiscoverySources(Sources):
 def publication_basis(paper):
     if 'arxiv' in paper.sources:
         return 'arxiv_first_submission'
+    if any(s.startswith('openalex:') for s in paper.sources):
+        return 'openalex_publication_date_day_precision'
+    if any(s.startswith('europepmc:') for s in paper.sources):
+        return 'europepmc_first_publication_date'
     if any(s.startswith('crossref:') for s in paper.sources):
         if paper.is_preprint:
             return 'preprint_posted_date_day_precision'
