@@ -26,7 +26,7 @@ class DiscoverySources(Sources):
         self.concept_categories = tuple(concept_categories)
         self.rate_limited_until = {}
         self.request_log = []
-        self.policy = {'adapter': 'discovery-sources-v4-concept-phrases', 'page_size': max_results, 'max_pages': max_pages,
+        self.policy = {'adapter': 'discovery-sources-v5-registered-venues', 'page_size': max_results, 'max_pages': max_pages,
                        'concept_categories': self.concept_categories}
         self.configure_official_plan(official_plan)
         self.configure_journal_plan(journal_plan)
@@ -34,7 +34,7 @@ class DiscoverySources(Sources):
 
     def configure_custom_venues(self, sources):
         self.custom_venues = {f'custom-{row["kind"]}:{row["id"]}': dict(row) for row in sources
-                              if row['kind'] in ('journal', 'conference')}
+                              if row['kind'] in ('journal', 'conference', 'preprint')}
         self.policy['custom_venues'] = list(self.custom_venues.values())
 
     def configure_journal_plan(self, plan):
@@ -144,16 +144,28 @@ class DiscoverySources(Sources):
         return result
 
     def collect_custom_venue(self, source, query, since, until):
-        from .literature_preferences import source_label
+        from .literature_preferences import JOURNAL_NAMES, JOURNALS, source_label
         from .models import SourceResult
 
         venue = self.custom_venues[source]
-        kind = 'journal-article' if venue['kind'] == 'journal' else 'proceedings-article'
+        kind = {'journal': 'journal-article', 'conference': 'proceedings-article',
+                'preprint': 'posted-content'}[venue['kind']]
+        name = source_label(venue['name'])
+        registered = JOURNAL_NAMES.get(name)
+        expected_title = registered or venue.get('registered_title') or venue.get('verification', {}).get('venue')
         identifier = venue['identifier']
         params = {'rows': self.max_results, 'filter': f'from-pub-date:{since},until-pub-date:{until},type:{kind}'}
         if query.strip():
             params['query.bibliographic'] = query.strip()
-        if kind == 'journal-article' and identifier:
+        elif kind != 'proceedings-article':
+            params.update(sort='published', order='desc')
+            if kind == 'journal-article':
+                params['select'] = 'DOI,title,ISSN,container-title,author,published,type'
+        if kind == 'posted-content':
+            # Both servers share the old and new DOI prefixes. Check the depositing server below.
+            params['filter'] += ',prefix:10.1101,prefix:10.64898'
+        elif kind == 'journal-article' and (identifier or registered):
+            identifier = identifier or JOURNALS[registered][0]
             params['filter'] += ',issn:' + identifier
         else:
             params['query.container-title'] = venue['name']
@@ -164,14 +176,18 @@ class DiscoverySources(Sources):
                 raise ValueError('Metadata size limit')
             message = response.json()['message']
             result.truncated = int(message['total-results']) > len(message['items'])
-            name = source_label(venue['name'])
             for item in message['items']:
                 if item.get('type') != kind:
                     continue
                 containers = [source_label(title) for title in item.get('container-title', [])]
                 event = item.get('event') or {}
-                if kind == 'journal-article':
+                if kind == 'posted-content':
+                    matched = item.get('subtype') == 'preprint' and any(
+                        source_label(org.get('name') or '') == name for org in item.get('institution') or [])
+                elif kind == 'journal-article':
                     matched = identifier in [issn.upper() for issn in item.get('ISSN', [])] if identifier else name in containers
+                    if expected_title and containers:
+                        matched = matched and source_label(expected_title) in containers
                 else:
                     labels = [*containers, source_label(event.get('name') or ''), source_label(event.get('acronym') or '')]
                     matched = any(label == name or re.search(r'(?<!\w)' + re.escape(name) + r'(?!\w)', label)
@@ -334,8 +350,12 @@ class DiscoverySources(Sources):
     def crossref_item(item):
         from .journals import clean
         from .models import PaperRecord
+        preprint = item.get('type') == 'posted-content' and item.get('subtype') == 'preprint'
+        venue = ' '.join(item.get('container-title', []))
+        if preprint:
+            venue = next((org['name'] for org in item.get('institution') or [] if org.get('name')), venue)
         dates = []
-        for field in ('published', 'published-online', 'published-print'):
+        for field in (('posted', 'published') if preprint else ('published', 'published-online', 'published-print')):
             for parts in item.get(field, {}).get('date-parts', []):
                 if len(parts) == 3:
                     dates.append(datetime(*parts).date().isoformat())
@@ -346,7 +366,7 @@ class DiscoverySources(Sources):
                            authors=[clean(' '.join(filter(None, [a.get('given'), a.get('family')])))
                                     for a in item.get('author', [])],
                            doi=doi, published=min(dates) if dates else '',
-                           sources=['crossref:'+(' '.join(item.get('container-title', [])))],
+                           sources=['crossref:'+venue], is_preprint=preprint,
                            url='https://doi.org/'+doi)
 
     def crossref(self, query, since, until):
@@ -372,6 +392,8 @@ def publication_basis(paper):
     if 'arxiv' in paper.sources:
         return 'arxiv_first_submission'
     if any(s.startswith('crossref:') for s in paper.sources):
+        if paper.is_preprint:
+            return 'preprint_posted_date_day_precision'
         return 'earliest_publisher_publication_date_day_precision'
     if any(s.startswith(('official-rss:', 'pmlr:', 'neurips:')) for s in paper.sources):
         return 'official_citation_publication_date_day_precision'

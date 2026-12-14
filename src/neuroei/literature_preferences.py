@@ -2,6 +2,7 @@
 import json
 import re
 from hashlib import blake2s
+from pathlib import Path
 from unicodedata import normalize
 
 DEFAULT_LIMIT = 5
@@ -81,6 +82,17 @@ def source_label(value):
     return ' '.join(normalize('NFKC', value).split()).casefold()
 
 
+JOURNALS = json.loads(Path(__file__).with_name('journal_catalog.json').read_text(encoding='utf-8'))
+JOURNAL_NAMES = {source_label(title): title for title in JOURNALS}
+JOURNAL_NAMES.update({name[4:]: title for name, title in JOURNAL_NAMES.items() if name.startswith('the ')})
+JOURNAL_NAMES.update({'pnas': 'Proceedings of the National Academy of Sciences',
+                      'ieee t-ro': 'IEEE Transactions on Robotics',
+                      'ieee ra-l': 'IEEE Robotics and Automation Letters',
+                      'ieee tpami': 'IEEE Transactions on Pattern Analysis and Machine Intelligence',
+                      'ijrr': 'The International Journal of Robotics Research'})
+PREPRINTS = {'biorxiv': 'bioRxiv', 'medrxiv': 'medRxiv'}
+
+
 def load(store, user_id, *, default_limit=DEFAULT_LIMIT):
     try:
         return {'wechat_article_limit': DEFAULT_WECHAT_ARTICLE_LIMIT, **store.get('literature_preferences', user_id)}
@@ -100,17 +112,28 @@ def update(store, user_id, payload, *, verify=None, scope=None, default_wechat=F
         from .wechat_discovery import canonical_wechat_article
 
         kind, name, identifier = payload['kind'], payload['name'], payload.get('identifier', '')
-        if (kind not in ('journal', 'conference', 'wechat') or not isinstance(name, str)
+        if (kind not in ('journal', 'preprint', 'conference', 'wechat') or not isinstance(name, str)
                 or not isinstance(identifier, str) or not 1 <= len(name.strip()) <= 180
                 or any(ord(char) < 32 for char in name) or len(identifier) > 600
                 or (kind == 'wechat' and '"' in name)):
             raise ValueError('请填写有效的来源名称。')
         name, identifier = name.strip(), identifier.strip()
+        label = source_label(name)
+        if kind == 'preprint' or (kind == 'journal' and label in PREPRINTS):
+            if label not in PREPRINTS or identifier:
+                raise ValueError('预印本支持 bioRxiv 或 medRxiv，无需填写 ISSN。')
+            kind, name = 'preprint', PREPRINTS[label]
         if kind == 'journal' and identifier:
             compact = identifier.replace('-', '').upper()
             if not re.fullmatch(r'[0-9]{7}[0-9X]', compact):
                 raise ValueError('请填写 8 位 ISSN，例如 1234-5679。')
             identifier = compact[:4] + '-' + compact[4:]
+        if kind == 'journal' and label in JOURNAL_NAMES:
+            name = JOURNAL_NAMES[label]
+            issns = JOURNALS[name]
+            if identifier and identifier not in issns:
+                raise ValueError(f'{name} 与所填 ISSN 不符，请核对或留空。')
+            identifier = identifier or issns[0]
         if kind == 'conference' and identifier and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9 .&+/-]{0,29}', identifier):
             raise ValueError('请填写会议简称，例如 ICRA。')
         if kind == 'wechat' and identifier:
@@ -141,6 +164,8 @@ def update(store, user_id, payload, *, verify=None, scope=None, default_wechat=F
 
     if verify and (addition or recheck):
         source = {**source, 'verification': verify(source)}
+        if source['kind'] == 'journal' and not source['identifier']:
+            source['identifier'] = source['verification'].get('issn', '')
 
     with store.transaction() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -151,18 +176,19 @@ def update(store, user_id, payload, *, verify=None, scope=None, default_wechat=F
         preferences = read()
         rows = preferences['sources']
         if addition:
-            if any(row['id'] == key for row in rows):
+            if any(row['id'] == key or (kind == 'journal' and row['kind'] == kind and source['identifier']
+                                       and row['identifier'] == source['identifier']) for row in rows):
                 raise ValueError('该来源已添加。')
             size = sum((row['kind'] == 'wechat') == (kind == 'wechat') for row in rows)
             if size >= (MAX_WECHAT if kind == 'wechat' else MAX_VENUES):
-                raise ValueError(f'最多添加 {MAX_VENUES} 个期刊或会议和 {MAX_WECHAT} 个公众号。')
+                raise ValueError(f'最多添加 {MAX_VENUES} 个学术来源和 {MAX_WECHAT} 个公众号。')
             rows.append(source)
             if scope:
                 preferences['overrides'].pop(source['id'], None)
         elif recheck:
             if not any(row['id'] == source['id'] for row in rows):
                 raise ValueError('该来源已移除。')
-            preferences['sources'] = [{**row, 'verification': source['verification']} if row['id'] == source['id'] else row
+            preferences['sources'] = [source if row['id'] == source['id'] else row
                                       for row in rows]
         elif toggle:
             sid = payload['source_id']

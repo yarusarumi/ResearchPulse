@@ -647,7 +647,7 @@ const statuses={processing:'正在处理',skipped:'已跳过',partial:'部分完
 const modes={progress:'今日推荐',direction_bootstrap:'方向首次推荐',direction_daily:'最新进展'};
 const token='__TOKEN__';
 let events=[],me={},capabilities=[],wechatAccounts=[],wechatSearchEnabled=false,directionSettings=[],deliveries=[],jobs=[],worker={},researchProjects=[],selectedProject=null,feishuFoldersEnabled=false,feishuConnection={},historyScope='',historyEvent='',sourceEvent='',historyVisible=6,page='today';
-let literaturePreferences=null, customWechatEnabled=false;
+let literaturePreferences=null, customWechatEnabled=false, journalNames=[];
 const feishuReadRequests = new Set(['/api/research-feishu-folder','/api/research-journal-preview','/api/research-project-feishu']);
 const mediaImportRequests = new Set(['/api/media-browser-import','/api/media-collect-article','/api/media-collect']);
 async function api(url, options={}) {
@@ -1922,19 +1922,21 @@ function renderDirections(out) {
 }
 function sourceGroup(source, type='') {
     if (/^wechat:|公众号/.test(source)) return '公众号';
+    if (/^custom-preprint:/.test(source)) return '预印本';
     if (/^(journal:|custom-journal:|pubmed)|期刊/.test(source) || /期刊/.test(type)) return '期刊';
     if (/^(official-rss:|pmlr:|neurips:|custom-conference:)|会议/.test(source) || /会议|官方论文集/.test(type)) return '会议';
     return '其他来源';
 }
-const literatureKinds = {journal:'期刊', conference:'会议', wechat:'公众号'};
+const literatureKinds = {journal:'期刊', preprint:'预印本', conference:'会议', wechat:'公众号'};
 function literatureSampleHTML(sample, kind) {
     return sample ? `${kind==='wechat'?'已核对公众号样本':'已核对样本文献信息'}${sample.venue?' · '+escape(sample.venue):''} · <a href="${escape(safeURL(sample.url))}" target="_blank" rel="noreferrer">${escape(sample.title)}</a>`
         : '尚未验证';
 }
 function literatureSourceFormHTML(id) {
     return `<form id="${id}" class="literature-sources-form">
-        <label>类型 <select name="kind"><option value="journal">期刊</option><option value="conference">会议</option><option value="wechat">公众号</option></select></label>
-        <label>名称 <input name="name" maxlength="180" required></label>
+        <label>类型 <select name="kind"><option value="journal">期刊</option><option value="preprint">预印本</option><option value="conference">会议</option><option value="wechat">公众号</option></select></label>
+        <label>名称 <input name="name" maxlength="180" required list="${id}-names" placeholder="例如 Science"></label>
+        <datalist id="${id}-names"></datalist>
         <label><span data-literature-identifier>ISSN（选填）</span><input name="identifier" maxlength="600" placeholder="例如 1234-5679"></label>
         <button type="submit">验证并添加</button>
     </form>`;
@@ -1942,13 +1944,19 @@ function literatureSourceFormHTML(id) {
 function bindLiteratureSourceFields(form) {
     const fields = form.elements;
     fields.kind.onchange = () => {
-        const labels = {journal:['ISSN（选填）','例如 1234-5679'],
+        const kind = fields.kind.value;
+        const names = kind==='journal' ? journalNames : kind==='preprint' ? ['bioRxiv','medRxiv'] : [];
+        form.querySelector('datalist').replaceChildren(...names.map(name=>new Option(name,name)));
+        fields.name.placeholder = {journal:'例如 Science', preprint:'bioRxiv 或 medRxiv'}[kind] || '';
+        fields.identifier.closest('label').hidden = kind==='preprint';
+        const labels = {journal:['ISSN（选填）','自动匹配，可留空'], preprint:['',''],
             conference:['会议简称（选填）','例如 ICRA'], wechat:['公开文章链接（选填）','https://mp.weixin.qq.com/s/…']};
-        const [label, placeholder] = labels[fields.kind.value];
+        const [label, placeholder] = labels[kind];
         form.querySelector('[data-literature-identifier]').textContent = label;
         fields.identifier.value = '';
         fields.identifier.placeholder = placeholder;
     };
+    fields.kind.onchange();
     return fields;
 }
 function literatureSettingsHTML() {
@@ -2136,7 +2144,7 @@ async function openScopedLiterature(scopeType, scopeId) {
 $('scoped-literature-close').onclick = () => $('scoped-literature-dialog').close();
 $('scoped-literature-dialog').addEventListener('close', () => { scopedLiterature = null; });
 function renderSources(out) {
-    const groupNames = ['期刊','会议','公众号','其他来源'];
+    const groupNames = ['期刊','预印本','会议','公众号','其他来源'];
     const attempts = events.filter(event => event.discovery);
     const options = attempts.map(event => `<option value="${escape(event.event_id)}">${escape(event.date+' · '+modes[event.mode]+' · '+scopeLabel(event))}</option>`).join('');
     const directory = groupNames.map(name => {
@@ -3598,6 +3606,7 @@ async function load({poll=false, checkWorker=false} = {}) {
         capabilities = sources.sources;
         wechatAccounts = sources.wechat_accounts || [];
         literaturePreferences = sources.literature_preferences ?? null;
+        journalNames = sources.journal_names ?? [];
         customWechatEnabled = sources.custom_wechat_enabled === true;
         wechatSearchEnabled = sources.wechat_direction_search_enabled === true;
         directionSettings = directions.directions;

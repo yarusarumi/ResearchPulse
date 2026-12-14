@@ -221,7 +221,7 @@ def collect_journal(adapter, source, query, since, until):
     name = source.removeprefix('journal:')
     plan = getattr(adapter, 'journal_plan', None)
     result = SourceResult(source=source, query=query, since=since, until=until, status='failed')
-    if not plan or name not in JOURNALS or query not in plan['queries']:
+    if not plan or name not in plan['feeds'] or query not in plan['queries']:
         result.error = 'JournalPlanNotConfigured'
         return result
     cached = adapter._journal_cache.get(name)

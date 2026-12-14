@@ -437,6 +437,11 @@ async function checkScopedSourceSettings(page) {
         const data=configured[body.scope_type];
         if (body.source_id) {
             [...data.builtins,...data.sources].find(row=>row.id===body.source_id).enabled=body.enabled;
+        } else if (body.kind==='preprint') {
+            assert.equal(body.identifier,'');
+            assert.equal(body.name,'BIORXIV');
+            data.sources.push({id:'added-preprint',kind:body.kind,name:'bioRxiv',enabled:true,inherited:false,
+                verification:{title:'预印本样本',venue:'bioRxiv',url:'https://doi.org/10.1101/example'}});
         } else if (body.kind) {
             assert.equal(body.kind,'wechat');
             assert.equal(body.identifier,'https://mp.weixin.qq.com/s/browsefixture');
@@ -464,6 +469,14 @@ async function checkScopedSourceSettings(page) {
         await dialog.getByRole('checkbox',{name:'共享期刊',exact:true}).uncheck();
         await dialog.getByText('已保存来源选择。',{exact:true}).waitFor();
         const form=dialog.locator('#scoped-literature-source-form');
+        const issn=form.getByLabel('ISSN（选填）');
+        await issn.fill('0036-8075');
+        await form.getByLabel('类型').selectOption('preprint');
+        assert.equal(await issn.isVisible(),false);
+        await form.getByLabel('名称',{exact:true}).fill('BIORXIV');
+        await form.getByRole('button',{name:'验证并添加'}).click();
+        await dialog.getByRole('link',{name:'预印本样本'}).waitFor();
+        assert.equal(await dialog.getByRole('checkbox',{name:'bioRxiv',exact:true}).isChecked(),true);
         await form.getByLabel('类型').selectOption('wechat');
         await form.getByLabel('名称',{exact:true}).fill('验收公众号');
         await form.getByLabel('公开文章链接（选填）').fill('https://mp.weixin.qq.com/s/browsefixture');

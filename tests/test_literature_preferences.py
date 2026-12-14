@@ -1,10 +1,15 @@
+import json
 from contextlib import closing
+from pathlib import Path
 
 import httpx
 import pytest
+from recommendation_samples import empty, request
 
-from neuroei import accounts, literature_preferences as preferences
-from neuroei.contracts import DiscoveryResult as EventDiscoveryResult, RecommendationRequest
+from neuroei import accounts
+from neuroei import literature_preferences as preferences
+from neuroei.contracts import DiscoveryResult as EventDiscoveryResult
+from neuroei.contracts import RecommendationRequest
 from neuroei.discovery import discover, select_recommendations
 from neuroei.discovery_sources import DiscoverySources
 from neuroei.literature_source_verification import verify_source
@@ -14,14 +19,12 @@ from neuroei.recommendation_worker import execution
 from neuroei.research_workspace import create_project
 from neuroei.store import Store
 from neuroei.wechat_discovery import discover_wechat_accounts
-from recommendation_samples import empty, request
 
 
 @pytest.mark.parametrize('invalid', [0, 21, True, '7'])
 def test_invalid_recommendation_limit(tmp_path, invalid):
-    with closing(Store(tmp_path)) as store:
-        with pytest.raises(ValueError, match='1–20'):
-            preferences.update(store, 'owner', {'max_recommendations': invalid})
+    with closing(Store(tmp_path)) as store, pytest.raises(ValueError, match='1–20'):
+        preferences.update(store, 'owner', {'max_recommendations': invalid})
 
 
 def test_scoped_sources_apply_only_to_their_own_frozen_jobs(tmp_path, monkeypatch):
@@ -187,6 +190,114 @@ def test_custom_crossref_sources_verify_registered_metadata(tmp_path):
         sources.close()
 
 
+def cached_provider(monkeypatch, handler):
+    def provider(**options):
+        return DiscoverySources(transport=httpx.MockTransport(handler), **options)
+
+    monkeypatch.setattr('neuroei.literature_source_verification.DiscoverySources', provider)
+    return provider
+
+
+def test_journal_catalog_replays_public_crossref_samples(tmp_path, monkeypatch):
+    # Rows contain the input, registered title, ISSN and a DOI observed together. No article text.
+    rows = json.loads((Path(__file__).parent / 'fixtures/crossref_journals.json').read_text(encoding='utf-8'))
+    assert {row[1] for row in rows} == set(preferences.JOURNALS)
+    records = {issn: {'type': 'journal-article', 'title': ['Sample'], 'author': [{'family': 'Example'}],
+                      'ISSN': [issn], 'container-title': [title], 'DOI': doi} for _, title, issn, doi in rows}
+
+    def replay(req):
+        assert req.url.path == '/works'
+        issn = req.url.params['filter'].split('issn:')[-1]
+        return httpx.Response(200, json={'message': {'total-results': 1, 'items': [records[issn]]}})
+
+    cached_provider(monkeypatch, replay)
+    with closing(Store(tmp_path)) as store:
+        for name, registered, issn, doi in rows:
+            row, = preferences.update(store, name, {'kind': 'journal', 'name': name.upper()},
+                                      verify=verify_source)['sources']
+            assert (row['name'], row['identifier']) == (registered, issn), name
+            assert row['verification']['url'] == 'https://doi.org/' + doi.lower(), name
+
+
+def test_new_journal_resolves_once_and_rejects_ambiguous_names(tmp_path, monkeypatch):
+    matches = [{'title': 'Other Journal', 'ISSN': ['4321-0000']},
+               {'title': 'New Journal', 'ISSN': ['1234-5679']}]
+    calls = []
+
+    def replay(req):
+        calls.append(req.url.path)
+        if req.url.path == '/journals':
+            assert req.url.params['query'] == 'New Journal'
+            return httpx.Response(200, json={'message': {'items': matches}})
+        assert 'issn:1234-5679' in req.url.params['filter']
+        record = {'type': 'journal-article', 'title': ['Sample'], 'author': [{'family': 'Example'}],
+                  'ISSN': ['1234-5679'], 'container-title': ['New Journal'], 'DOI': '10.1234/example'}
+        return httpx.Response(200, json={'message': {'total-results': 1, 'items': [record]}})
+
+    cached_provider(monkeypatch, replay)
+    payload = {'kind': 'journal', 'name': 'New Journal'}
+    with closing(Store(tmp_path)) as store:
+        row, = preferences.update(store, 'owner', payload, verify=verify_source)['sources']
+        preferences.update(store, 'owner', {'verify_source_id': row['id']}, verify=verify_source)
+        assert calls == ['/journals', '/works', '/works']
+        matches.append({'title': 'New Journal', 'ISSN': ['9999-9999']})
+        with pytest.raises(ValueError, match='同名期刊'):
+            preferences.update(store, 'other', payload, verify=verify_source)
+        assert preferences.load(store, 'other')['sources'] == []
+
+
+def test_catalogue_entry_without_works_cannot_pass_verification(tmp_path, monkeypatch):
+    def empty_journal(req):
+        result = {'items': [], 'total-results': 0}
+        if req.url.path == '/journals':
+            result = {'items': [{'title': 'Empty Journal', 'ISSN': ['1234-5679']}]}
+        return httpx.Response(200, json={'message': result})
+
+    cached_provider(monkeypatch, empty_journal)
+    with closing(Store(tmp_path)) as store:
+        with pytest.raises(ValueError, match='尚未收录论文'):
+            preferences.update(store, 'owner', {'kind': 'journal', 'name': 'Empty Journal'}, verify=verify_source)
+        assert not preferences.load(store, 'owner')['sources']
+
+
+def test_science_and_biorxiv_verify_and_search_the_same_source(tmp_path, monkeypatch):
+    def crossref(req):
+        params = req.url.params
+        kind = params['filter']
+        if 'query.bibliographic' in params:
+            assert params['query.bibliographic'] == 'motor control'
+        if 'type:journal-article' in kind:
+            assert 'issn:0036-8075' in kind
+            records = [{'type': 'journal-article', 'container-title': [title], 'ISSN': [issn],
+                        'DOI': '10.1126/' + slug} for title, issn, slug in [
+                            ('Science Advances', '2375-2548', 'sciadv.other'), ('Science', '0036-8075', 'science.test')]]
+        else:
+            assert 'type:posted-content' in kind and 'prefix:10.1101' in kind and 'prefix:10.64898' in kind
+            records = [{'type': 'posted-content', 'subtype': 'preprint', 'institution': [{'name': server}],
+                        'DOI': doi} for server, doi in [
+                            ('medRxiv', '10.64898/other'), ('bioRxiv', '10.64898/test'), ('bioRxiv', '10.1101/old')]]
+        items = [{**row, 'title': ['Motor control'], 'author': [{'family': 'Example'}],
+                  'published': {'date-parts': [[2026, 10, 30]]}} for row in records]
+        return httpx.Response(200, json={'message': {'items': items, 'total-results': len(items)}})
+
+    provider = cached_provider(monkeypatch, crossref)
+    with closing(Store(tmp_path)) as store, closing(provider()) as sources:
+        for name in ('SCIENCE', 'BIORXIV'):
+            preferences.update(store, 'owner', {'kind': 'journal', 'name': name}, verify=verify_source)
+        rows = preferences.load(store, 'owner')['sources']
+        assert [(r['kind'], r['verification']['venue']) for r in rows] == [
+            ('journal', 'Science'), ('preprint', 'bioRxiv')]
+        with pytest.raises(ValueError, match='已添加'):
+            preferences.update(store, 'owner', {'kind': 'preprint', 'name': 'bioRxiv'})
+        with pytest.raises(ValueError, match='ISSN'):
+            preferences.update(store, 'owner', {'kind': 'journal', 'name': 'Science', 'identifier': '2375-2548'})
+        sources.configure_custom_venues(rows)
+        papers = [p for lane in sources.custom_venues
+                  for p in sources.collect(lane, 'motor control', '2026-10-01', '2026-11-01').papers]
+        assert [(p.doi, p.is_preprint) for p in papers] == [
+            ('10.1126/science.test', False), ('10.64898/test', True), ('10.1101/old', True)]
+
+
 def test_custom_wechat_checks_publisher_and_passes_paper_leads(tmp_path):
     article = 'https://mp.weixin.qq.com/s/ExampleShare123'
     with closing(Store(tmp_path)) as store:
@@ -245,8 +356,7 @@ def test_add_requires_a_live_sample_and_existing_sources_can_be_rechecked(tmp_pa
         items = [public] if matches else [{**public, 'ISSN': ['1111-1111']}]
         return httpx.Response(200, json={'message': {'items': items, 'total-results': len(items)}})
 
-    monkeypatch.setattr('neuroei.literature_source_verification.DiscoverySources',
-                        lambda **options: DiscoverySources(transport=httpx.MockTransport(crossref), **options))
+    cached_provider(monkeypatch, crossref)
     payload = {'kind': 'journal', 'name': 'Verified Journal', 'identifier': '1234-5679'}
     with closing(Store(tmp_path)) as store:
         with pytest.raises(ValueError, match='没有返回匹配论文'):
@@ -262,6 +372,7 @@ def test_add_requires_a_live_sample_and_existing_sources_can_be_rechecked(tmp_pa
         assert saved['verification']['title'] == 'Verified source sample'
 def test_wechat_article_limit_keeps_its_own_setting_and_feeds_are_opt_in(tmp_path):
     from contextlib import closing
+
     from neuroei.literature_preferences import load, scoped_preferences, update
     from neuroei.store import Store
 

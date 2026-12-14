@@ -109,6 +109,11 @@ def test_desktop_bootstrap_and_settings(tmp_path, monkeypatch):
             assert mail_page.status_code == 200 and '发送测试邮件' in mail_page.text
             csrf = re.search(r'<script nonce="([^"]+)"', mail_page.text)[1]
             headers = {**origin, 'X-Review-Token': csrf}
+            assert 'Science' in client.get('/api/source-capabilities').json()['journal_names']
+            # A validation error must not wait for a second copy of a consumed POST body.
+            bad_source = client.post('/api/literature-preferences', headers=headers, timeout=1.5,
+                                     json={'kind': 'journal', 'name': 'Science', 'identifier': '2375-2548'})
+            assert bad_source.status_code == 400 and 'ISSN' in bad_source.json()['error']
             address = 'my-inbox@example.invalid'
             code = 'synthetic-smtp-authorization-code'
             details = {'address': address, 'host': 'smtp.example.invalid', 'port': 465,

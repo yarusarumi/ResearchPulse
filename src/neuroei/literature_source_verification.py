@@ -6,8 +6,28 @@ import httpx
 
 from .discovery_sources import DiscoverySources
 from .discovery_web import DeepSeekWeb, WebBudgetExceeded
+from .literature_preferences import JOURNAL_NAMES, JOURNALS, source_label
 from .models import now
 from .wechat_discovery import canonical_wechat_article, direct_wechat_page, matches_account
+
+
+def _journal_issn(discovery, name):
+    label = source_label(name)
+    if label in JOURNAL_NAMES:
+        return JOURNALS[JOURNAL_NAMES[label]][0]
+    # An unfamiliar journal may have a better title match in the registry than in the top works.
+    try:
+        response = discovery.get('https://api.crossref.org/journals', params={'query': name, 'rows': 20})
+        items = response.json()['message']['items']
+    except (httpx.HTTPError, RuntimeError, ValueError, KeyError, TypeError):
+        return ''
+    matches = [set(item['ISSN']) for item in items if item.get('ISSN') and source_label(item.get('title') or '') == label]
+    if not matches:
+        return ''
+    common = set.intersection(*matches)
+    if not common:
+        raise ValueError('有多本同名期刊，请填写 ISSN 确认具体来源。')
+    return min(common)
 
 
 def verify_source(source, *, wechat_key=None):
@@ -40,13 +60,20 @@ def verify_source(source, *, wechat_key=None):
 
     with closing(DiscoverySources(max_results=20)) as discovery:
         discovery.http.timeout = httpx.Timeout(7, connect=5)
+        if source['kind'] == 'journal' and not source['identifier']:
+            source = {**source, 'identifier': _journal_issn(discovery, source['name']),
+                      'registered_title': source['name']}
         discovery.configure_custom_venues([source])
         lane = next(iter(discovery.custom_venues))
         result = discovery.collect(lane, '', '1900-01-01', date.today().isoformat())
     if paper := next((item for item in result.papers if item.title.strip() and any(item.authors)), None):
         return {'checked_at': now(), 'title': paper.title[:300], 'url': paper.url,
+                **({'issn': source['identifier']} if source['kind'] == 'journal' else {}),
                 'venue': paper.sources[0].removeprefix('crossref:')}
     if result.error:
         raise ValueError('Crossref 暂时无法完成验证，请稍后再试。')
-    hint = '期刊正式名称或 ISSN' if source['kind'] == 'journal' else '会议正式名称或简称'
+    if source['kind'] == 'journal' and source['identifier'] and not result.papers and not result.truncated:
+        raise ValueError(f"Crossref 没有返回匹配论文（ISSN {source['identifier']}）。请核对刊号，可能尚未收录论文。")
+    hint = {'journal': '期刊正式名称或 ISSN', 'preprint': '预印本平台名称',
+            'conference': '会议正式名称或简称'}[source['kind']]
     raise ValueError(f'Crossref 没有返回匹配论文，请核对{hint}。')

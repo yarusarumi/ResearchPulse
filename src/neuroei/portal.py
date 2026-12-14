@@ -452,13 +452,17 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                 return settings['backend'] == 'deepseek' and settings['deepseek_configured']
             return bool(status.get('wechat_sources_enabled') and status.get('web_fallback_enabled'))
 
+        def read_json_body(self, size):
+            self.body_read = True
+            return json.loads(self.rfile.read(size))
+
         def reject_post(self, status, message, code=None):
             # Consume a bounded rejected body before closing the socket. On Windows an
             # unread request body can reset the connection before the client sees 403.
             previous_timeout = self.connection.gettimeout()
             try:
                 size = int(self.headers.get('Content-Length', '0'))
-                if 0 < size <= 700_000:
+                if not self.body_read and 0 < size <= 700_000:
                     self.connection.settimeout(2)
                     self.rfile.read(size)
             except (ValueError, OSError):
@@ -815,6 +819,7 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                     self.reply(200, scoped_preferences(store, account['user_id'], *scope,
                                                       default_wechat=self.default_wechat_sources()))
                 elif parsed.path == '/api/source-capabilities':
+                    from .literature_preferences import JOURNALS
                     from .literature_preferences import load as literature_preferences
                     from .recommendation_jobs import worker_status
                     from .wechat_accounts import WECHAT_ACCOUNTS
@@ -858,6 +863,7 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                          'fulltext': '手动导入可访问的文章正文'}], 'wechat_accounts': WECHAT_ACCOUNTS,
                         'wechat_direction_search_enabled': fallback_enabled and worker.get('wechat_sources_enabled', False),
                         'literature_preferences': literature_preferences(store, account['user_id']),
+                        'journal_names': list(JOURNALS),
                         'custom_wechat_enabled': bool(worker.get('wechat_sources_enabled') and
                             (desktop.model_settings()['deepseek_configured'] if desktop else fallback_enabled))})
                 elif parsed.path == '/api/me':
@@ -974,6 +980,7 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                     self.reply(400, {'error': '无法读取此版本，请刷新页面或检查运行记录。'})
 
         def do_POST(self):
+            self.body_read = False
             if not self.host_allowed():
                 self.reject_post(403, HOST_REJECTED_ERROR, code='host_rejected')
                 return
@@ -988,7 +995,7 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                     size = int(self.headers.get('Content-Length', '0'))
                     if not 0 < size <= 256:
                         raise ValueError
-                    body = json.loads(self.rfile.read(size))
+                    body = self.read_json_body(size)
                     if not isinstance(body, dict) or set(body) != {'token'} or not desktop.redeem(body['token']):
                         raise ValueError
                 except (OSError, ValueError):
@@ -1048,7 +1055,7 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                 elif not 0 < size <= limit:
                     raise ValueError('Request size')
                 else:
-                    body = json.loads(self.rfile.read(size))
+                    body = self.read_json_body(size)
                 if not isinstance(body, dict):
                     raise TypeError('Object request required')
                 user = account['display_name']
@@ -1339,7 +1346,7 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                 self.reject_post(400, '请填写完整的账号信息。')
                 return
             try:
-                body = json.loads(self.rfile.read(size))
+                body = self.read_json_body(size)
                 fields = {
                     ('register', 'email'): {'email'}, ('reset', 'email'): {'email'},
                     ('bind', 'email'): {'email', 'password'},
@@ -1392,7 +1399,7 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                 self.reject_post(400, '登录信息不完整。')
                 return
             try:
-                body = json.loads(self.rfile.read(size))
+                body = self.read_json_body(size)
                 if not isinstance(body, dict):
                     raise TypeError('Object request required')
             except (ValueError, TypeError):
