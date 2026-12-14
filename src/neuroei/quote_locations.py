@@ -11,15 +11,20 @@ def presentation_text(text):
     return re.sub(r"\s+", " ", text).strip()
 
 
+def quote_start(quote, text):
+    """Return the first literal offset that does not cut through a number."""
+    if not quote or quote not in text:
+        return -1
+    if quote == text:
+        return 0
+    interior = {pos for number in _QUANTITY.finditer(text) for pos in range(number.start() + 1, number.end())}
+    return next((m.start() for m in re.finditer(re.escape(quote), text)
+                 if m.start() not in interior and m.end() not in interior), -1)
+
+
 def contains_quote(quote, text):
     """Allow layout whitespace, but never cut either edge through a number."""
-    quote, text = " ".join(quote.split()), " ".join(text.split())
-    if not quote or quote not in text:
-        return False
-    if quote == text:
-        return True
-    interior = {pos for number in _QUANTITY.finditer(text) for pos in range(number.start() + 1, number.end())}
-    return any(m.start() not in interior and m.end() not in interior for m in re.finditer(re.escape(quote), text))
+    return quote_start(" ".join(quote.split()), " ".join(text.split())) >= 0
 
 
 def locate_quote(quote, records, *, original_records=(), expected_anchor=None):

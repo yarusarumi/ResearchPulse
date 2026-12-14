@@ -17,7 +17,7 @@ from .discovery_sources import publication_basis
 from .sources import normalize_doi
 
 TZ = ZoneInfo('Asia/Shanghai')
-POLICY = 'discovery-v1.8-query-pilot'
+POLICY = 'discovery-v1.9-reviewed-coverage'
 
 
 def keys(paper):
@@ -61,10 +61,9 @@ def candidate(group, fulltext_candidates=None, official_evidence=None):
     def recovered_abstract(paper):
         return bool(paper.abstract and any(s.startswith('pubmed-exact:') for s in paper.sources))
 
-    has_primary_abstract = any(p.abstract and not recovered_abstract(p) for p in group)
     ordered = sorted(group, key=lambda p: (not bool(version(p)),
         -int(version(p)[1:]) if version(p) else 0, not bool(links(p)),
-        not (not has_primary_abstract and recovered_abstract(p)), p.paper_id, p.url))
+        not bool(p.abstract.strip()), recovered_abstract(p), p.paper_id, p.url))
     first = ordered[0]
     identifiers = set().union(*(keys(p) for p in group))
     arxiv = next((k[6:] for k in sorted(identifiers) if k.startswith('arxiv:')), None)
@@ -165,6 +164,8 @@ def paper_history_keys(paper):
         arxiv_id = row.get('arxiv_id') or (paper_id[6:] if paper_id.startswith('arxiv:') else '')
         if doi:
             versions.add(('doi:'+normalize_doi(doi), ''))
+        if paper_id.startswith(('official:https://', 'openalex:W')):
+            versions.add((paper_id, ''))
         if arxiv_id and (row is paper or row.get('selected_document')):
             arxiv_id = arxiv_id.lower()
             match = re.search(r'v\d+$', arxiv_id)
@@ -195,7 +196,22 @@ def select_recommendations(request, rows):
         primary = [row for row in rows if row.get('applicability_review', {}).get('applicability') != 'reference']
         # A transfer from different conditions should not displace a directly
         # relevant result or fill empty positions in the recommendation list.
-        return (primary if primary else rows[:1])[:limit]
+        if not primary:
+            return rows[:min(1, limit)]
+        if len(primary) <= limit or limit <= 1 or len(request.research_questions) == 1:
+            return primary[:limit]
+        # Keep the top result. Prefer the next direct match covering a new question,
+        # then fill in the original order. Do not infer relevance from keywords.
+        chosen = [primary[0]]
+        covered = set(primary[0]['question_ids'])
+        for row in primary[1:]:
+            if (row.get('applicability_review', {}).get('applicability') == 'direct'
+                    and set(row['question_ids']) - covered):
+                chosen.append(row)
+                covered.update(row['question_ids'])
+                if len(chosen) == limit:
+                    return chosen
+        return (chosen + [row for row in primary if row not in chosen])[:limit]
     remaining, ordered, covered = list(rows), [], set()
     # First recommendations should orient the user: keep one evidenced survey/review
     # ahead of the diversity fill when the pool contains one.
@@ -203,6 +219,7 @@ def select_recommendations(request, rows):
     if review is not None and len(ordered) < limit:
         ordered.append(review)
         remaining.remove(review)
+        covered.update(route['id'] for route in review.get('method_routes', []))
     # Only explicitly reviewed evidence supplies these roles. Publication age,
     # citation frequency and PaperFlow scores never imply a historical role.
     for role in ('basic_method', 'methodological_progress'):

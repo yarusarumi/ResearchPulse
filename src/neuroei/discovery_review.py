@@ -6,7 +6,9 @@ human; provenance and exact abstract quotes are mandatory, not quality proof.
 import hashlib
 import json
 
-REVIEW_ISOLATION_POLICY = 'abstract-review-isolation-v1'
+from .quote_locations import quote_start
+
+REVIEW_ISOLATION_POLICY = 'abstract-review-isolation-v2'
 
 
 def isolate_review_evidence(request, papers, review):
@@ -46,7 +48,9 @@ def isolate_review_evidence(request, papers, review):
     for item in review['papers']:
         try:
             apply_abstract_review(request, papers, [], {**review, 'papers': [item]})
-        except ValueError as exc:
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            # Identity is already verified. A malformed nested quote or role
+            # from the reviewer invalidates only this paper's evidence.
             errors.append({'paper_id': item['paper_id'], 'reason': 'review_evidence_invalid',
                            'paper_version': item['paper_version'],
                            'document_fingerprint': item['document_fingerprint'],
@@ -93,14 +97,14 @@ def apply_abstract_review(request, papers, rows, review):
             if not item.get('question_ids') or not set(item['question_ids']) <= questions.keys():
                 raise ValueError('Review question provenance invalid')
             for field in ('method_quote', 'assumptions_quote'):
-                if not isinstance(item.get(field), str) or len(item[field].strip()) < 8 or item[field] not in (paper.abstract or ''):
+                if not isinstance(item.get(field), str) or len(item[field].strip()) < 8 or quote_start(item[field], paper.abstract or '') < 0:
                     raise ValueError('Review evidence must be an exact original abstract quote')
             if not item.get('transfer_suggestion') or not item.get('condition_differences'):
                 raise ValueError('Specific transfer and condition differences required')
-            if item.get('experiment_quote') and item['experiment_quote'] not in (paper.abstract or ''):
+            if item.get('experiment_quote') and quote_start(item['experiment_quote'], paper.abstract or '') < 0:
                 raise ValueError('Experiment quote not in original abstract')
             for route in item.get('method_routes', []):
-                if route['id'] not in routes or not route.get('evidence_quote') or route['evidence_quote'] not in (paper.abstract or ''):
+                if route['id'] not in routes or quote_start(route.get('evidence_quote'), paper.abstract or '') < 0:
                     raise ValueError('Route provenance invalid')
         items[pid] = item
         for role in item.get('representative_roles', []):
@@ -110,9 +114,9 @@ def apply_abstract_review(request, papers, rows, review):
             if (any(not isinstance(value, str) or not value.strip() for value in
                     (evidence.get('document_id'), evidence.get('source_ref'), role.get('reason')))
                     or not evidence.get('quote') or len(evidence['quote'].strip()) < 8
-                    or evidence['quote'] not in evidence.get('source_text', '')):
+                    or quote_start(evidence['quote'], evidence.get('source_text', '')) < 0):
                 raise ValueError('Role requires attributable supplied evidence and explicit reason')
-            if evidence.get('scope') == 'abstract' and (evidence['quote'] not in (paper.abstract or '')
+            if evidence.get('scope') == 'abstract' and (quote_start(evidence['quote'], paper.abstract or '') < 0
                     or evidence.get('paper_version') != paper.paper_version):
                 raise ValueError('Role abstract evidence belongs to another document version')
     output, decisions = [], {}

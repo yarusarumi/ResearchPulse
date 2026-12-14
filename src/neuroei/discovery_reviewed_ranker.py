@@ -12,10 +12,11 @@ from .discovery_review import (
     isolate_review_evidence,
 )
 from .llm import ModelFailure
+from .quote_locations import quote_start
 from .research import tokenize
 
 
-REVIEWED_SHORTLIST_POLICY = 'paperflow-reviewed-score-shortlist-v4'
+REVIEWED_SHORTLIST_POLICY = 'paperflow-reviewed-score-shortlist-v5'
 
 
 def order_reviewed_matches(request, rows, papers):
@@ -164,7 +165,8 @@ class ReviewedPaperFlowRanker:
                 continue
             quotes = [row['applicability_review'][key] for key in ('method_quote', 'assumptions_quote')]
             row['matched_evidence'] = [{'scope': 'abstract', 'text': quote, 'matched_text': quote,
-                'start': paper.abstract.index(quote), 'end': paper.abstract.index(quote)+len(quote)} for quote in quotes]
+                'start': start, 'end': start+len(quote)} for quote in quotes
+                if (start := quote_start(quote, paper.abstract)) >= 0]
             accepted.append(row)
         fulltext_status = {}
         if self.fulltext_review and not scorer_error:
