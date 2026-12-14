@@ -4,6 +4,7 @@ One configured volume, title filtering, <=5 detail pages. No inferred publicatio
 times, accepted-status inference, full-text fetching or all-years coverage claim.
 """
 import re
+from datetime import date
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
@@ -71,8 +72,8 @@ class LandingPage(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag == 'meta' and attrs.get('name', '').startswith('citation_'):
-            self.meta.setdefault(attrs['name'], []).append(attrs.get('content', ''))
+        if tag == 'meta' and (attrs.get('name') or '').startswith('citation_'):
+            self.meta.setdefault(attrs['name'], []).append(attrs.get('content') or '')
         if tag == 'p' and attrs.get('class') == 'title':
             self.in_title, self.title_parts = True, []
         if tag == 'a' and attrs.get('href'):
@@ -124,7 +125,9 @@ def parse_detail(text, url, kind):
                      if (m := re.search(pattern, text, re.DOTALL | re.IGNORECASE))), '')
     abstract = ' '.join(''.join(AbstractText(fragment).parts).split())
     published = fields.get('citation_publication_date', [''])[0].replace('/', '-')
-    if not re.fullmatch(r'\d{4}-\d{2}-\d{2}', published):
+    try:
+        published = date.fromisoformat(published).isoformat() if re.fullmatch(r'\d{4}-\d{2}-\d{2}', published) else ''
+    except ValueError:
         published = ''  # year-only metadata is not a publication day.
     venue = fields.get('citation_conference_title', fields.get('citation_journal_title', ['']))[0]
     pid = 'doi:'+doi if doi else 'official:'+url
@@ -184,8 +187,11 @@ def collect_volume(adapter, source, query):
             parsed.feed(index)
             links = {}
             for href, title in parsed.links:
-                url = urljoin(base, href)
-                if url.startswith(base) and url.endswith('.html') and title:
+                try:
+                    url = urljoin(base, href)
+                except ValueError:
+                    continue
+                if title and url.startswith(base) and _landing(url):
                     links.setdefault(url, title)
             cached['index_entries'] = len(links)
             queries = plan['queries'] if plan else [query]

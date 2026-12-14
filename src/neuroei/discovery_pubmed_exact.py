@@ -143,7 +143,8 @@ def recover_exact(adapter, name, dois):
         ids = search['idlist']
         count = int(search['count'])
         if (not isinstance(ids, list) or len(ids) > MAX_PMIDS or count < len(ids)
-                or any(not isinstance(pmid, str) or not pmid.isdigit() for pmid in ids)):
+                or any(not isinstance(pmid, str) or not re.fullmatch(r'[1-9][0-9]*', pmid) for pmid in ids)
+                or len(set(ids)) != len(ids)):
             raise ValueError('PubMed ESearch ID list invalid')
         audit.update(search_count=count, search_truncated=count > len(ids))
         papers = []

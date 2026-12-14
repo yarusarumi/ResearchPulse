@@ -189,3 +189,40 @@ def test_reject_invalid_or_cross_question_requirements(invalid):
     req.constraints['question_evidence_gates']['q1'].update(invalid)
     with pytest.raises(ValueError):
         validate_question_gates(req)
+
+
+def test_publication_order_uses_absolute_time_when_sources_disagree_across_midnight():
+    from neuroei.discovery import in_window, window
+
+    req = RecommendationRequest.model_validate({**request(), 'mode': 'direction_daily', 'direction_id': 'test'})
+    article = paper('doi:10.1234/midnight')
+    late = article.model_copy(update={'published': '2026-11-01T16:15:00Z'})
+    early = article.model_copy(update={'published': '2026-11-01T23:55:00+08:00'})
+    for records in ([late, early], [early, late]):
+        selected = candidate(records)
+        assert selected.published_at == early.published
+        assert in_window(selected, window(req), req.as_of) == (False, 'date_filtered')
+
+
+@pytest.mark.parametrize(('published', 'reason'), [
+    ('2026-08-04', 'date_filtered'), ('2026-08-05', None), ('2026-11-03', 'date_filtered'),
+    ('2026-11-04', 'future_publication'), ('2026-11-02T08:00:00', 'publication_timezone_unknown'),
+    ('2026-11-03T16:00:00Z', 'future_publication'), ('2026-02-29', 'publication_date_unverified'),
+])
+def test_rolling_range_respects_journal_date_precision(published, reason):
+    from neuroei.discovery import in_window, window
+
+    req = RecommendationRequest.model_validate({**request(), 'mode': 'direction_daily', 'direction_id': 'test',
+        'constraints': {'window_policy': 'recent_90d'}})
+    issue = paper('doi:10.1234/rolling').model_copy(update={'published': published})
+    assert in_window(candidate([issue]), window(req), req.as_of) == (reason is None, reason)
+
+
+@pytest.mark.parametrize('days', [True, 0, -1, 1.5])
+def test_invalid_day_counts_cannot_silently_shorten_a_search(days):
+    from neuroei.discovery import window
+
+    req = RecommendationRequest.model_validate({**request(), 'mode': 'direction_daily', 'direction_id': 'test',
+        'constraints': {'window_policy': 'recent_90d', 'window_days': days}})
+    with pytest.raises(ValueError, match='window_days'):
+        window(req)

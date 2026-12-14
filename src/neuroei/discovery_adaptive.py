@@ -7,13 +7,13 @@ from pydantic import Field
 
 from . import ai_backend
 from .config import LLMConfig, StrictModel
-from .discovery import keys
+from .discovery import complementary_reference, keys
 from .discovery_aliases import GENERIC_WORDS, literal_query_support
 from .discovery_contract import Candidate, RecommendationRequest
 from .llm import ModelFailure
 
 POLICY = 'adaptive-discovery-v2'
-COVERAGE_POLICY = 'adaptive-discovery-query-pilot-v2'
+COVERAGE_POLICY = 'adaptive-discovery-query-pilot-v3'
 PROMPT_POLICY = 'adaptive-discovery-public-query-planning-v1'
 MAX_QUERIES = 3
 
@@ -168,6 +168,10 @@ def _merge_for_coverage(request, first, second):
     limit = request['max_recommendations']
     for direct in (True, False):
         pool = [entry for entry in eligible if _direct(entry[0]) == direct]
+        comparison = None
+        if not direct and len(selected) < limit:
+            comparison = complementary_reference([e[0] for e in selected],
+                                                 (e[0] for e in pool if not used & e[2]))
         if direct and len(pool) > limit:
             # Fill coverage first when the direct pool cannot all fit. Stable
             # input order breaks ties in favor of the original ranking.
@@ -184,7 +188,7 @@ def _merge_for_coverage(request, first, second):
                 break
             if used & entry[2]:
                 continue
-            if direct or set(entry[0]['question_ids']) - covered:
+            if direct or entry[0] is comparison or set(entry[0]['question_ids']) - covered:
                 append(entry)
 
     # Put the exact candidate from the selected lane first. Joining a review
@@ -208,7 +212,15 @@ def expand_empty_discovery(request, first, *, plan, run, should_stop=None, on_pr
         return any(_direct(row) for row in result['recommendations'])
 
     targeted = strategy == 'per_question'
-    prior_attempt = targeted and (first['audit'].get('adaptive_search') or {}).get('policy') == COVERAGE_POLICY
+    def check_scope(req, result):
+        allowed = {q['id'] for q in req['research_questions']}
+        if ((result['user_id'], result['request_id']) != (req['user_id'], req['request_id'])
+                or any(not row['question_ids'] or not set(row['question_ids']) <= allowed
+                       for row in result['recommendations'])):
+            raise ValueError('Adaptive discovery scope mismatch')
+
+    check_scope(request, first)
+    prior_attempt = first['audit'].get('adaptive_search')
     if (not plan or (not targeted and has_direct_match(first)) or first['status'] in ('failed', 'skipped')
             or prior_attempt or not request['queries'] or not any(
                 row['status'] in ('ok', 'empty', 'completed') or (row['status'] == 'partial' and row['count'] > 0)
@@ -299,19 +311,22 @@ def expand_empty_discovery(request, first, *, plan, run, should_stop=None, on_pr
     try:
         second = run(patched, len(added))
     except (ValueError, RuntimeError, OSError) as exc:
+        if isinstance(exc, ModelFailure) and exc.reason == 'canceled_by_user':
+            return record('canceled', queries=added)
         return record('search_failed', queries=added, error=type(exc).__name__)
-    if (second['user_id'], second['request_id']) != (first['user_id'], first['request_id']):
-        raise ValueError('Adaptive discovery scope mismatch')
-    if should_stop and should_stop():
-        return record('canceled', queries=added)
+    check_scope(patched, second)
+    canceled = should_stop and should_stop()
     warnings = [warning for warning in second['warnings'] if warning != 'query_limit_truncated']
     status = second['status']
     if (status == 'partial' and not warnings and
             not any(row['truncated'] or row['status'] in ('partial', 'failed') for row in second['source_runs'])):
         status = 'completed'
-    data = record(status, queries=added, first_decisions=first['decisions'], second_audit=second['audit'])
+    data = record('canceled' if canceled else status, queries=added,
+                  first_decisions=first['decisions'], second_audit=second['audit'])
     data['audit']['paid_model_calls'] += second['audit'].get('paid_model_calls') or 0
     data['audit']['model_calls'] = (first['audit'].get('model_calls') or 0) + (second['audit'].get('model_calls') or 0)
+    if canceled:
+        return data
     promote = bool(second['recommendations']) and (not first['recommendations'] or has_direct_match(second))
     trace = data['audit']['adaptive_search']
     if targeted:

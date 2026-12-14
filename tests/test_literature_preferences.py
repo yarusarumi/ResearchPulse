@@ -1,12 +1,13 @@
 import json
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 
 import httpx
 import pytest
 from recommendation_samples import empty, request
 
-from neuroei import accounts
+from neuroei import accounts, literature_source_verification
 from neuroei import literature_preferences as preferences
 from neuroei.contracts import DiscoveryResult as EventDiscoveryResult
 from neuroei.contracts import RecommendationRequest
@@ -28,7 +29,6 @@ def test_invalid_recommendation_limit(tmp_path, invalid):
 
 
 def test_scoped_sources_apply_only_to_their_own_frozen_jobs(tmp_path, monkeypatch):
-    from functools import partial
 
     from neuroei.directions import save_direction
     from neuroei.discovery_journals import plan_journal_sources
@@ -393,3 +393,41 @@ def test_wechat_article_limit_keeps_its_own_setting_and_feeds_are_opt_in(tmp_pat
         feeds = {row['name']: row['enabled'] for row in prefs['builtins'] if row.get('fulltext_feed')}
         assert feeds == {'机器之心': False, 'PaperWeekly': False}
         assert prefs['wechat_article_limit'] == 12
+
+
+def test_verify_wechat_prioritizes_declared_article_before_bounded_fallback(monkeypatch):
+    url = 'https://mp.weixin.qq.com/s/fixture1'
+    source = {'kind': 'wechat', 'identifier': url, 'name': 'Research'}
+    matched = {'title': 'Navigation', 'content': '作者：Research\n# Navigation\n\nMetadata'}
+    wrong = dict(matched, content='作者：Other\n# Navigation\n\nMetadata')
+    calls = []
+
+    def reply(req):
+        body = json.loads(req.content)
+        calls.append(body)
+        if 'query' in body:
+            if 'offline' in body['query']:
+                return httpx.Response(503)
+            return httpx.Response(200, json={'results': [{'url': link} for link in
+                ['https://other.invalid', url, url+'?tracking=1', url+'b', url+'c', url+'d']]})
+        if body['url'] == url+'b':
+            return httpx.Response(403)
+        return httpx.Response(200, json=matched if body['url'] == url+'c' else wrong)
+
+    monkeypatch.setattr(literature_source_verification, 'DeepSeekWeb',
+                        partial(literature_source_verification.DeepSeekWeb, transport=httpx.MockTransport(reply)))
+    monkeypatch.setattr(literature_source_verification, 'direct_wechat_page', lambda _: matched)
+    assert verify_source(source, wechat_key='test')['url'] == url and not calls
+    monkeypatch.setattr(literature_source_verification, 'direct_wechat_page', lambda _: wrong)
+    with pytest.raises(ValueError, match='直接验证'):
+        verify_source(source)
+    with pytest.raises(ValueError, match='作者匹配'):
+        verify_source(source, wechat_key='test')
+    assert calls == [{'url': url}]
+    source['identifier'] = ''
+    assert verify_source(source, wechat_key='test')['url'] == url+'c'
+    assert [b['url'] for b in calls[2:]] == [url, url+'b', url+'c']
+    with pytest.raises(ValueError, match='公众号名称'):
+        verify_source(dict(source, name='X'*91), wechat_key='test')
+    with pytest.raises(ValueError, match='搜索暂时失败'):
+        verify_source(dict(source, name='offline'), wechat_key='test')

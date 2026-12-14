@@ -70,7 +70,7 @@ class JournalPage(HTMLParser):
         attrs = dict(attrs)
         if tag == 'meta':
             key = (attrs.get('name') or attrs.get('property') or '').casefold()
-            self.meta.setdefault(key, []).append(attrs.get('content', ''))
+            self.meta.setdefault(key, []).append(attrs.get('content') or '')
         if tag in ('div', 'section', 'p'):
             self.depth += 1
             marker = (attrs.get('id') or '')+' '+(attrs.get('class') or '')

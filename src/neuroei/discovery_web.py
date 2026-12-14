@@ -78,7 +78,8 @@ def paper_page_url(url):
     if host in {'arxiv.org', 'export.arxiv.org'}:
         return bool(re.fullmatch(r'/(?:abs|html)/\d{4}\.\d{4,5}(?:v\d+)?/?', path))
     if host == 'openreview.net':
-        return path == '/forum' and bool(re.fullmatch(r'[A-Za-z0-9_-]{1,100}', parse_qs(parsed.query).get('id', [''])[0]))
+        ids = parse_qs(parsed.query, keep_blank_values=True).get('id', [])
+        return path == '/forum' and len(ids) == 1 and bool(re.fullmatch(r'[A-Za-z0-9_-]{1,100}', ids[0]))
     patterns = {
         'proceedings.mlr.press': r'/v\d+/[^/]+\.html',
         'proceedings.neurips.cc': r'/paper(?:_files)?/paper/\d{4}/hash/[^/]+[Aa]bstract[^/]*\.html',
@@ -126,7 +127,7 @@ class DeepSeekWeb:
             raise ValueError('Only explicit supported site restrictions may be configured')
         self.recall_variant, self.site = recall_variant, site
         self.source_scoped = source_scoped
-        self.policy = {'provider': 'deepseek-web-v6-scoped-originals', 'limits': self.limits, 'max_usd': max_usd,
+        self.policy = {'provider': 'deepseek-web-v7-original-identities', 'limits': self.limits, 'max_usd': max_usd,
                        'unit_reservation_usd': UNIT_USD, 'response_byte_limit': 2_000_000,
                        'source_scoped': source_scoped, 'site_mapping_policy': 'official-single-site-v1',
                        'query_policy': 'recall-variant-v1' if recall_variant else 'literal-v1', 'site': site}
@@ -290,14 +291,15 @@ class DeepSeekWeb:
                     'discovery_url': lead['url'],
                     'fetched_at': datetime.now(UTC).isoformat(), 'title': page['title'],
                     'content': page['content'], 'scope': 'provider_fetched_original_page_markdown',
-                    'status': 'completed' if page['content'] else 'unavailable'})
+                    'status': 'completed' if page['content'].strip() else 'unavailable'})
             except WebBudgetExceeded:
                 result['warnings'].append('budget_insufficient')
                 break
             except (httpx.HTTPError, ValueError, RecursionError) as exc:
                 result['warnings'].append('fetch_failed:'+type(exc).__name__)
         result['status'] = 'partial' if result['warnings'] else 'completed'
-        if result['leads'] and not any(d['content'] for d in result['documents']):
+        if result['leads'] and (not result['documents'] or any(
+                d['status'] == 'unavailable' for d in result['documents'])):
             result['warnings'].append('original_page_not_retrieved')
             result['status'] = 'partial'
         result['zero_matches'] = not result['leads']
@@ -319,16 +321,21 @@ def original_page_record(document):
     # Cited papers can have their own DOI, dates and abstracts.
     content = re.split(r'^(?:#{1,6}\s+)?(?:References|Bibliography)\s*:?\s*$', content,
                        maxsplit=1, flags=re.IGNORECASE | re.MULTILINE)[0]
-    if arxiv and (label := re.match(r'^\[(\d{4}\.\d{4,5})(v\d+)?\]\s*', title)):
-        if label[1] != arxiv[1] or (arxiv[2] and label[2] and label[2] != arxiv[2]):
-            return None
-        title = title[label.end():]
-        if not title:
-            return None
-    version = arxiv[2] if arxiv and arxiv[2] else None
-    if arxiv and not version:
-        header_version = re.search(r'\barXiv:\s*'+re.escape(arxiv[1])+r'(v\d+)\b', content[:4000])
-        version = header_version[1] if header_version else None
+    version = None
+    if arxiv:
+        # An identifier quoted in the abstract is not the document's own revision.
+        label = re.match(r'^\[(\d{4}\.\d{4,5})(v\d+)?\]\s*', title)
+        if label:
+            title = title[label.end():]
+            if not title:
+                return None
+        head = re.split(r'^\s*(?:#+\s*)?Abstract\b', content[:4000], maxsplit=1, flags=re.MULTILINE | re.IGNORECASE)[0]
+        header = re.search(r'^\s*(?:#+\s*)?arXiv:\s*(\d{4}\.\d{4,5})(v\d+)?\b', head, re.MULTILINE)
+        for identity in (arxiv, label, header):
+            if identity:
+                if identity[1] != arxiv[1] or (version and identity[2] and identity[2] != version):
+                    return None
+                version = identity[2] or version
     abstracts = re.findall(r'(?:^|\n)#{1,6}\s+Abstract:?\s*\n(.*?)(?=\n#{1,6}\s|'
         r'\n(?:Published in|Date of Publication|DOI|References|Citations):|\Z)', content, re.DOTALL | re.IGNORECASE)
     abstract = max((a.strip() for a in abstracts if 'Show More' not in a), key=len, default='')

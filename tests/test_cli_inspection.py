@@ -599,3 +599,37 @@ def test_server_dispatch_observes_once_and_closes_transport(monkeypatch, capsys,
     program = base64.b64decode(packet).decode()
     assert 'fixture-secret' not in program
     assert '"project": "lab"' in program and '"weekly": true' in program
+
+
+def test_discovery_demo_keeps_synthetic_output_distinct_and_closes_on_invalid_review(tmp_path, monkeypatch, capsys):
+    from recommendation_samples import request
+
+    from neuroei import discovery_demo as demo
+
+    source = Mock(wraps=demo.FixtureSource())
+    source.close = Mock()
+    factory = Mock(return_value=source)
+    monkeypatch.setattr(demo, 'DiscoverySources', factory)
+    path = tmp_path / 'request.json'
+    path.write_text(json.dumps(request()), encoding='utf-8-sig')
+
+    def run(*flags):
+        monkeypatch.setattr('sys.argv', ['demo', '--request', str(path), *map(str, flags)])
+        demo.main()
+
+    for flags in (('--live',), ('--model-path', tmp_path)):
+        with pytest.raises(SystemExit, match='2'):
+            run(*flags)
+    run()
+    output = json.loads(capsys.readouterr().out)
+    assert output['audit']['verification_kind'] == 'synthetic_transport_no_model'
+    factory.assert_not_called()
+    live = ('--live', '--scratch', tmp_path)
+    dest = tmp_path / 'out.json'
+    run(*live, '--output', dest)
+    assert json.loads(dest.read_text('utf-8'))['audit']['verification_kind'] == 'real_public_sources_no_model'
+    assert source.coordination_dir == tmp_path
+    source.close.assert_called_once()
+    with pytest.raises(FileNotFoundError):
+        run(*live, '--abstract-review', tmp_path / 'missing.json')
+    assert factory.call_count == source.close.call_count

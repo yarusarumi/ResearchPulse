@@ -33,10 +33,7 @@ def main():
         parser.error('--live requires an isolated --scratch directory for arXiv coordination')
     if args.model_path and (not args.live or not args.model_revision or not args.aliases or not args.embedding_audit_ref):
         parser.error('--model-path requires --live, --model-revision, --aliases, --embedding-audit-ref')
-    request = json.loads(Path(args.request).read_text(encoding='utf-8'))
-    sources = DiscoverySources(max_results=20) if args.live else FixtureSource()
-    if args.live:
-        sources.coordination_dir = args.scratch
+    request = json.loads(Path(args.request).read_text(encoding='utf-8-sig'))
     ranker = None
     if args.model_path:
         import torch
@@ -46,10 +43,13 @@ def main():
         torch.set_num_threads(2)
         encoder = bge_cpu(str(args.model_path.resolve(strict=True)))
         encoder.max_seq_length = 1024
-        ranker = PaperFlowSemanticRanker(encoder, json.loads(args.aliases.read_text(encoding='utf-8')),
+        ranker = PaperFlowSemanticRanker(encoder, json.loads(args.aliases.read_text(encoding='utf-8-sig')),
             model_revision=args.model_revision, embedding_audit_ref=args.embedding_audit_ref, max_calls=1)
-    review = json.loads(args.abstract_review.read_text(encoding='utf-8')) if args.abstract_review else None
+    review = json.loads(args.abstract_review.read_text(encoding='utf-8-sig')) if args.abstract_review else None
+    sources = DiscoverySources(max_results=20) if args.live else FixtureSource()
     try:
+        if args.live:
+            sources.coordination_dir = args.scratch
         result = discover(request, sources, source_names=('arxiv',), ranker=ranker, abstract_review=review)
         output = result.model_dump(mode='json')
         output['audit']['verification_kind'] = ('real_public_sources_cpu_semantic' if ranker else

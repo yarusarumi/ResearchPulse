@@ -10,7 +10,7 @@ from model_samples import replay_client
 from recommendation_samples import request
 
 from neuroei.discovery import discover
-from neuroei.discovery_citations import CitationExpansion
+from neuroei.discovery_citations import CitationExpansion, arxiv_landing_record
 from neuroei.discovery_paperflow import PaperFlowSemanticRanker
 from neuroei.discovery_review_provider import FlashAbstractReviewer
 from neuroei.discovery_reviewed_ranker import ReviewedPaperFlowRanker
@@ -245,3 +245,193 @@ def test_daily_window_uses_beijing_midnight_and_rejects_unverified_rolling_range
                                        'until': '2026-11-03T00:00:00+08:00', 'date_basis': 'published_at'})
         with pytest.raises(ValueError, match='rolling range'):
             discover(req, src, source_names=('arxiv',))
+
+
+def test_duplicate_media_mentions_do_not_consume_the_distinct_paper_budget():
+    targets = ['2610.90001v2'] * 10 + ['2610.90002v2']
+    leads = [{'source_ref': f'article-{i}', 'identifiers': [{'kind': 'arxiv', 'value': pid}]}
+             for i, pid in enumerate(targets)]
+    calls = []
+
+    def lookup(req):
+        key = req.url.params['id_list']
+        calls.append(key)
+        return feed(atom(key[:-2], 'Original research' if key == targets[0] else 'Later comparison'))
+
+    with source(lookup) as src:
+        result = discover(wire(queries=[], max_recommendations=0), src, media_leads=leads)
+    assert calls == [targets[0], targets[-1]]
+    assert 'media_identifier_limit_truncated' not in result.warnings
+    assert len(result.candidates) == 2
+    refs = {s['source'] for s in result.candidates[0].sources if s['source'].startswith('media_lead:')}
+    assert refs == {f'media_lead:article-{i}' for i in range(10)}
+
+
+def test_media_lookup_failure_preserves_other_hits_and_limits_unique_requests():
+    leads = [{'source_ref': 'article', 'identifiers': [
+        {'kind': 'arxiv', 'value': f'2610.{i:05d}v2'} for i in range(1, 12)]}]
+
+    def lookup(req):
+        if req.url.params['id_list'] == '2610.00001v2':
+            return httpx.Response(200, text='<broken')
+        return feed(atom('2610.00002')) if req.url.params['id_list'] == '2610.00002v2' else feed()
+
+    with source(lookup) as src:
+        result = discover(wire(queries=[], max_recommendations=0), src, media_leads=leads)
+    assert 'media_identifier_limit_truncated' in result.warnings
+    assert len(result.source_runs) == 10 and result.source_runs[0]['status'] == 'failed'
+    assert result.candidates[0].paper_id == 'arxiv:2610.00002'
+
+
+def test_pubmed_exact_recovery_binds_metadata_before_using_the_index_page(monkeypatch):
+    from neuroei import discovery_pubmed_exact as pubmed
+    from neuroei.discovery_journals import plan_journal_sources
+
+    monkeypatch.setattr(pubmed, 'time', SimpleNamespace(monotonic=lambda: 0, sleep=lambda _: None))
+    doi = '10.1126/scirobotics.fixture'
+    title = 'Navigation by visual memory'
+    req = wire(queries=[doi, 'visual memory'], max_recommendations=0)
+    calls = []
+
+    def reply(request):
+        path = request.url.path
+        calls.append(path)
+        if path.endswith('/showFeed'):
+            return httpx.Response(503)
+        if path.endswith('esearch.fcgi'):
+            assert doi in request.url.params['term']
+            return httpx.Response(200, json={'esearchresult': {'count': '1', 'idlist': ['42']}})
+        assert path.endswith('efetch.fcgi') and request.url.params['id'] == '42'
+        xml = f"""<PubmedArticleSet><PubmedArticle><MedlineCitation><PMID>42</PMID><Article>
+        <ArticleTitle>{title}</ArticleTitle><Journal><ISSN>2470-9476</ISSN></Journal>
+        <PublicationTypeList><PublicationType>Journal Article</PublicationType></PublicationTypeList>
+        <ArticleDate DateType="Electronic"><Year>2026</Year><Month>10</Month><Day>23</Day></ArticleDate>
+        </Article><MedlineJournalInfo><NlmUniqueID>101733136</NlmUniqueID></MedlineJournalInfo></MedlineCitation>
+        <PubmedData><ArticleIdList><ArticleId IdType="doi">{doi}</ArticleId></ArticleIdList></PubmedData>
+        </PubmedArticle></PubmedArticleSet>"""
+        return httpx.Response(200, text=xml, headers={'content-type': 'application/xml'})
+
+    def fetch(request):
+        assert json.loads(request.content)['url'] == 'https://pubmed.ncbi.nlm.nih.gov/42/'
+        return httpx.Response(200, json={'title': title, 'content':
+            f'# {title}\nScience Robotics 2026\nDOI: {doi}\nPMID: 42\n## Abstract\n{ABSTRACT}\n## References\nOther.'})
+
+    web = DeepSeekWeb('offline', enabled=True, source_scoped=True, transport=httpx.MockTransport(fetch))
+    with closing(web), source(reply) as src:
+        src.configure_journal_plan(plan_journal_sources(req, pubmed_exact=True))
+        result = discover(req, src, source_names=['journal:Science Robotics'], web_fallback=web)
+    paper, = result.candidates
+    assert paper.abstract == ABSTRACT and paper.published_at == '2026-10-23'
+    assert len(calls) == 3 and web.used['fetch'] == 1
+    indices = [r for r in result.source_runs if r['source'] == 'pubmed_exact']
+    assert [r['search_lanes'][0]['cache_hit'] for r in indices] == [False, True]
+    assert [len(r['effective_requests']) for r in indices] == [2, 0]
+    assert all(r['search_lanes'][0]['index_page_runs'][0]['status'] == 'completed' for r in indices)
+
+
+@pytest.mark.parametrize(('fault', 'expected'), [
+    ('no_doi', 'skipped'), ('limit', 'failed'), ('bad_search', 'failed'), ('same_id', 'failed')])
+def test_exact_index_refuses_ambiguous_results_and_respects_cooldown(fault, expected):
+    from neuroei.discovery_pubmed_exact import recover_exact
+
+    def reply(request):
+        if fault == 'limit':
+            return httpx.Response(429)
+        if request.url.path.endswith('esearch.fcgi'):
+            return httpx.Response(200, json={'esearchresult': {
+                'count': '1' if fault == 'bad_search' else '2', 'idlist': ['123', '123']}})
+        return httpx.Response(200, text='<PubmedArticleSet/>', headers={'content-type': 'application/xml'})
+
+    with source(reply) as src:
+        inputs = [] if fault == 'no_doi' else ['10.1126/scirobotics.fixture']
+        papers, audit = recover_exact(src, 'Science Robotics', inputs)
+        assert not papers and audit['status'] == expected
+        if fault == 'limit':
+            assert audit['http_status'] == 429
+            assert recover_exact(src, 'Science Robotics', inputs)[1]['error'] == 'RuntimeError'
+            assert len(src.request_log) == 1
+
+
+@pytest.mark.parametrize('fault', ['duplicate', 'question', 'basis', 'version', 'evidence_question', None])
+def test_selection_requires_valid_ranked_identity_and_attributed_pdf_evidence(fault):
+    def reviewed(req, papers):
+        doc, = papers
+        text = 'The policy was evaluated under delayed control.'
+        evidence = {'scope': 'fulltext', 'text': text, 'matched_text': text,
+                    'question_id': 'q9' if fault == 'evidence_question' else 'q1',
+                    'paper_version': 'v9' if fault == 'version' else doc.paper_version,
+                    'page_no': 2, 'url': doc.fulltext_links[0]}
+        row = {'paper_id': doc.paper_id, 'question_ids': ['q9' if fault == 'question' else 'q1'],
+               'reason': 'Verified on page 2', 'basis': 'pdf' if fault == 'basis' else 'fulltext',
+               'matched_evidence': [evidence]}
+        return [row, row] if fault == 'duplicate' else [row]
+
+    with source(lambda _: feed(atom())) as src:
+        result = discover(wire(), src, source_names=('arxiv',), ranker=reviewed)
+    if fault:
+        assert not result.recommendations and result.status == 'partial'
+        assert result.decisions[0]['reason'] == 'ranking_failed'
+    else:
+        assert result.recommendations[0]['matched_evidence'][0]['page_no'] == 2
+
+
+def test_invalid_media_id_does_not_discard_the_next_valid_reference():
+    leads = [{'source_ref': 'article', 'identifiers': [
+        {'kind': 'doi', 'value': ['bad']}, {'kind': 'arxiv', 'value': '2610.90001v2'}]}]
+    with source(lambda _: feed(atom())) as src:
+        result = discover(wire(queries=[], max_recommendations=0), src, media_leads=leads)
+    assert result.candidates[0].paper_id == 'arxiv:2610.90001'
+    assert result.status == 'partial'
+
+
+def test_bibliography_round_robin_retains_provenance_and_isolates_poisoned_pages(monkeypatch):
+    monkeypatch.setattr('neuroei.discovery_citations.time.sleep', lambda delay: None)
+    docs = [{'query': QUERY, 'url': f'https://arxiv.org/abs/2610.0000{i}v1'} for i in range(1, 6)]
+    refs = [('2601.123456', 'invalid'), ('2601.00001', 'known'), ('2601.00002', 'other'),
+            ('2601.00003', 'control navigation'), ('2601.00004', 'control'), ('2601.00005', 'navigation')]
+    html = ''.join(f'<li class="ltx_bibitem" id="B{i}">{label} arXiv:{pid}</li>'
+                   for i, (pid, label) in enumerate(refs))
+    calls = []
+
+    def get(url):
+        path = httpx.URL(url).path
+        calls.append(path)
+        if path == '/html/2610.00001v1':
+            return httpx.Response(200, text=html)
+        if path == '/html/2610.00002v1':
+            return httpx.Response(200, text='No references')
+        if path == '/html/2610.00003v1':
+            return httpx.Response(200, text='<meta name="citation_arxiv_id" content="2610.00003v2">'+html)
+        if path == '/html/2610.00004v1':
+            return httpx.Response(200, text=html, request=httpx.Request('GET', url[:-1]+'2'))
+        return httpx.Response(200, text=f"""<meta name="citation_arxiv_id" content="{path.split('/')[-1]}v1">
+            <meta name="citation_title" content="Control">
+            <div class="submission-history">[v1] Mon, 2 Mar 2026 12:00:00 UTC</div>"""
+            if path == '/abs/2601.00005' else 'challenge')
+
+    expand = CitationExpansion(max_documents=4, max_resolutions=2, known_ids=['arxiv:2601.00001'],
+                               question_aliases={'q1': ['control'], 'q2': ['navigation']})
+    result = expand([*docs[:1], *docs], SimpleNamespace(get=get))
+    assert result['cached_identifiers_not_refetched'] == ['2601.00001']
+    assert result['scheduled_identifiers'] == ['2601.00003', '2601.00005']
+    assert result['unscheduled_identifiers'] == ['2601.00004', '2601.00002']
+    assert result['truncated'] and result['unscheduled_documents'] == docs[-1:]
+    assert len(calls) == 6 and [p.paper_id for p in result['papers']] == ['arxiv:2601.00005']
+    runs = result['source_runs']
+    assert runs[1]['warning'] == 'no_explicit_arxiv_references'
+    assert [r['error'] for r in runs[2:5]] == ['ValueError'] * 3
+    assert runs[-1]['citation_origins'][0]['locator'] == 'B5'
+
+
+def test_arxiv_history_requires_unambiguous_page_identity_and_selected_revision():
+    page = """<meta name="citation_arxiv_id" content="2601.00001v2"><meta name="citation_title" content="Control">
+        <div class="submission-history"><strong>[v2]</strong> Mon, 2 Mar 2026 12:00:00 UTC</div>"""
+    for ident in ('doi:10.404/invalid', '2601.00002', '2601.00001v2'):
+        with pytest.raises(ValueError):
+            arxiv_landing_record(page, ident)
+    valid = page.replace('<strong>', '[v1] Mon, 2 Feb 2026 12:00:00 UTC <strong>')
+    assert arxiv_landing_record(valid, '2601.00001').version == 'v2'
+    with pytest.raises(ValueError, match='mismatch'):
+        arxiv_landing_record(valid + '<meta name="citation_arxiv_id" content="2601.00002v2">', '2601.00001')
+    with pytest.raises(ValueError, match='one-hop'):
+        CitationExpansion(max_resolutions=11)

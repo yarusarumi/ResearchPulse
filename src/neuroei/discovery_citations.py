@@ -53,7 +53,7 @@ class Bibliography(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
-        if tag == 'li' and 'ltx_bibitem' in attrs.get('class', '').split():
+        if tag == 'li' and 'ltx_bibitem' in (attrs.get('class') or '').split():
             self.current = {'locator': attrs.get('id'), 'parts': [], 'links': []}
         if self.current is not None and tag == 'a' and attrs.get('href'):
             self.current['links'].append(attrs['href'])
@@ -68,7 +68,7 @@ class Bibliography(HTMLParser):
             text = clean(' '.join(item['parts']))
             joined = text+' '+' '.join(item['links'])
             # Explicit arXiv URL/label/DOI, never bare body numbers or a guessed title.
-            ids = re.findall(r'(?:arxiv(?:\.org/(?:abs|pdf)/|:\s*)|10\.48550/arxiv\.)('+ARXIV+r')(?:v\d+)?',
+            ids = re.findall(r'(?:arxiv(?:\.org/(?:abs|pdf)/|:\s*)|10\.48550/arxiv\.)('+ARXIV+r')(?:v\d+)?(?![a-z0-9])',
                              joined, re.IGNORECASE)
             self.items.extend({'kind': 'arxiv', 'value': pid, 'locator': item['locator'],
                                'reference_text': text} for pid in dict.fromkeys(ids))
@@ -84,7 +84,8 @@ def arxiv_landing_record(text, identifier):
     fields = page.meta
     identity = fields.get('citation_arxiv_id', [''])[0]
     base = re.sub(r'v\d+$', '', identifier)
-    if re.sub(r'v\d+$', '', identity) != base or not fields.get('citation_title'):
+    if (re.sub(r'v\d+$', '', identity) != base or len(set(fields['citation_arxiv_id'])) != 1
+            or len(set(fields.get('citation_title', []))) != 1 or not fields['citation_title'][0].strip()):
         raise ValueError('Official page identifier/title mismatch')
     history = re.search(r'class="submission-history"[^>]*>(.*?)</div>', text, re.DOTALL)
     dates = {}
@@ -150,7 +151,7 @@ class CitationExpansion:
                 identity = LandingPage()
                 identity.feed(text)
                 declared = identity.meta.get('citation_arxiv_id', [])
-                if declared and declared[0] not in (match[1], match[1]+(match[2] or '')):
+                if declared and (len(set(declared)) != 1 or declared[0] not in (match[1], match[1]+(match[2] or ''))):
                     raise ValueError('Citing document identity/version mismatch')
                 try:
                     effective = str(response.url)

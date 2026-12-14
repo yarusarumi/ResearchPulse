@@ -25,7 +25,7 @@ class _ArticleText(HTMLParser):
         if tag in ('script', 'style'):
             self.ignored = tag
         if tag == 'a' and not self.ignored:
-            href = dict(attrs).get('href', '')
+            href = dict(attrs).get('href') or ''
             if href.startswith(('https://doi.org/', 'https://dx.doi.org/', 'https://arxiv.org/')):
                 self.parts.append(href)
 

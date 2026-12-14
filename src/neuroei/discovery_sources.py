@@ -75,8 +75,9 @@ class DiscoverySources(Sources):
         with self.http.stream('GET', url, params=params, follow_redirects=False) as response:
             attempt['http_status'] = response.status_code
             response.raise_for_status()
-            mime = response.headers.get('content-type', '').lower()
-            if response.status_code != 200 or not any(t in mime for t in media):
+            mime = response.headers.get('content-type', '').partition(';')[0].strip().lower()
+            subtype = mime.rsplit('/', 1)[-1].rsplit('+', 1)[-1]
+            if response.status_code != 200 or (mime not in media and subtype not in media):
                 raise RuntimeError('Journal response type/status unverified')
             parts, size = [], 0
             for chunk in response.iter_bytes():
@@ -111,7 +112,7 @@ class DiscoverySources(Sources):
         self.request_log.append({'endpoint': url, 'byte_limit': byte_limit})
         with self.http.stream('GET', url, follow_redirects=False) as response:
             response.raise_for_status()
-            if response.status_code != 200 or 'text/html' not in response.headers.get('content-type', '').lower():
+            if response.status_code != 200 or response.headers.get('content-type', '').partition(';')[0].strip().lower() != 'text/html':
                 raise ValueError('Official HTML status/type unverified')
             chunks, size = [], 0
             for chunk in response.iter_bytes():

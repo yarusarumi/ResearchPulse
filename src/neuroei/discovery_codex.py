@@ -13,13 +13,13 @@ from .config import LLMConfig, StrictModel
 from .llm import ModelFailure
 from .models import now
 from .sources import normalize_doi
-from .wechat_discovery import canonical_wechat_article, direct_wechat_page, _article
 from .wechat_accounts import WECHAT_ACCOUNTS
+from .wechat_discovery import _article, canonical_wechat_article, direct_wechat_page
 from .wechat_public_copy import PAGES, verify_public_copy
 
 
 class Lead(StrictModel):
-    gap: int
+    gap: int = Field(strict=True)
     url: str = Field(max_length=1000)
     title: str = Field(max_length=300)
     doi: str | None
@@ -42,7 +42,7 @@ def _public_url(value):
 
 
 def _scope(source, paper, sources):
-    from .discovery_pubmed_exact import known_dois
+    from .discovery_pubmed_exact import IDENTITY, known_dois
     from .literature_preferences import source_label
 
     if source == 'arxiv':
@@ -51,7 +51,7 @@ def _scope(source, paper, sources):
         return paper.paper_id.startswith('doi:')
     if source.startswith('journal:'):
         journal = source.split(':', 1)[1]
-        return bool(known_dois([paper.doi or ''], journal))
+        return journal in IDENTITY and paper.doi in known_dois([paper.doi or ''], journal)
     venue = getattr(sources, 'custom_venues', {}).get(source)
     if venue:
         return any(source_label(name.partition(':')[2]) == source_label(venue['name'])
@@ -71,7 +71,7 @@ def _institution_title(url, account, query, sources):
         html = sources.official_html(url, 1_000_000)
     except (httpx.HTTPError, ValueError, RuntimeError, OSError):
         return None
-    match = re.search(r'<title\b[^>]*>([^<]+)</title\s*>', html, re.I)
+    match = re.search(r'<title\b[^>]*>([^<]+)</title\s*>', html, re.IGNORECASE)
     if not match:
         return None
     title = unescape(match[1]).split('--', 1)[0].strip()
@@ -82,14 +82,14 @@ def _institution_title(url, account, query, sources):
 
 def _official_proceedings_record(url, source, sources):
     from .discovery_official_plan import CATALOG
-    from .discovery_proceedings import parse_detail
+    from .discovery_proceedings import _landing, parse_detail
 
     entry = next((row for row in CATALOG if row[0] == source), None)
     if not entry:
         return None
     kind, volume = source.split(':', 1)
     index = entry[3] if kind != 'neurips' else entry[3].split('/'+volume, 1)[0]+'/'+volume+'/'
-    if not url.startswith(index) or not urlsplit(url).path.endswith('.html'):
+    if not url.startswith(index) or not _landing(url):
         return None
     try:
         paper, pdfs, evidence = parse_detail(sources.official_html(url, 1_000_000), url, kind)
@@ -107,7 +107,7 @@ class CodexSourceRecovery:
         self.client = CodexModelClient(LLMConfig(max_tokens=2400, timeout_seconds=120,
             max_calls_per_run=1, request_attempts=1, schema_repair_attempts=0),
             store, 'source-recovery:'+job_id, backend=backend, runner=runner, choice=choice, web_search=True)
-        self.policy = {'version': 'codex-public-source-recovery-v2', 'max_sources': 4,
+        self.policy = {'version': 'codex-public-source-recovery-v3', 'max_sources': 4,
                        'max_leads': 8, 'model': self.client.config.model,
                        'reasoning_effort': self.client.config.reasoning_effort}
 
@@ -124,6 +124,9 @@ class CodexSourceRecovery:
             row.get('source_label') or row['source'] for row in selected]},
             'status': 'empty', 'count': 0, 'error': None, 'truncated': len(gaps) > len(selected),
             'fetched_at': now(), 'coverage_complete': False, 'search_lanes': []}
+        if should_stop():
+            audit.update(status='failed', error='canceled_by_user')
+            return [], [], audit
         if not self.client.remaining():
             audit.update(status='failed', error='web_recovery_budget')
             return [], [], audit
@@ -154,13 +157,15 @@ class CodexSourceRecovery:
             if should_stop() or not 0 <= lead.gap < len(selected) or not (url := _public_url(lead.url)):
                 continue
             scope = selected[lead.gap]['source']
+            original = canonical_wechat_article(url) if scope.startswith('wechat:') else None
+            url = original or url
             if (scope, url) in seen:
                 continue
             seen.add((scope, url))
             row = {'source': scope, 'url': url, 'title': lead.title, 'verification': 'lead_only'}
             audit['search_lanes'].append(row)
             if scope.startswith('wechat:'):
-                if original := canonical_wechat_article(url):
+                if original:
                     name = scope.split(':', 1)[1]
                     page = direct_wechat_page(original)
                     if page and (article := _article(page, {'name': name}, original, request['queries'], request)):
@@ -182,7 +187,10 @@ class CodexSourceRecovery:
                 continue
             doi = normalize_doi(lead.doi) if lead.doi else None
             arxiv = lead.arxiv_id or ''
-            if scope == 'arxiv' and re.fullmatch(r'\d{4}\.\d{4,5}(?:v\d+)?', arxiv):
+            if scope == 'arxiv':
+                match = re.fullmatch(r'(\d{4}\.\d{4,5})(v[1-9]\d*)?', arxiv)
+                if not match:
+                    continue
                 kind, identifier = 'arxiv', arxiv
             elif doi and re.fullmatch(r'10\.\d{4,9}/[^\s?#]+', doi):
                 kind, identifier = 'doi', doi
@@ -194,7 +202,7 @@ class CodexSourceRecovery:
                 continue
             for paper in found:
                 exact = (paper.doi == identifier if kind == 'doi' else
-                         paper.paper_id.removeprefix('arxiv:') == re.sub(r'v\d+$', '', identifier))
+                         paper.paper_id == 'arxiv:'+match[1] and (not match[2] or paper.version == match[2]))
                 if exact and _scope(scope, paper, sources):
                     papers.append(paper.model_copy(update={'sources': [*paper.sources, 'codex-web-recovery']}))
                     row.update(verification='verified_metadata', title=paper.title[:300])

@@ -413,7 +413,8 @@ class Sources:
                 try:
                     papers, total = self._arxiv_papers(core_expression, since, until)
                 except httpx.HTTPError:
-                    papers, total = [], 0
+                    # The expanded search failed. Do not report verified zero coverage.
+                    return [], True
         truncated = total > len(papers)
         if papers:
             papers, dropped = _filter_candidates(papers, query)
@@ -524,12 +525,15 @@ class Sources:
             cached_page = data is not None
             if data is None:
                 data = self.get(f"https://api.biorxiv.org/details/biorxiv/{since}/{until}/{cursor}/json").json()
-            if not data.get("messages"):
+            messages = data.get("messages") if isinstance(data, dict) else None
+            if not isinstance(messages, list) or not messages or not isinstance(messages[0], dict):
                 raise ValueError("bioRxiv returned no page status")
-            message = data["messages"][0]
+            message = messages[0]
             if message.get("status") not in ("ok", None):
                 raise ValueError("bioRxiv returned error status")
-            total = int(message.get("total", 0))
+            total = int(str(message["total"]))
+            if total < 0:
+                raise ValueError("Invalid bioRxiv result count")
             entries = data["collection"]
             if not isinstance(entries, list):
                 raise ValueError('bioRxiv collection is not a list')  # noqa: TRY004 - invalid remote payload
@@ -542,7 +546,10 @@ class Sources:
                     continue
                 # The version date is authoritative; dates embedded in old DOIs are not.
                 published = _biorxiv_date(item.get("date"))
-                if published is None or not start <= published <= end:
+                if published is None:
+                    omitted = True
+                    continue
+                if not start <= published <= end:
                     continue
                 text = (item["title"] + " " + item["abstract"]).lower()
                 scanned.append((item, text))

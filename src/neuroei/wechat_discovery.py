@@ -8,9 +8,9 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
+from .literature_preferences import DEFAULT_WECHAT_ARTICLE_LIMIT
 from .media import related_identifiers
 from .models import now
-from .literature_preferences import DEFAULT_WECHAT_ARTICLE_LIMIT
 from .wechat_accounts import WECHAT_ACCOUNTS, WECHAT_FEEDS
 
 MAX_QUERIES = 3
@@ -90,13 +90,14 @@ def direct_wechat_page(url):
 def _article(page, account, url, queries, request):
     text = page['content']
     title = page['title'].strip()
-    head = text[:1500]
     if not matches_account(page, account['name']) or _NON_RESEARCH.match(title):
         return None
     matched = _relevance(title+'\n'+text, queries)
     exclusions = request.get('constraints', {}).get('exclusions', [])
     if not matched or any(_plain(term) in _plain(title+'\n'+text) for term in exclusions if term.strip()):
         return None
+    # Only the metadata before the verified article heading can supply its timestamp.
+    head = text[:_page_metadata(text)[0].start()]
     stamp = re.search(r'^\s*发布时间\s*[:：]\s*(\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2}))?)\s*$', head, re.MULTILINE)
     published = None
     if stamp:
@@ -123,7 +124,8 @@ def discover_wechat_accounts(request, web, *, accounts=WECHAT_ACCOUNTS, should_s
     from .discovery_web import WebBudgetExceeded
     from .wechat_feed import read_wechat_feed
 
-    queries = list(dict.fromkeys(q.strip() for q in request['queries'] if q.strip()))[:MAX_QUERIES]
+    terms = list(dict.fromkeys(q.strip() for q in request['queries'] if q.strip()))
+    queries = terms[:MAX_QUERIES]
     if not queries:
         return [], []
     runs, articles, seen = [], [], {}
@@ -151,7 +153,7 @@ def discover_wechat_accounts(request, web, *, accounts=WECHAT_ACCOUNTS, should_s
                                 for article in matched[:article_limit])
                 runs.append({'source': 'wechat:'+name, 'query': {'terms': queries}, 'since': None, 'until': day,
                     'status': 'partial', 'count': min(len(matched), article_limit), 'error': None,
-                    'truncated': len(matched) > article_limit, 'coverage_complete': False,
+                    'truncated': len(matched) > article_limit or len(terms) > MAX_QUERIES, 'coverage_complete': False,
                     'fetched_at': now(), 'effective_requests': requests})
                 continue
         for query in queries if web else []:
@@ -238,7 +240,7 @@ def discover_wechat_accounts(request, web, *, accounts=WECHAT_ACCOUNTS, should_s
         articles.extend(accepted)
         runs.append({'source': 'wechat:'+account['name'], 'query': {'terms': queries}, 'since': None, 'until': day,
             'status': 'partial' if accepted or not errors else 'failed', 'count': len(accepted),
-            'truncated': len(ordered) > article_limit or len(request['queries']) > MAX_QUERIES,
+            'truncated': len(ordered) > article_limit or len(terms) > MAX_QUERIES,
             'error': ';'.join(dict.fromkeys(errors)) or None, 'fetched_at': now(), 'coverage_complete': False,
             'effective_requests': requests, 'search_lanes': pending, 'blocked_articles': blocked[:2]})
     return runs, articles

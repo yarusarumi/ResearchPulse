@@ -1,7 +1,12 @@
 """Raw Atom, public article and timed caption boundaries. No media account is contacted."""
+from types import SimpleNamespace
+from urllib.parse import urlencode
+from xml.sax.saxutils import escape
+
 import httpx
 import pytest
 
+from neuroei import wechat_feed
 from neuroei.media_sources import (
     MediaInput,
     MediaSegment,
@@ -10,6 +15,7 @@ from neuroei.media_sources import (
     parse_timed_transcript,
     parse_youtube_feed,
 )
+from neuroei.wechat_discovery import canonical_wechat_article, direct_wechat_page, discover_wechat_accounts
 
 CHANNEL = 'UC' + 'a' * 22
 VIDEO = 'ab-CD012345'
@@ -214,3 +220,123 @@ def test_blank_metadata_and_segments():
     assert MediaInput(**SCOPE, **META, published_at=' ').published_at is None
     with pytest.raises(ValueError):
         MediaSegment(text=' ')
+
+
+FEED_NAME = 'PaperWeekly'
+FEED_ID, BIZ = wechat_feed.WECHAT_FEEDS[FEED_NAME]
+SHARE = 'https://mp.weixin.qq.com/s/fixture1'
+WIRE = {'queries': ['world model'], 'mode': 'direction_daily', 'as_of': '2026-12-10T08:00:00+08:00',
+        'publication_window': {'since': '2026-12-09T00:00:00+08:00', 'until': '2026-12-10T00:00:00+08:00'}}
+
+
+def feed_link(mid=1, publisher=BIZ):
+    return 'https://mp.weixin.qq.com/s?' + urlencode({'__biz': publisher, 'mid': mid, 'idx': 1, 'sn': 'a'*32})
+
+
+def rss_item(link, *, body='', date='Wed, 9 Dec 2026 15:00:00 GMT', title='世界模型'):
+    return (f'<item><title>{title}</title><link>{escape(link)}</link><pubDate>{date}</pubDate>'
+            f'<content:encoded><![CDATA[{body or "长篇研究文章。" * 40}]]></content:encoded></item>')
+
+
+def rss(*items):
+    return ('<rss xmlns:content="http://purl.org/rss/1.0/modules/content/"><channel>'
+            f'<title>{FEED_NAME}</title>' + ''.join(items) + '</channel></rss>')
+
+
+def read_feed(data):
+    def reply(req):
+        assert str(req.url) == f'https://wechat2rss.xlab.app/feed/{FEED_ID}.xml'
+        return httpx.Response(200, text=data)
+    return wechat_feed.read_wechat_feed(FEED_NAME, transport=httpx.MockTransport(reply))
+
+
+@pytest.mark.parametrize('suffix', ['&idx=2', '&sn=', '&mid=1234', '&extra=1'*21])
+def test_wechat_share_parameters_cannot_override_the_publisher_or_post(suffix):
+    assert canonical_wechat_article(feed_link()+suffix) is None
+
+
+def test_feed_filters_unknown_publishers_and_orders_by_beijing_window_before_limit(monkeypatch):
+    body = ('<script>10.1234/foreign</script><style>arXiv:2612.00001</style>'
+            '<a href="https://doi.org/10.1234/Study">原文</a>' + '世界模型研究。'*30)
+    pages = read_feed(rss(
+        rss_item(feed_link(1), date='Wed, 9 Dec 2026 16:00:00 GMT'),
+        rss_item(feed_link(2) + '&tracking=unused', body=body),
+        rss_item(feed_link(2), title='Duplicate'), rss_item(feed_link(3, 'ForeignPublisher')),
+        rss_item(SHARE), rss_item(feed_link(4), body='short'), rss_item(feed_link(5), date='n/a'),
+        rss_item(feed_link(6), title='招聘：世界模型'), rss_item(feed_link(7), title='世界模型 排除项')))
+    assert list(pages) == [feed_link(i) for i in (1, 2, 5, 6, 7)]
+    monkeypatch.setattr(wechat_feed, 'read_wechat_feed', lambda _: pages)
+    wire = dict(WIRE, constraints={'exclusions': ['排除项']}, queries=['world model', 'A', 'B', 'C'])
+    runs, articles = discover_wechat_accounts(wire, None, accounts=[{'name': FEED_NAME}], article_limit=2)
+    assert [(a['url'], a['in_daily_window']) for a in articles] == [(feed_link(2), True), (feed_link(1), False)]
+    assert articles[0]['identifiers'] == [{'kind': 'doi', 'value': '10.1234/study'}]
+    assert runs[0]['truncated'] and runs[0]['count'] == 2 and not runs[0]['error']
+    assert all('content' not in a for a in articles)
+
+
+def test_feed_missing_href_does_not_abort_other_articles_or_hide_query_truncation(monkeypatch):
+    pages = read_feed(rss(rss_item(feed_link(), body='<a href>broken</a>' + '世界模型。'*40)))
+    monkeypatch.setattr(wechat_feed, 'read_wechat_feed', lambda _: pages)
+    runs, articles = discover_wechat_accounts(dict(WIRE, queries=['world model', 'x', 'y', 'z']),
+                                              None, accounts=[{'name': FEED_NAME}])
+    assert len(articles) == 1 and runs[0]['truncated']
+
+
+@pytest.mark.parametrize('raw', ['<!DOCTYPE rss><rss/>', '<rss><channel>', '<rss><channel><title>Other</title></channel></rss>'])
+def test_bad_rss_is_a_source_failure_instead_of_an_empty_result(raw, monkeypatch):
+    with pytest.raises(ValueError):
+        read_feed(raw)
+    monkeypatch.setattr(wechat_feed, '_MAX_FEED_BYTES', 10)
+    with pytest.raises(ValueError, match='size limit'):
+        read_feed(raw)
+
+
+@pytest.mark.parametrize(('title', 'body', 'kind'), [
+    ('微信公众平台', '当前环境异常，请重试', 'blocked'),
+    ('世界模型', '# 世界模型\n未标明作者', 'pending'),
+    ('世界模型', '作者：Other\n# 世界模型\n普通文章', 'unverified'),
+])
+def test_provider_recovery_separates_challenge_and_unverified_attribution(monkeypatch, title, body, kind):
+    def unavailable(_):
+        raise httpx.ReadTimeout('private')
+    monkeypatch.setattr(wechat_feed, 'read_wechat_feed', unavailable)
+    web = SimpleNamespace(search=lambda *a, **k: {'results': [{'url': SHARE, 'title': '世界模型'}]},
+                          fetch_wechat_article=lambda _: {'title': title, 'content': body})
+    runs, articles = discover_wechat_accounts(WIRE, web, accounts=[{'name': FEED_NAME}])
+    assert not articles and runs[0]['status'] == 'failed'
+    assert bool(runs[0]['blocked_articles']) == (kind == 'blocked')
+    assert bool(runs[0]['search_lanes']) == (kind == 'pending')
+    assert 'private' not in str(runs)
+
+
+def test_body_cannot_supply_publication_stamp_or_replace_the_heading(monkeypatch):
+    def fetch(url):
+        assert url == SHARE
+        return {'status': 'ok', 'items': [{'title': '世界模型', 'author': 'Fixture',
+                 'text': '发布时间：2026-12-09T01:00:00Z\n其他论文。'}]}
+    monkeypatch.setattr('neuroei.media_sources.fetch_wechat_article', fetch)
+    assert direct_wechat_page(SHARE+'?tracking=1') is None
+    _, articles = discover_wechat_accounts(WIRE, None, direct_fetch=direct_wechat_page,
+                                            accounts=[{'name': 'Fixture', 'identifier': SHARE}])
+    assert articles[0]['published_at'] is articles[0]['in_daily_window'] is None
+
+
+def test_search_timeout_continues_to_fresh_article_and_records_http_errors():
+    links = [SHARE, SHARE+'x']
+    def search(query, *, count):
+        if '世界模型' in query:
+            return {'results': [{'url': url} for url in links]}
+        raise httpx.ReadTimeout('offline')
+    def fetch(url):
+        if url == SHARE:
+            raise httpx.HTTPStatusError('private', request=httpx.Request('GET', url), response=httpx.Response(429))
+        return {'title': '世界模型', 'content': '作者：Fixture\n发布时间：2026-99-10\n# 世界模型\n正文'}
+
+    web = SimpleNamespace(search=search, fetch_wechat_article=fetch)
+    accounts = [{'name': 'Fixture'}]
+    runs, articles = discover_wechat_accounts(dict(WIRE, queries=['world model', 'control']), web, accounts=accounts)
+    assert len(articles) == 1 and articles[0]['published_at'] is None
+    assert runs[0]['status'] == 'partial' and runs[0]['effective_requests'][-2]['http_status'] == 429
+    assert 'ReadTimeout' in runs[0]['error']
+    assert discover_wechat_accounts(WIRE, web, accounts=accounts, should_stop=lambda: True) == ([], [])
+    assert discover_wechat_accounts(dict(WIRE, queries=[' ']), web, accounts=accounts) == ([], [])

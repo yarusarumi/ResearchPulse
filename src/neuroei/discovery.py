@@ -17,7 +17,7 @@ from .discovery_sources import publication_basis
 from .sources import normalize_doi
 
 TZ = ZoneInfo('Asia/Shanghai')
-POLICY = 'discovery-v1.11-question-evidence'
+POLICY = 'discovery-v1.12-distinct-media-leads'
 
 
 def keys(paper):
@@ -71,7 +71,15 @@ def candidate(group, fulltext_candidates=None, official_evidence=None):
     dated = [p for p in ordered if publication_basis(p) and p.published]
     # Earliest known publication across manifestations prevents a later journal issue
     # turning a known preprint into a new daily paper.
-    dated.sort(key=lambda p: p.published)
+    def publication_order(paper):
+        try:
+            stamp = datetime.fromisoformat(paper.published)
+        except ValueError:
+            return (True, '')
+        # Compare instants in a common zone. Date-only records retain their precision.
+        return False, stamp.astimezone(TZ).isoformat() if stamp.tzinfo else paper.published
+
+    dated.sort(key=publication_order)
     date_paper = dated[0] if dated else None
     canonical_id = 'arxiv:'+arxiv if arxiv else 'doi:'+doi if doi else first.paper_id
     return Candidate(paper_id=canonical_id, paper_version=version(first),
@@ -101,7 +109,9 @@ def window(request):
         until = request.as_of.astimezone(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
         if request.constraints.get('window_policy') == 'recent_90d':
             days = request.constraints.get('window_days', 90)
-            since = until - timedelta(days=int(days))
+            if type(days) is not int or not 1 <= days < until.toordinal():
+                raise ValueError('window_days must be a positive integer within the supported date range')
+            since = until - timedelta(days=days)
             if request.publication_window and (request.publication_window.since != since
                                               or request.publication_window.until != until):
                 raise ValueError('Recent direction window must match its declared rolling range')
@@ -194,6 +204,23 @@ def already_recommended(paper, history):
                for key, version in identities for old_key, old_version in history)
 
 
+def complementary_reference(primary, rows):
+    """Only fill a remaining gap with one measured contrast for an answered question."""
+    core, partial = set(), set()
+    for row in primary:
+        review = row.get('applicability_review') or {}
+        if review.get('applicability') == 'direct':
+            (core if review.get('coverage') == 'core' else partial).update(row['question_ids'])
+    missing = core - partial
+    for row in rows:
+        review = row.get('applicability_review') or {}
+        if (review.get('applicability') == 'reference' and review.get('coverage') == 'complementary'
+                and (review.get('decision') or '').strip() and (review.get('experiment_quote') or '').strip()
+                and missing.intersection(row['question_ids'])):
+            return row
+    return None
+
+
 def select_recommendations(request, rows):
     """PaperFlow order remains the tie-breaker; bootstrap first covers evidenced routes."""
     limit = request.max_recommendations
@@ -203,19 +230,8 @@ def select_recommendations(request, rows):
             return rows[:min(1, limit)]
         # Add a measured comparison only where a narrower answer is still missing.
         if len(primary) < limit:
-            core, partial = set(), set()
-            for row in primary:
-                review = row.get('applicability_review', {})
-                if review.get('applicability') == 'direct':
-                    (core if review.get('coverage') == 'core' else partial).update(row['question_ids'])
-            missing = core - partial
-            for row in rows:
-                review = row.get('applicability_review', {})
-                if (review.get('applicability') == 'reference' and review.get('coverage') == 'complementary'
-                        and (review.get('decision') or '').strip() and (review.get('experiment_quote') or '').strip()
-                        and missing.intersection(row['question_ids'])):
-                    return [*primary, row]
-            return primary
+            comparison = complementary_reference(primary, rows)
+            return [*primary, comparison] if comparison else primary
         if len(primary) == limit or limit <= 1 or len(request.research_questions) == 1:
             return primary[:limit]
         # Keep the top result. Prefer the next direct match covering a new question,
@@ -453,22 +469,35 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
         runs.append(run)
     leads = [(lead['source_ref'], x) for lead in media_leads for x in lead['identifiers']]
     leads.extend((article['url'], x) for article in recovered_articles for x in article['identifiers'])
-    if len(leads) > 10:
+    distinct = {}
+    for ref, identifier in leads:
+        if (not isinstance(identifier, dict) or not isinstance(identifier.get('kind'), str)
+                or not isinstance(identifier.get('value'), str)):
+            warnings.append('invalid_media_identifier')
+            continue
+        kind, value = identifier['kind'], identifier['value']
+        key = (kind, normalize_doi(value) if kind == 'doi' else value)
+        _, refs = distinct.setdefault(key, (identifier, []))
+        if ref not in refs:
+            refs.append(ref)
+    if len(distinct) > 10:
         warnings.append('media_identifier_limit_truncated')
-    for ref, identifier in leads[:10]:
+    for identifier, refs in list(distinct.values())[:10]:
         if stopped():
             break
         try:
             found = sources.resolve(identifier['kind'], identifier['value'])
             for paper in found:
-                paper.sources.append('media_lead:'+str(ref))
+                paper.sources.extend('media_lead:'+str(origin) for origin in refs)
             raw.extend(found)
-            runs.append({'source': 'media_identifier', 'source_ref': ref, 'query': identifier,
+            runs.append({'source': 'media_identifier', 'source_ref': refs[0], 'source_refs': refs,
+                         'query': identifier,
                          'since': None, 'until': None, 'status': 'ok' if found else 'empty',
                          'count': len(found), 'truncated': False, 'error': None,
                          'fetched_at': datetime.now(TZ).isoformat(), 'coverage_complete': False})
         except (ValueError, RuntimeError, OSError, httpx.HTTPError, ET.ParseError, KeyError, TypeError) as exc:
-            runs.append({'source': 'media_identifier', 'source_ref': ref, 'query': identifier,
+            runs.append({'source': 'media_identifier', 'source_ref': refs[0], 'source_refs': refs,
+                         'query': identifier,
                          'status': 'failed', 'count': 0, 'error': type(exc).__name__,
                          'truncated': False, 'since': None, 'until': None,
                          'fetched_at': datetime.now(TZ).isoformat(), 'coverage_complete': False})

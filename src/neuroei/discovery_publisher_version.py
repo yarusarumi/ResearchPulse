@@ -24,7 +24,7 @@ class Page(HTMLParser):
         attrs = dict(attrs)
         if tag == 'meta':
             key = (attrs.get('name') or attrs.get('property') or '').casefold()
-            self.meta.setdefault(key, set()).add(attrs.get('content', ''))
+            self.meta.setdefault(key, set()).add(attrs.get('content') or '')
         if tag == 'tr':
             self.row = {'cells': [], 'links': []}
         if tag in ('td', 'th') and self.row is not None:
@@ -217,7 +217,8 @@ class MdpiOriginalVorResolver:
             if response.status_code != 200:
                 record['reason'] = 'official_access_denied' if response.status_code in (403, 429) else 'official_source_failed'
                 return paper
-            if str(response.url) != target or 'text/html' not in response.headers.get('content-type', '').lower():
+            mime = response.headers.get('content-type', '').partition(';')[0].strip().lower()
+            if str(response.url) != target or mime != 'text/html':
                 record['reason'] = 'official_response_url_or_type_unverified'
                 return paper
             pages.append(response.text)
