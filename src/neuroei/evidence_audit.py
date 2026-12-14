@@ -16,12 +16,10 @@ from collections import Counter
 
 from pydantic import ValidationError
 
-from .grounded import GroundedItem, grounding_check
+from .grounded import GATE_VERSION, GroundedItem, check_quoted_numbers, grounding_check
 from .models import Claim, EvidenceRecord, PaperRecord, ProjectProfile, Verdict
-from .verification import check_numbers
 
 METHOD = "source-span-label-scope-gates-v2"
-GATE_VERSION = "grounding-gates-v3-paraphrase"
 
 
 def _issue(issues, claim_index, code):
@@ -153,7 +151,7 @@ def _check_claim(entry, index, claim_ok, identity_ok, known, usable, unusable, q
     for reason in grounding_check(item, usable, paraphrase=paraphrase)["reasons"]:
         _issue(issues, index, reason)
         ok = False
-    numeric = check_numbers(item.claim, [usable[eid] for eid in item.claim.evidence_ids])
+    numeric = check_quoted_numbers(item, usable)
     if numeric["status"] == "missing_numeric_literals":
         _issue(issues, index, "missing_numeric_literals")
         ok = False
@@ -196,7 +194,10 @@ def audit_analysis(analysis: dict, profile: ProjectProfile, paper: PaperRecord, 
     question_ids = {fact.id for fact in profile.facts if fact.kind == "question"}
 
     if paraphrase is None:
-        paraphrase = analysis.get("gate_version") == GATE_VERSION
+        paraphrase = analysis.get("gate_version") in (
+            GATE_VERSION, "grounding-gates-v3-paraphrase", "grounding-gates-v4-comparison-ellipsis",
+            "grounding-gates-v5-quantity-boundaries",
+        )
     passing = support_spans = 0
     for position, entry in enumerate(raw_accepted):
         index = indexes[position]

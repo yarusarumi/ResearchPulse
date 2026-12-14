@@ -200,8 +200,6 @@ def resolve_indexed_open_version(store, paper, request, lookup, *, transport=Non
                 proof = verify_landing(client, paper, location)
                 url = proof['pdf_url']
                 data = download_official_pdf(url, transport=transport, max_bytes=OPEN_PDF_MAX_BYTES)
-                if b'%%EOF' not in data[-8192:]:
-                    raise ValueError('Public PDF has no end marker')
             except (httpx.HTTPError, ValueError) as exc:
                 failure = exc
                 continue
@@ -378,7 +376,7 @@ def verify_pdf_front_page(data, paper):
 
     title = compact(paper['title'])
     if not title or title not in compact(front) or not re.search(
-            r'(?<![\w.])'+re.escape(paper['doi'])+r'(?=$|[\s,;)]|\.(?:\s|$))', front, re.I):
+            r'(?<![\w.])'+re.escape(paper['doi'])+r'(?=$|[\s,;)]|\.(?:\s|$))', front, re.IGNORECASE):
         raise ValueError('Publisher PDF front-page identity mismatch')
 
 
@@ -397,6 +395,8 @@ def resolve_mdpi_sensors_pdf(store, paper, request, *, transport=None):
 
 def acquired_proceedings_pdf_url(paper):
     from .discovery_contract import Candidate
+    from .sources import paper_title_key
+
     official_document_locator, _ = official_document_helpers(paper)
     receipts = [s for s in paper.get('sources', []) if s.get('source') == 'official-pdf-acquisition']
     if len(receipts) != 1:
@@ -412,8 +412,8 @@ def acquired_proceedings_pdf_url(paper):
         locator = {'landing_url': 'https://doi.org/'+paper['doi'], 'pdf_candidates': [expected]} if expected else None
     else:
         locator = official_document_locator(Candidate.model_validate(paper))
-    if proof.get('kind') in ('mdpi-sensors-pdf-front-page', 'crossref-aircc-pdf-front-page') and (
-            proof.get('doi') != paper['doi'] or proof.get('title') != paper['title']):
+    if (paper_title_key(proof.get('title')) != paper_title_key(paper['title'])
+            or (paper.get('doi') and proof.get('doi') != paper['doi'])):
         return None
     if (not locator or receipt.get('paper_id') != paper['paper_id'] or receipt.get('url') != locator['landing_url']
             or proof.get('landing_url') != locator['landing_url'] or receipt.get('paper_version') != paper['paper_version']
@@ -474,6 +474,9 @@ def official_fulltext(store, paper, request, *, transport=None, cached_only=Fals
         with path.open('rb') as stream:
             if path.stat().st_size != saved['bytes'] or stream.read(5) != b'%PDF-':
                 raise ValueError('Cached fulltext incomplete')
+            stream.seek(max(0, saved['bytes'] - 8192))
+            if b'%%EOF' not in stream.read():
+                raise ValueError('Cached fulltext incomplete')
         if ACQUIRED_PDF.fullmatch(version) and sha256(path.read_bytes()).hexdigest() != version.split(':', 1)[1]:
             raise ValueError('Cached PDF content version mismatch')
         return path
@@ -498,7 +501,7 @@ def download_official_pdf(url, *, transport=None, accept='application/pdf', max_
     with (httpx.Client(timeout=30, follow_redirects=False, transport=transport) as client,
           client.stream('GET', url, headers={'Accept-Encoding': 'identity', 'Accept': accept}) as response):
         response.raise_for_status()  # No redirect can silently substitute an unversioned document.
-        if response.status_code != 200:
+        if response.status_code != 200 or 'content-range' in response.headers:
             raise ValueError('Full PDF response required')
         expected = int(response.headers.get('content-length', '0'))
         if expected > max_bytes:
@@ -508,7 +511,7 @@ def download_official_pdf(url, *, transport=None, accept='application/pdf', max_
             data.extend(chunk)
             if len(data) > max_bytes:
                 raise ValueError('Fulltext exceeds size budget')
-    if not data.startswith(b'%PDF-') or (expected and len(data) != expected):
+    if not data.startswith(b'%PDF-') or b'%%EOF' not in data[-8192:] or (expected and len(data) != expected):
         raise ValueError('Incomplete or non-PDF fulltext')
     return bytes(data)
 

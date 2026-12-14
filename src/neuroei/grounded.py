@@ -104,7 +104,7 @@ def paraphrase_reason(claim_text, quotes):
     return None
 
 
-GATE_VERSION = "grounding-gates-v5-quantity-boundaries"
+GATE_VERSION = "grounding-gates-v6-quoted-quantities"
 EXTRACTION_VERSION = "located-quality-v2"
 
 
@@ -172,6 +172,13 @@ def grounding_check(item, by_id, *, paraphrase=True):
         "limitation": "Literal spans and labels cannot prove entailment, causal interpretation or complete coverage"}
 
 
+def check_quoted_numbers(item, by_id):
+    """An unrelated number elsewhere on the page cannot substantiate the selected quote."""
+    spans = [by_id[s.evidence_id].model_copy(update={"text": s.quote})
+             for s in item.supports if s.evidence_id in by_id]
+    return check_numbers(item.claim, spans)
+
+
 def regate_analysis(result):
     """Re-evaluate deterministic checks without changing claims or model verdicts."""
     by_id = {e.evidence_id: e for e in map(EvidenceRecord.model_validate, result["evidence"])}
@@ -181,7 +188,7 @@ def regate_analysis(result):
     for original in candidates:
         item = GroundedItem.model_validate({"claim": original["claim"], **original["grounding"]})
         check = grounding_check(item, by_id)
-        numeric = check_numbers(item.claim, [by_id[eid] for eid in item.claim.evidence_ids])
+        numeric = check_quoted_numbers(item, by_id)
         updated = {**original, "grounding_check": check, "numeric_check": numeric}
         if original["verification"]["support"] == "supported" and check["status"] != "rejected" and numeric["status"] != "missing_numeric_literals":
             kept.append(updated)
@@ -298,7 +305,7 @@ def analyze_grounded(client, profile, paper, evidence, question):
     kept, rejected = [], []
     for verdict in verdicts.verdicts:
         item = analysis.items[verdict.claim_index]
-        numeric = check_numbers(item.claim, [by_id[eid] for eid in item.claim.evidence_ids])
+        numeric = check_quoted_numbers(item, by_id)
         record = {"claim": item.claim.model_dump(), "verification": verdict.model_dump(), "numeric_check": numeric,
             "grounding": item.model_dump(exclude={"claim"}), "grounding_check": checks[verdict.claim_index],
             "citation_repairs": repairs[verdict.claim_index]}

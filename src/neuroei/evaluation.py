@@ -18,7 +18,8 @@ def validate_review(payload, manifest, profile_version):
         raise ValueError('Manifest pool ID must be a non-empty string')
     if type(profile_version) is not str or not profile_version:
         raise ValueError('Expected profile version must be a non-empty string')
-    if payload.get('pool_id') != manifest['pool_id'] or payload.get('profile_version') != profile_version:
+    if (payload.get('pool_id') != manifest['pool_id'] or payload.get('profile_version') != profile_version
+            or manifest.get('profile_version', profile_version) != profile_version):
         raise ValueError('Review pool/profile version mismatch')
     reviewer = payload.get('reviewer')
     if payload.get('human_review_attested') is not True or type(reviewer) is not str or not reviewer.strip():
@@ -73,6 +74,7 @@ def evaluate_benchmark(benchmark, review, manifest, benchmark_mapping, profile_v
     if not isinstance(methods, dict) or not methods:
         raise ValueError('Completed benchmark must contain methods')
 
+    versions = {row['paper_id']: row['version'] for row in benchmark_mapping.values()}
     output_methods = {}
     for name, method in methods.items():
         if type(name) is not str or not name:
@@ -93,8 +95,10 @@ def evaluate_benchmark(benchmark, review, manifest, benchmark_mapping, profile_v
             raise ValueError('Completed benchmark method needs non-empty ranking rows')
         ranked_ids = []
         for row in ranking:
-            if not isinstance(row, dict) or 'paper_id' not in row:
-                raise ValueError('Ranking rows must contain paper IDs')
+            if not isinstance(row, dict) or not isinstance(row.get('paper_id'), str):
+                raise ValueError('Ranking rows must contain paper IDs')  # noqa: TRY004 - review contract
+            if any(row[key] != versions.get(row['paper_id']) for key in ('version', 'paper_version') if key in row):
+                raise ValueError('Ranking paper version differs from the reviewed manifest')
             ranked_ids.append(row['paper_id'])
         output_methods[name] = {'status': status,
                                 'evaluation': relevance_metrics(ranked_ids, labels, k=k)}

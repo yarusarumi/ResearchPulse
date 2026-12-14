@@ -3,6 +3,7 @@
 A proposal states what the user would pre-register before running anything. The
 renderer is deterministic Markdown and never claims an experiment was executed.
 """
+import math
 import re
 from typing import Annotated, Literal
 
@@ -28,6 +29,14 @@ class ExperimentDesign(StrictModel):
     primary_control: NonBlankStr | None = None
     secondary_controls: list[NonBlankStr] = Field(default_factory=list, max_length=4)
 
+    @field_validator("minimum_effect")
+    @classmethod
+    def _effect_magnitude(cls, value):
+        number = _number(value)
+        if number is not None and number < 0:
+            raise ValueError("最小实际差异应为非负幅度，改善方向单独指定")
+        return value
+
     @field_validator("*")
     @classmethod
     def _not_blank(cls, value):
@@ -42,7 +51,7 @@ _REGIMES = {"equal_reconstruction_quality": "同等重建质量",
             "equal_training_updates": "同等训练更新次数（不等于计算成本相同）",
             "equal_demonstration_count": "同等示范数量",
             "other": "其他（需在建议中说明）"}
-_NUMBER = re.compile(r"\s*(-?\d+(?:\.\d+)?)\s*")
+_NUMBER = re.compile(r"\s*([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*")
 # Only the named metric itself counts; a bare "latent rollout" method mention does not.
 _LRC_METRIC = re.compile(
     r"(?<![A-Za-z0-9])LRC(?![A-Za-z0-9])|latent[\s-]*rollout\s+consistency", re.IGNORECASE)
@@ -148,13 +157,17 @@ def _main_claims(text, ignore=()):
 def _number(value):
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return float(value)
     if isinstance(value, str):
-        match = _NUMBER.fullmatch(value)
-        if match:
-            return float(match.group(1))
-    return None
+        value = value.replace("−", "-")
+        if not _NUMBER.fullmatch(value):
+            return None
+    elif not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def _interval(design):
@@ -221,7 +234,8 @@ def _control_issues(raw, item, scope):
         return issues
     primary_name = next(iter(primary_families), None)
     secondary_families = _identities(secondary_text)
-    if primary_name is not None and primary_name in secondary_families:
+    if ((primary_name is not None and primary_name in secondary_families)
+            or any(primary.strip().casefold() == control.strip().casefold() for control in secondary)):
         issues.append("secondary_controls 重复了主对照口径；其他对照必须检验不同问题。")
     claims = _main_claims(text + " " + str(scope.get("budget_control", "")),
                           ignore=set(secondary_families))
@@ -239,6 +253,9 @@ def proposal_issues(item):
         return []
     issues = []
     scope = item.get("experiment_scope") or {}
+    if not isinstance(scope, dict) or not all(isinstance(item.get(key, ""), str)
+                                              for key in ("text", "conditions_and_limits")):
+        return ["实验建议正文或适用范围格式无效，请重新生成。"]
     raw = item.get("experiment_design")
     if not raw:
         issues.append("实验建议缺少待预注册的实验设计（primary_metric、improvement_direction、"
@@ -256,8 +273,10 @@ def proposal_issues(item):
             metric = str(raw.get("primary_metric", ""))
             # Narrow known-metric guard only; arbitrary metrics keep their own definitions.
             lrc = _LRC_METRIC.search(metric)
-            explicit_loss = re.search(r"1\s*[-−]\s*(?:LRC|latent[\s-]*rollout\s+consistency)", metric,
+            explicit_loss = re.search(r"(?<![\d.])1\s*[-−]\s*(?:LRC|latent[\s-]*rollout\s+consistency)", metric,
                                       re.IGNORECASE)
+            if lrc and explicit_loss and raw.get("improvement_direction") != "lower_is_better":
+                issues.append("1-LRC 损失越低越好，请核对改善方向。")
             if lrc and not explicit_loss and raw.get("improvement_direction") != "higher_is_better":
                 issues.append("LRC（latent rollout consistency）是越高越好的一致性分数；"
                               "不得改称越低越好的误差。若定义1-LRC损失，须明确写出变换并另核对其口径。")

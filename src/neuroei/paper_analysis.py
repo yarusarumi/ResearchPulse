@@ -8,6 +8,7 @@ import json
 import os
 import re
 import time
+from collections import Counter
 from contextlib import closing
 from datetime import UTC, datetime
 from importlib.metadata import version
@@ -315,7 +316,7 @@ def decode_provider_json(raw, recovery_audit=None):
             "model_json_malformed; only complete claim prefix recovered; tail/suggestions/unanswered not recovered"]}
 
 
-def parse_provider_reading(raw, *, selected_records=None, recovery_audit=None, suggestion_audit=None):
+def parse_provider_reading(raw, *, selected_records=None, recovery_audit=None, suggestion_audit=None, question_ids=None):
     """Isolate invalid list items; root validation and original model output stay strict."""
     data = decode_provider_json(raw, recovery_audit)
     if not isinstance(data, dict) or not isinstance(data.get("claims"), list) or len(data["claims"]) > 12:
@@ -338,11 +339,15 @@ def parse_provider_reading(raw, *, selected_records=None, recovery_audit=None, s
     if suggestion_audit is not None:
         suggestion_audit.extend(rejected_suggestions)
     valid, rejected = [], []
+    counts = Counter(c["claim_id"] for c in data["claims"]
+                     if isinstance(c, dict) and isinstance(c.get("claim_id"), str))
     for index, claim in enumerate(data["claims"]):
         try:
             # Native v6.2 binds each value to its own model-declared quotes. Legacy saved
             # responses stay readable; absent support is never invented from other fields.
             value = dict(claim)
+            if not isinstance(value.get("conditions", {}), dict):
+                raise TypeError("Provider conditions must be an object")
             if selected_records is not None:
                 source = {r["evidence_id"]: r for r in selected_records}
                 value = json.loads(json.dumps(value))
@@ -365,10 +370,15 @@ def parse_provider_reading(raw, *, selected_records=None, recovery_audit=None, s
                     conditions[field] = grounded.value
                     links[field] = [s.model_dump() for s in grounded.supports]
             value.update(conditions=conditions, condition_supports=links)
-            valid.append(ProviderClaim.model_validate(value))
+            parsed = ProviderClaim.model_validate(value)
+            if counts[parsed.claim_id] > 1 or (question_ids is not None and not set(parsed.question_ids) <= question_ids):
+                rejected.append({"index": index, "claim": claim, "errors": [{
+                    "type": "duplicate_claim_id" if counts[parsed.claim_id] > 1 else "unknown_question_id"}]})
+                continue
+            valid.append(parsed)
         except ValidationError as exc:
             rejected.append({"index": index, "claim": claim,
-                "errors": exc.errors(include_url=False, include_input=False)})
+                "errors": exc.errors(include_url=False, include_input=False, include_context=False)})
         except (TypeError, ValueError) as exc:
             rejected.append({"index": index, "claim": claim,
                 "errors": [{"type": type(exc).__name__, "msg": str(exc) if str(exc) ==
@@ -611,9 +621,9 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
     visual_policy = pdf_visual_policy(client) if is_pdf else None
     directory = Path(cache_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    config = {"reader": "paper-analysis-v7.5", "gate_version": "literal-and-seed-scope-v5",
+    config = {"reader": "paper-analysis-v7.6", "gate_version": "literal-and-seed-scope-v5",
                 "reading": "paperqa-atomic-claims-field-grounding-v3",
-              "citation_gate": "native-scope-unique-exact-numeric-v5",
+              "citation_gate": "native-scope-unique-exact-numeric-v6",
               "provider_schema": "atomic-provider-claims-v1",
               "reading_materials": reading_materials_policy(client),
               "retrieval": "paperqa-bge-m3-cpu-mmr-top4-table-ref-v4" if embedding_model_path else
@@ -724,9 +734,11 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
                 client=client, questions=request["research_questions"], trace=paperqa_trace)
             result["reading_scope"]["material_strategy"] = materials["material_strategy"]
             selected = materials["records"]
-            if sum(len(r["text"]) for r in selected) > max_characters:
+            if not materials["chunks"] or sum(len(r["text"]) for r in selected) > max_characters:
                 result["warnings"].append("input_budget_exceeded; model not called; no silent truncation")
             else:
+                if materials["material_strategy"].get("over_budget_chunks"):
+                    result["warnings"].append("部分检索片段超出阅读预算，仅选取完整原文块，未截断表格。")
                 if client is None:
                     result["warnings"].append("model_reading_not_run; parsing/retrieval only")
                 elif client.remaining() < 1:

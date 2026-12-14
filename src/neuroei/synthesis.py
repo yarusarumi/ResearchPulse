@@ -9,6 +9,8 @@ from pydantic import Field, StringConstraints
 from .config import StrictModel
 from .evidence_selection import setup_signals
 from .experiment_design import ExperimentDesign, proposal_issues, render_design
+from .quote_locations import contains_quote
+from .verification import numeric_literals
 
 NonBlankStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 BASIS_FIELDS = {'hypothesis_id', 'hypothesis_prediction', 'paper_fact_ref', 'counter_result', 'comparable_conditions'}
@@ -43,7 +45,7 @@ class Synthesis(StrictModel):
 
 def _gap_key(text):
     """Normalize a limitation sentence for exact-duplicate suppression only."""
-    return re.sub(r"[\s，。；：、,.;:!?！？（）()【】\[\]“”\"'`]+", "", str(text or "")).casefold()
+    return re.sub(r"[\s，。；：、,;:!?！？（）()【】\[\]“”\"'`]+|\.(?!\d)", "", str(text or "")).casefold()
 
 
 def _gap_stated(gap, insights):
@@ -54,7 +56,7 @@ def _gap_stated(gap, insights):
     for item in insights:
         fields = [item.get('conditions_and_limits', '')]
         fields.extend((item.get('experiment_scope') or {}).values())
-        if any(key in _gap_key(field) for field in fields):
+        if any(key == _gap_key(field) for field in fields):
             return True
     return False
 
@@ -77,11 +79,31 @@ def synthesize(client, profile, entries, period, *, context_kind='project', comp
     claims, reading_context = {}, []
     for entry in entries:
         a = entry['analysis']
-        source_context = evidence_context(a)
-        for evidence in a.get('evidence', []):
-            if evidence.get('evidence_id') in source_context:
-                source_context[evidence['evidence_id']]['file'] = evidence.get('file', '')
         paper = entry['paper']
+        identity = (paper.paper_id, paper.version)
+        if ((a.get('paper_id'), a.get('paper_version')) != identity
+                or a.get('profile_version', profile.version) != profile.version):
+            continue
+        records = a.get('evidence', [])
+        by_id = {e['evidence_id']: e for e in records if e.get('evidence_id')}
+        if len(by_id) != len(records) or any(
+                (e.get('paper_id', paper.paper_id), e.get('paper_version', paper.version)) != identity
+                or (e.get('page') is not None and (type(e['page']) is not int or e['page'] < 1))
+                for e in records):
+            continue
+        # Older accepted claims can predate strict numeric quote boundaries.
+        accepted = []
+        for item in a['accepted_claims']:
+            ids = set(item['claim'].get('evidence_ids', []))
+            spans = item.get('grounding', {}).get('supports', [])
+            if (ids and ids <= by_id.keys() and item['verification'].get('support', 'supported') == 'supported'
+                    and all(span.get('evidence_id') in ids and contains_quote(
+                        span.get('quote', ''), by_id[span['evidence_id']].get('text', '')) for span in spans)):
+                accepted.append(item)
+        if not accepted:
+            continue
+        a = {**a, 'accepted_claims': accepted, 'rejected_claims': []}
+        source_context = evidence_context(a)
         setup_spans = []
         for evidence in a.get('evidence', []):
             text = evidence.get('text') or ''
@@ -191,10 +213,16 @@ def synthesize(client, profile, entries, period, *, context_kind='project', comp
             reasons += lrc_method_issues(item)
             reasons += method_consistency_issues(item)
         reasons = list(dict.fromkeys(reasons))
-        if item['category'] == 'conditional_result' and not all(
-                item['experiment_scope'].get(k) for k in
-                ('experiment', 'dataset', 'replicates', 'uncertainty', 'budget_control')):
-            reasons.append('实验条件未分项定位')
+        if item['category'] == 'conditional_result':
+            cited = [claims[ref] for ref in item['claim_refs']]
+            if len({(c['paper_id'], c['version']) for c in cited}) != 1:
+                reasons.append('单项实验不能混用不同论文或版本的结果')
+            facts = [c['claim']['text'] for c in cited if c['claim'].get('kind') == 'paper_fact']
+            if not facts or numeric_literals(item['text']) - numeric_literals('\n'.join(facts)):
+                reasons.append('实验结论或数值缺少所引论文事实支持')
+            if not all(item['experiment_scope'].get(k, '').strip() for k in
+                       ('experiment', 'dataset', 'replicates', 'uncertainty', 'budget_control')):
+                reasons.append('实验条件未分项定位')
         if reasons:
             rejected.append({'insight': item, 'reason': '；'.join(reasons)})
         else:
@@ -240,17 +268,13 @@ def gate_synthesis(result,profile):
     gaps=list(result['evidence_gaps'])
     # The same limitation often appears in conditions, experiment_scope and evidence_gaps.
     # Suppress only exact normalized duplicates; do not merge semantically different gaps.
-    conditions_blob = '\u0001'.join(
-        '\u0001'.join([_gap_key(item.get('conditions_and_limits', ''))] +
-                      [_gap_key(value) for value in (item.get('experiment_scope') or {}).values()])
-        for item in kept)
     unique_gaps, seen = [], set()
     for gap in gaps:
         key = _gap_key(gap)
         if not key or key in seen:
             continue
         seen.add(key)
-        if key in conditions_blob:
+        if _gap_stated(gap, kept):
             continue
         unique_gaps.append(gap)
     gaps = unique_gaps
@@ -279,7 +303,7 @@ def render_synthesis(result, *, context_kind='project', profile=None):
     content = ('\n## 关注方向研究进展（待审阅）\n\n' if context_kind == 'direction'
                else '\n## 项目科研情报综合（待审阅推断）\n\n')
     # Store serializes dictionaries with sorted keys: numbering must survive reloads.
-    references = sorted(result['claim_lookup'])
+    references = sorted({ref for item in result['insights'] for ref in item['claim_refs']})
     numbers = {ref: index + 1 for index, ref in enumerate(references)}
     titles = ({f.id: f.text for f in profile.facts if f.kind == 'question'} if profile is not None
               else result.get('question_titles', {}))

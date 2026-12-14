@@ -18,15 +18,16 @@ from .llm import ModelFailure
 MAX_REGIONS = 2
 MAX_INPUT_PIXELS = 12_000_000
 MAX_IMAGE_SIDE = 1_600
-POLICY = 'codex-luna-visual-review-v1'
-PDF_VISUAL_POLICY = 'sol-pdf-visual-evidence-v1'
+POLICY = 'codex-luna-visual-review-v2'
+PDF_VISUAL_POLICY = 'sol-pdf-visual-evidence-v2'
 MAX_PDF_REGIONS = 3
-_FIGURE_REF = re.compile(r'\b(fig(?:ure)?\.?|tables?|eq(?:uation)?\.?|pages?)\s*\(?([sS]?\d+[a-zA-Z]?|[IVXLCDM]+)\)?\b|'
-                         r'(图|表|公式)\s*\(?([sS]?\d+[a-zA-Z]?|[IVXLCDM]+)\)?', re.I)
+_FIGURE_REF = re.compile(
+    r'((?<![a-z0-9_])(?:fig(?:ure)?\.?|tables?|eq(?:uation)?\.?|pages?)|图|表|公式)'
+    r'\s*\(?([sS]?\d+(?:\.\d+)*[a-z]?|[IVXLCDM]+)(?![a-z0-9_])', re.IGNORECASE)
 _REF_TYPES = {'fig': 'figure', 'figure': 'figure', 'table': 'table', 'tables': 'table',
               'eq': 'formula', 'equation': 'formula', 'page': 'scan_page', 'pages': 'scan_page',
               '图': 'figure', '表': 'table', '公式': 'formula'}
-_TOPIC_TERMS = re.compile(r'[a-z][a-z0-9_-]{3,}|[\u3400-\u9fff]{2,}', re.I)
+_TOPIC_TERMS = re.compile(r'[a-z][a-z0-9_-]{3,}|[\u3400-\u9fff]{2,}', re.IGNORECASE)
 
 
 def prepared_image(data):
@@ -62,7 +63,7 @@ class VisualReview(StrictModel):
 
 
 class RegionReview(VisualReview):
-    region: int
+    region: int = Field(strict=True, ge=1, le=MAX_PDF_REGIONS)
 
 
 class PDFReview(StrictModel):
@@ -70,8 +71,8 @@ class PDFReview(StrictModel):
 
 
 def _references(text):
-    marked = {(_REF_TYPES[(en or zh).lower().rstrip('.')], (num or cn).upper())
-              for en, num, zh, cn in _FIGURE_REF.findall(text)}
+    marked = {(_REF_TYPES[kind.lower().rstrip('.')], number.upper())
+              for kind, number in _FIGURE_REF.findall(text)}
     return marked | {('scan_page', num) for num in re.findall(r'第\s*(\d+)\s*页', text)}
 
 
@@ -103,7 +104,8 @@ def choose_pdf_regions(regions, questions, selected=()):
                 len(words & _terms(caption)), row['page_no'] in selected_pages,
                 row['label'] == 'table', -row['page_no'])
 
-    ordered = sorted(regions, key=rank, reverse=True)
+    valid = [row for row in regions if type(row.get('page_no')) is int and row['page_no'] > 0]
+    ordered = sorted(valid, key=rank, reverse=True)
     # Avoid sending several nearly identical crops for a repeated Docling marker.
     unique = {}
     for row in ordered:
@@ -150,7 +152,8 @@ def review_pdf_regions(path, regions, questions, client, *, selected=(), render=
         details = row.model_dump(exclude={'region'})
         details['observations'] = [item for item in details['observations']
                                    if item['question_id'] in question_ids and item['text'].strip()]
-        if details['observations'] or any(note.strip() for note in row.legend) or any(c.value for c in row.cells):
+        if (details['observations'] or any(note.strip() for note in row.legend)
+                or any((c.value or '').strip() for c in row.cells)):
             reports[row.region - 1].update(status='needs_human_verification', details=details)
         elif row.gaps:
             reports[row.region - 1]['details'] = details
@@ -258,11 +261,13 @@ def _render_pdf_region(path, page_no, box):
         if box is None:
             crop, longest_side = (0, 0, 0, 0), max(width, height)
         else:
+            if not isinstance(box, dict) or not all(type(box.get(k)) in (int, float) for k in ('l', 'r', 'b', 't')):
+                raise ValueError('Incomplete PDF region coordinates')
             l, r = sorted((box['l'], box['r']))
             b, t = sorted((box['b'], box['t']))
-            if box['coord_origin'] == 'TOPLEFT':
+            if box.get('coord_origin') == 'TOPLEFT':
                 b, t = height - t, height - b
-            elif box['coord_origin'] != 'BOTTOMLEFT':
+            elif box.get('coord_origin') != 'BOTTOMLEFT':
                 raise ValueError('Unknown PDF coordinate origin')
             if page.get_rotation() or not (0 <= l < r <= width and 0 <= b < t <= height):
                 raise ValueError('Unusable PDF region location')
@@ -286,7 +291,10 @@ def review_pdf_tables(path, evidence, reviewer, *, render=_render_pdf_region):
         if row.get('label') != 'table' or (row.get('quality') or {}).get('status') != 'needs_visual_review':
             continue
         provenance = row.get('provenance') or []
-        if len(provenance) != 1 or not (page := provenance[0].get('page_no')) or not (box := provenance[0].get('bbox')):
+        if len(provenance) != 1 or not (box := provenance[0].get('bbox')):
+            continue
+        page = provenance[0].get('page_no')
+        if type(page) is not int or page < 1:
             continue
         location = {key: row[key] for key in ('evidence_id', 'paper_id', 'paper_version', 'document_id', 'block_id')}
         location.update(page_no=page, bbox=box, policy=getattr(reviewer, 'policy', POLICY))

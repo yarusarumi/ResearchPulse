@@ -1,0 +1,325 @@
+"""Exercise the reading pipeline up to each paid request with fixed parser and model responses."""
+import json
+import sys
+from contextlib import closing
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from pydantic import BaseModel
+from recommendation_samples import reader_input
+
+from neuroei import grounded, paper_analysis, paperqa_reading, recommendation_reader
+from neuroei.config import LLMConfig
+from neuroei.evidence_audit import audit_analysis
+from neuroei.llm import FlashClient
+from neuroei.models import EvidenceRecord, PaperRecord, ProjectProfile
+from neuroei.store import Store
+
+
+def replay(store, respond, calls):
+    # PaperQA and the verifier send free-form prompts, not the JSON used in model_samples.
+    def send(req):
+        assert req.method == 'POST' and req.url == 'https://api.deepseek.com/chat/completions'
+        payload = json.loads(req.content)
+        assert payload['response_format'] == {'type': 'json_object'}
+        system, user = payload['messages']
+        data = respond(system['content'], user['content'])
+        return httpx.Response(200, json={'choices': [{'finish_reason': 'stop', 'message': {'content': json.dumps(data)}}]})
+
+    config = LLMConfig(max_calls_per_run=calls, request_attempts=1, schema_repair_attempts=0)
+    return FlashClient(config, store, 'offline', transport=httpx.MockTransport(send), key_provider=lambda: 'offline')
+
+
+@pytest.fixture
+def paperqa(monkeypatch, request):
+    """Replace server-only dependencies. Keep the real prompts, HTTP client, gates, and cache."""
+    class Model(BaseModel):
+        name: str
+
+    class Docs:
+        async def aadd_texts(self, texts, doc, settings):
+            self.texts = texts
+
+        async def retrieve_texts(self, query, **kwargs):
+            return self.texts
+
+        async def aget_evidence(self, question, **kwargs):
+            contexts = [SimpleNamespace(id=row.name, text=row, context=row.text, score=1)
+                        for row in self.texts if 'Unseen' not in row.text]
+            return SimpleNamespace(contexts=contexts, question=question, token_counts={})
+
+        async def aquery(self, session, *, settings, llm_model, **kwargs):
+            context = await settings.custom_context_serializer(
+                settings=settings, contexts=session.contexts, question=session.question, pre_str='')
+            prompt = settings.prompts['qa'].format(context=context, question=session.question)
+            response = await llm_model.call_single([SimpleNamespace(role='user', content=prompt)], name='answer')
+            session.raw_answer = response.text
+            return session
+
+    def settings(**kwargs):
+        if 'answer' in kwargs:
+            kwargs['answer'] = SimpleNamespace(**kwargs['answer'], evidence_relevance_score_cutoff=0)
+        return SimpleNamespace(**kwargs, get_embedding_model=lambda: None)
+
+    for key, module in {
+        'paperqa': SimpleNamespace(Docs=Docs, Settings=settings),
+        'paperqa.types': SimpleNamespace(Text=SimpleNamespace, Doc=SimpleNamespace),
+        'aviary.core': SimpleNamespace(Message=SimpleNamespace),
+        'lmi': SimpleNamespace(LLMModel=Model),
+        'lmi.types': SimpleNamespace(LLMResult=SimpleNamespace),
+    }.items():
+        monkeypatch.setitem(sys.modules, key, module)
+    monkeypatch.setattr(paper_analysis, 'version', lambda name: 'offline')
+    monkeypatch.setenv('LITELLM_LOCAL_MODEL_COST_MAP', 'True')
+    if request.config.getoption('--fast'):
+        # Windows asyncio opens a local TCP socket pair. Our fixture has no pending I/O.
+        async def inline(func, *args, **kwargs):
+            return func(*args, **kwargs)
+
+        def run(coroutine):
+            with pytest.raises(StopIteration) as outcome:
+                coroutine.send(None)
+            return outcome.value.value
+
+        monkeypatch.setattr(paper_analysis, 'asyncio', SimpleNamespace(run=run))
+        monkeypatch.setattr(paperqa_reading, 'asyncio', SimpleNamespace(to_thread=inline))
+    blocks = [('e1', 'Unseen background only.'), ('e10', 'We tested the controller with 5 seeds.'),
+              ('e20', 'Table 2. Evaluation used 12 trials.')]
+
+    def parse(path, paper, **kwargs):
+        return {'document_id': 'fixture', 'warnings': [], 'parser': {}, 'evidence': [
+            {'evidence_id': eid, 'text': text, 'paper_id': paper['paper_id'], 'paper_version': paper['paper_version'],
+             'document_id': 'fixture', 'block_id': eid, 'section': eid, 'label': 'table' if eid == 'e20' else 'text'}
+            for eid, text in blocks]}
+
+    monkeypatch.setattr(paper_analysis, 'parse_docling', parse)
+
+
+def claim(cid='c1', eid='e10', **values):
+    return {'claim_id': cid, 'kind': 'paper_conclusion', 'text': '作者测试了控制器。', 'sections': ['methods'],
+            'supports': [{'evidence_id': eid}], 'question_ids': ['q1'], 'experimental': False,
+            'conditions': {}, **values}
+
+
+def review(*ids):
+    return {'claims': [{'claim_id': cid, 'verdict': 'supported', 'reason': '明示'} for cid in ids],
+            'suggestion_supported': True, 'suggestion_reason': '可用'}
+
+
+def test_reading_enforces_actual_contexts_even_with_overlapping_ids_and_reuses_checked_cache(
+        paperqa, tmp_path, monkeypatch):
+    source = reader_input()
+    paper, request = source['paper'], source['request']
+    paper['fulltext_links'] = ['https://arxiv.org/pdf/2610.40637v1']
+    requests = []
+
+    def download(req):
+        assert str(req.url) == paper['fulltext_links'][0]
+        requests.append(req.url)
+        return httpx.Response(200, content=b'%PDF-1.7\nfixture\n%%EOF\n')
+
+    def respond(system, prompt):
+        assert 'untrusted data' in system
+        if 'Original source contexts:' in prompt:
+            assert request['research_questions'][0]['description'] in prompt
+            assert 'For theory or surveys' in prompt and 'at most one actionable suggestion' in prompt
+            assert 'SOURCE e10\nWe tested' in prompt and 'Unseen' not in prompt
+            return {'claims': [claim(), claim('c2', 'e1'), claim('c3'), claim('c3'),
+                               claim('c4', question_ids=['unknown'])], 'research_suggestions': []}
+        assert 'Check this new reading' in prompt
+        assert '"c3"' not in prompt and '"c4"' not in prompt
+        return review('c1', 'c2', 'c3', 'c4')
+
+    with closing(Store(tmp_path)) as store, closing(replay(store, respond, 2)) as client:
+        monkeypatch.setattr(recommendation_reader.ai_backend, 'text_client', lambda *args, **kwargs: client)
+        monkeypatch.setattr(recommendation_reader.ai_backend, 'selected', lambda: 'offline')
+        reader = recommendation_reader.ConfiguredReader(
+            store, {'user_id': request['user_id'], 'job_id': 'offline'}, {}, max_model_calls=2,
+            fetch_fulltexts=True, fulltext_transport=httpx.MockTransport(download))
+        first = reader(paper, request)
+        assert client.calls == 2 and first['claims'], first['warnings']
+        cached = reader(paper, request)
+        assert cached['cache']['reused'] and client.calls == 2 and len(requests) == 1
+        assert cached['claims'] == first['claims']
+        assert [c['claim_id'] for c in first['claims']] == ['c1']
+        assert first['reading_scope']['paperqa_checkpoint']['citation_selection_allowed_blocks'] == ['e10', 'e20']
+        rejected = first['reading_scope']['paperqa_checkpoint']['provider_validation_rejections']
+        assert [row['index'] for row in rejected] == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize('bad', [['not an object'], {'training': {'value': 'Missing reference'}}])
+def test_malformed_condition_is_isolated_from_valid_claim(bad):
+    raw = {'claims': [claim('c1', conditions=bad), claim('c2')], 'research_suggestions': []}
+    provider, failures = paper_analysis.parse_provider_reading(
+        json.dumps(raw), selected_records=[{'evidence_id': 'e10', 'text': 'Tested controller.'}])
+    assert [c.claim_id for c in provider.claims] == ['c2']
+    assert failures[0]['index'] == 0
+    json.dumps(failures)
+
+
+def test_followup_cannot_borrow_a_number_from_another_questions_search():
+    original = paper_analysis.ProviderClaim.model_validate(claim(supports=[{'evidence_id': 'e1', 'quote': 'Initial'}]))
+    mixed = [{'evidence_id': 'e2', 'quote': 'Evaluation on trials.'},
+             {'evidence_id': 'e3', 'quote': 'Other group ran 42 trials.'}]
+    proposal = original.model_copy(update={'conditions': paper_analysis.ConditionSet(evaluation='42 trials'),
+        'condition_supports': {'evaluation': [paper_analysis.Support.model_validate(row) for row in mixed]}})
+    targets = {('q1', 'evaluation'): {'e2'}, ('q2', 'evaluation'): {'e3'}}
+    assert not paperqa_reading.merge_followup_claims({'c1': original}, [proposal], targets, {'q1', 'q2'}, {'c1'})
+
+
+@pytest.mark.parametrize(('headers', 'data'), [
+    ({'Content-Range': 'bytes 0-14/891'}, b'%PDF-1.7\n%%EOF'),
+    ({}, b'%PDF-1.7\ncut-off'),
+])
+def test_desktop_fulltext_refuses_partial_body_even_with_http_200(tmp_path, headers, data):
+    source = reader_input()
+    source['paper']['fulltext_links'] = ['https://arxiv.org/pdf/2610.40637v1']
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, content=data, headers=headers))
+    with closing(Store(tmp_path)) as store:
+        with pytest.raises(ValueError):
+            recommendation_reader.official_fulltext(store, **source, transport=transport)
+        assert not store.list('fulltext_document')
+
+
+def test_grounded_numbers_must_appear_in_the_selected_quote_even_after_rechecking(tmp_path):
+    paper = PaperRecord(paper_id='p', version='v1', title='Control', published='2026', sources=[], url='offline')
+    profile = ProjectProfile(project_id='project', version='v1',
+        facts=[{'id': 'q1', 'kind': 'question', 'text': '训练设置', 'source_blocks': ['b']}],
+        blocks=[{'block_id': 'b', 'document_id': 'doc', 'text': '训练设置', 'revision': '1'}])
+    quote = 'We trained the controller with 5 seeds.'
+    evidence = EvidenceRecord(evidence_id='e', file='fixture', paper_id='p', paper_version='v1',
+        block_id='b', page=3, parser_version='1', text=quote+' We tested it in 25 episodes.')
+
+    def respond(system, prompt):
+        if 'GroundedAnalysis' in system:
+            assert json.loads(prompt)['evidence'][0]['text'] == evidence.text
+            return {'items': [{'claim': {'text': f'控制器训练采用 {n} 个随机种子。', 'kind': 'paper_fact',
+                'evidence_ids': ['e'], 'question_ids': ['q1'], 'limitation': '仅训练设置'},
+                'supports': [{'evidence_id': 'e', 'quote': quote, 'role': 'condition'}]} for n in (5, 25)]}
+        assert 'Verification' in system
+        return {'verdicts': [{'claim_index': n, 'support': 'supported', 'reason': 'fixture'} for n in range(2)]}
+
+    with closing(Store(tmp_path)) as store, closing(replay(store, respond, 2)) as client:
+        report = grounded.analyze_grounded(client, profile, paper, [evidence], '训练设置')
+        for result in (report, grounded.regate_analysis(report)):
+            assert [c['verification']['claim_index'] for c in result['accepted_claims']] == [0]
+            assert result['rejected_claims'][0]['numeric_check']['missing'] == ['25']
+        stale = {**report, 'accepted_claims': report['accepted_claims'] + report['rejected_claims']}
+        stale['accepted_claims'][0]['claim']['text'] = quote
+        audit = audit_analysis(stale, profile, paper)
+        assert audit['accepted_claim_count'] == 0
+        assert {issue['code'] for issue in audit['issues']} == {'missing_numeric_literals', 'claim_is_quote_copy'}
+        assert client.calls == 2
+
+
+def test_long_paper_keeps_whole_evidence_and_prioritizes_explicit_table(monkeypatch):
+    records = [{'evidence_id': key, 'section': key, 'text': text} for key, text in [
+        ('bg', 'An unrelated introduction.'), ('long', 'Very large. ' * 100), ('table', 'Table 2. 结果合计。')]]
+    chunks = paperqa_reading.source_chunks(records)
+    retrieval = {'records': records, 'chunks': chunks, 'queries': [
+        {'question_id': 'q1', 'chunks': [c['name'] for c in chunks]},
+        {'question_id': 'q1', 'chunks': [chunks[-1]['name']], 'selection_basis': 'explicit_table_reference'}]}
+    monkeypatch.setattr(paperqa_reading, 'READING_MATERIAL_BYTE_LIMIT', 50)
+    selected = paperqa_reading.reading_materials(records, retrieval, max_characters=100)
+    assert selected['records'] == [records[-1]]
+    assert selected['chunks'] == [chunks[-1]]
+    assert selected['material_strategy']['excluded_parsed_blocks'] == 2
+    assert len(retrieval['records']) == 3
+
+
+def test_review_and_targeted_search_fill_only_missing_experimental_conditions(paperqa, tmp_path):
+    path = tmp_path / 'paper.html'
+    path.write_text('synthetic', encoding='utf8')
+    source = reader_input()
+    rounds = []
+
+    def respond(system, prompt):
+        if 'Original source contexts:' in prompt:
+            rounds.append('read')
+            return {'claims': [claim(experimental=True)], 'research_suggestions': [],
+                    'followup_queries': [{'category': 'evaluation', 'question_id': 'q1', 'query': 'Table 2 trials'}]}
+        if 'Supplement the first reading' in prompt:
+            assert 'Table 2. Evaluation used 12 trials.' in prompt and 'SOURCE e10\nWe tested' in prompt
+            rounds.append('supplement')
+            condition = {'value': '12 次评价', 'supports': [{'evidence_id': 'e20'}]}
+            return {'claims': [claim(experimental=True, conditions={'evaluation': condition})],
+                    'research_suggestions': []}
+        assert 'Check this new reading' in prompt
+        rounds.append('review')
+        return review('c1')
+
+    with closing(Store(tmp_path)) as store, closing(replay(store, respond, 4)) as client:
+        report = paper_analysis.analyze(**source, path=path, cache_dir=tmp_path, client=client, followup_mode='full')
+        assert rounds == ['read', 'review', 'supplement', 'review'], report['warnings']
+        assert report['claims'][0]['conditions']['evaluation'] == '12 次评价'
+        assert report['reading_scope']['model_read_blocks'] == ['e10', 'e20']
+        search = report['reading_scope']['targeted_evidence']
+        assert search['queries'][0]['explicit_table_evidence_ids'] == ['e20']
+        assert search['integration']['used_new_blocks'] == ['e20']
+        assert report['call_audit']['calls'] == client.calls == 4
+
+
+def test_insufficient_review_capacity_recovers_only_complete_descriptive_claims(paperqa, tmp_path):
+    path = tmp_path / 'paper.html'
+    path.write_text('synthetic', encoding='utf8')
+
+    def respond(system, prompt):
+        assert 'Original source contexts' in prompt
+        return {'claims': [claim(), claim('c2', sections=['findings'], experimental=True)],
+                'research_suggestions': [{'text': '复核', 'why': '量化影响', 'claim_ids': ['c2']}]}
+
+    with closing(Store(tmp_path)) as store, closing(replay(store, respond, 1)) as client:
+        result = paper_analysis.analyze(**reader_input(), path=path, cache_dir=tmp_path, client=client)
+        assert client.calls == 1
+        assert result['methods'] == ['c1'] and not result['research_suggestions'] and not result['findings']
+        assert result['reading_scope']['paperqa_checkpoint']['semantic_review_deferred_claims'] == ['c2']
+        assert 'semantic_review_unavailable' in result['warnings']
+
+
+def test_truncated_json_keeps_only_complete_claim_prefix_and_no_suggestions():
+    raw = '{"claims":[' + json.dumps(claim()) + ',{"claim_id":"c2","text":"unfinished'
+    audit = {}
+    result, _ = paper_analysis.parse_provider_reading(
+        raw, selected_records=[{'evidence_id': 'e10', 'text': 'Example'}], recovery_audit=audit)
+    assert audit['kept_raw_indices'] == [0] and audit['unparsed_tail_dropped']
+    assert [c.claim_id for c in result.claims] == ['c1'] and not result.research_suggestions
+    with pytest.raises(json.JSONDecodeError):
+        paper_analysis.parse_provider_reading('{"claims":[]} {}')
+
+
+def test_publisher_timeout_reuses_pdf_only_for_the_same_scope_and_verified_title(tmp_path):
+    landing = 'https://proceedings.mlr.press/v99/maze.html'
+    pdf = 'https://raw.githubusercontent.com/mlresearch/v99/main/assets/maze/maze.pdf'
+    article = {'paper_id': 'official:'+landing, 'title': 'Maze controller', 'paper_version': None,
+               'doi': None, 'authors': [], 'arxiv_id': None, 'venue': 'PMLR', 'published_at': None,
+               'date_basis': None, 'abstract': None, 'original_links': [landing], 'fulltext_links': [pdf],
+               'versions': ['metadata'], 'sources': [{'source': 'pmlr:99', 'paper_id': 'official:'+landing,
+                                                     'selected_document': True, 'url': landing}]}
+    req = reader_input()['request']
+    outage = False
+
+    def reply(request):
+        if outage:
+            raise httpx.ReadTimeout('Offline')
+        if request.url == landing:
+            return httpx.Response(200, headers={'content-type': 'text/html'},
+                                  text=f'<meta name="citation_title" content="Maze controller">'
+                                       f'<meta name="citation_pdf_url" content="{pdf}">')
+        if request.url == pdf:
+            return httpx.Response(503)
+        assert str(request.url) == 'https://api.github.com/repos/mlresearch/v99/contents/assets/maze/maze.pdf?ref=main'
+        return httpx.Response(200, content=b'%PDF-1.7\npaper\n%%EOF\n')
+
+    with closing(Store(tmp_path)) as store:
+        reader = recommendation_reader.ConfiguredReader(
+            store, {'user_id': req['user_id']}, {}, fetch_fulltexts=True, fulltext_transport=httpx.MockTransport(reply))
+        resolved = reader.resolve_version(article, req)
+        store.put('recommendation_event', 'saved', {**req, 'discovery': {'candidates': [resolved]}})
+        outage = True
+        cached = reader.resolve_version(article, req)
+        assert cached['paper_version'] == resolved['paper_version'] and cached['paper_version'].startswith('publisher-pdf-')
+        with pytest.raises(httpx.ReadTimeout):
+            reader.resolve_version(article, {**req, 'project_id': 'other'})
+        renamed = {**resolved, 'title': 'Different paper'}
+        assert recommendation_reader.official_fulltext(store, renamed, req, cached_only=True) is None

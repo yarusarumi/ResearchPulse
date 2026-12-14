@@ -1,9 +1,10 @@
 """Cross-paper experiment decisions, grounded in accepted recommendation analyses."""
 import json
+import re
 from collections import Counter
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, ValidationError
 
 from .config import StrictModel
 from .contracts import AnalysisResult
@@ -23,15 +24,29 @@ class Synthesis(StrictModel):
     insights: list[Decision] = Field(max_length=6)
 
 
+def _excerpt(text, limit):
+    """Never create a different number by slicing a quote at the prompt boundary."""
+    if len(text) <= limit or text[limit].isspace():
+        return text[:limit]
+    return re.sub(r'[^\s，。！？；]+$', '', text[:limit]).rstrip()
+
+
 def _collect_claims(request, analyses):
     questions = {q['id'] for q in request['research_questions']}
-    identities = Counter(a['paper_id'] for a in analyses)
-    claims = {}
+    eligible = []
     for raw in analyses:
-        if (identities[raw['paper_id']] != 1 or raw['status'] not in ('completed', 'partial')
+        if (raw['status'] not in ('completed', 'partial')
                 or (raw['request_id'], raw['user_id']) != (request['request_id'], request['user_id'])):
             continue
-        analysis = AnalysisResult.model_validate(raw)
+        try:
+            eligible.append(AnalysisResult.model_validate(raw))
+        except (ValidationError, KeyError):
+            continue
+    identities = Counter(a.paper_id for a in eligible)
+    claims = {}
+    for analysis in eligible:
+        if identities[analysis.paper_id] != 1:
+            continue
         rows = {e['evidence_id']: e for e in analysis.evidence}
         for claim in analysis.claims[:12]:
             if claim.get('kind') not in ('paper_conclusion', 'author_interpretation'):
@@ -43,16 +58,23 @@ def _collect_claims(request, analyses):
             supports = []
             for support in claim['supports']:
                 e = rows[support['evidence_id']]
+                quote = _excerpt(support['quote'], 500)
+                if not quote:
+                    continue
                 supports.append({'evidence_id': e['evidence_id'], 'document_id': e['document_id'],
                                  'block_id': e['block_id'],
-                                 'pages': sorted({p['page_no'] for p in e.get('provenance', [])
-                                                  if isinstance(p.get('page_no'), int)}),
-                                 'quote': support['quote'][:500]})
+                                 'pages': sorted({p['page_no'] for p in e.get('provenance') or []
+                                                  if isinstance(p, dict) and type(p.get('page_no')) is int
+                                                  and p['page_no'] > 0}),
+                                 'quote': quote})
+            text = _excerpt(str(claim.get('text', '')), 360)
+            if not supports or not text.strip():
+                continue
             ref = 's' + str(len(claims) + 1)
             claims[ref] = {'paper_id': analysis.paper_id, 'paper_version': analysis.paper_version,
                            'claim_id': claim['claim_id'], 'kind': claim.get('kind'), 'question_ids': qids,
-                           'claim': str(claim.get('text', ''))[:360], 'evidence': supports[:3],
-                           'conditions': {k: str(v)[:160] for k, v in claim.get('conditions', {}).items() if v}}
+                           'claim': text, 'evidence': supports[:3],
+                           'conditions': {k: _excerpt(str(v), 160) for k, v in claim.get('conditions', {}).items() if v}}
     return claims
 
 
