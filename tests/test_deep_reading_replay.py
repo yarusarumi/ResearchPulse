@@ -187,14 +187,11 @@ def test_desktop_fulltext_refuses_partial_body_even_with_http_200(tmp_path, head
         assert not store.list('fulltext_document')
 
 
-def test_grounded_numbers_must_appear_in_the_selected_quote_even_after_rechecking(tmp_path):
-    paper = PaperRecord(paper_id='p', version='v1', title='Control', published='2026', sources=[], url='offline')
-    profile = ProjectProfile(project_id='project', version='v1',
-        facts=[{'id': 'q1', 'kind': 'question', 'text': '训练设置', 'source_blocks': ['b']}],
-        blocks=[{'block_id': 'b', 'document_id': 'doc', 'text': '训练设置', 'revision': '1'}])
-    quote = 'We trained the controller with 5 seeds.'
-    evidence = EvidenceRecord(evidence_id='e', file='fixture', paper_id='p', paper_version='v1',
-        block_id='b', page=3, parser_version='1', text=quote+' We tested it in 25 episodes.')
+def test_grounded_numbers_must_appear_in_the_selected_quote_even_after_rechecking(tmp_path, saved_analysis):
+    analysis, profile, paper = saved_analysis
+    evidence = EvidenceRecord.model_validate(analysis['evidence'][0])
+    quote = evidence.text
+    evidence.text += ' We tested it in 25 episodes.'
 
     def respond(system, prompt):
         if 'GroundedAnalysis' in system:
@@ -405,3 +402,199 @@ def test_scan_review_exposes_only_verified_page_count_and_reports_missing_text(p
         assert result['reading_scope']['scan_visual_coverage'] == {'pages': 3, 'reviewed': 1}
     else:
         assert 'scan_no_readable_text' in result['warnings']
+
+
+def test_followup_cannot_resurrect_advice_linked_to_a_rejected_claim(paperqa, tmp_path):
+    path = tmp_path / 'paper.html'
+    path.write_text('synthetic', encoding='utf8')
+
+    def respond(system, prompt):
+        if 'Original source contexts:' in prompt:
+            return {'claims': [claim(), claim('c2', 'missing')],
+                    'research_suggestions': [{'text': '重做训练', 'why': '由被拒绝的结论推断', 'claim_ids': ['c2']}],
+                    'followup_queries': [{'category': 'limitations', 'question_id': 'q1', 'query': 'Table 2 limits'}]}
+        if 'Supplement the first reading' in prompt:
+            return {'claims': [claim(cid, 'e20', sections=['limitations'], text='仅考察指定试次。')
+                               for cid in ('c2', 'c3')], 'research_suggestions': []}
+        assert 'Check this new reading' in prompt
+        return review('c1', 'c2', 'c3')
+
+    with closing(Store(tmp_path)) as store, closing(replay(store, respond, 4)) as client:
+        report = paper_analysis.analyze(**reader_input(), path=path, cache_dir=tmp_path, client=client,
+                                        followup_mode='full')
+        assert not report['research_suggestions']
+        assert report['limitations'] == ['c3'] and client.calls == 4
+        assert report['rejected_suggestions'][0]['reasons'] == ['invalid_supporting_claim']
+
+
+def test_followup_limitation_requires_all_support_to_belong_to_its_target():
+    mixed = [{'evidence_id': 'e2', 'quote': 'Small evaluation.'},
+             {'evidence_id': 'e3', 'quote': 'Another group used 42 trials.'}]
+    candidate = paper_analysis.ProviderClaim.model_validate(claim(sections=['limitations'], supports=mixed))
+    targets = {('q1', 'limitations'): {'e2'}, ('q2', 'limitations'): {'e3'}}
+    assert not paperqa_reading.merge_followup_claims({}, [candidate], targets, {'q1', 'q2'}, set())
+    candidate.condition_supports = {'evaluation': [candidate.supports.pop()]}
+    candidate.conditions.evaluation = '42 trials'
+    assert not paperqa_reading.merge_followup_claims({}, [candidate], targets, {'q1', 'q2'}, set())
+
+
+@pytest.mark.parametrize(('query', 'target'), [
+    ('表 S1 的评估', 's1'), ('Supplementary Table 1', 's1'), ('表1.2如何评价', '1.2'),
+    ('Table II: outcomes', 'II'), ('表1a', '1a'), ('表1', '1')])
+def test_explicit_table_sources_and_followup_preserve_number_and_supplement_scope(query, target):
+    rows = [{'label': 'table', 'evidence_id': key, 'text': f'Table {key}. Experimental settings'}
+            for key in ['s1', '1', '1a', 'II', '1.2', '10']]
+    assert paperqa_reading.explicit_table_ids(rows, query) == [target]
+    source = claim(text=query, experimental=True, supports=[{'evidence_id': 'e1', 'quote': query}])
+    provider = paper_analysis.ProviderReading(claims=[source], research_suggestions=[])
+    queries = paperqa_reading.followup_queries(provider, {'q1'})
+    assert [q['category'] for q in queries] == ['statistical_unit', 'evaluation']
+    for row in queries:
+        assert paperqa_reading.explicit_table_ids(rows, row['query']) == [target]
+
+
+@pytest.fixture
+def saved_analysis():
+    paper = PaperRecord(paper_id='p', version='v1', title='Control', published='2026', sources=[], url='offline')
+    profile = ProjectProfile(project_id='project', version='v1',
+        facts=[{'id': 'q1', 'kind': 'question', 'text': '训练设置', 'source_blocks': ['b']}],
+        blocks=[{'block_id': 'b', 'document_id': 'doc', 'text': '训练设置', 'revision': '1'}])
+    evidence = EvidenceRecord(evidence_id='e', file='fixture', paper_id='p', paper_version='v1',
+        block_id='b', page=3, parser_version='1', text='We trained the controller with 5 seeds.')
+    analysis = {'paper_id': 'p', 'paper_version': 'v1', 'profile_version': 'v1',
+                'gate_version': 'grounding-gates-v6-quoted-quantities',
+                'verification_method': 'source-span-label-scope-gates-v2', 'evidence': [evidence.model_dump()],
+                'accepted_claims': [{'claim': {'kind': 'paper_fact', 'text': '使用 5 个训练种子。',
+                    'evidence_ids': ['e'], 'question_ids': ['q1'], 'limitation': '仅本设置'},
+                    'grounding': {'supports': [{'evidence_id': 'e', 'quote': evidence.text, 'role': 'condition'}]},
+                    'verification': {'claim_index': 0, 'support': 'supported', 'reason': 'training'}}]}
+    return analysis, profile, paper
+
+
+@pytest.mark.parametrize(('field', 'change', 'issue'), [
+    ('analysis', {'paper_id': 'other'}, 'analysis_paper_mismatch'),
+    ('analysis', {'paper_version': 'v2'}, 'analysis_paper_version_mismatch'),
+    ('analysis', {'verification_method': 'other'}, 'unsupported_verification_method'),
+    ('analysis', {'accepted_claims': {}}, 'invalid_analysis_structure'),
+    ('analysis', {'evidence': [None, {'evidence_id': ''}]}, 'invalid_evidence_record'),
+    ('analysis', {'accepted_claims': [None]}, 'invalid_claim_structure'),
+    ('evidence', {'page': None, 'section': ' '}, 'evidence_locator_missing'),
+    ('evidence', {'paper_version': 'v2'}, 'evidence_paper_version_mismatch'),
+    ('evidence', {'text': None}, 'invalid_evidence_record'),
+    ('entry', {'grounding': {'claim': {}}}, 'invalid_grounding'),
+    ('entry', {'grounding': {'supports': []}}, 'invalid_grounding'),
+    ('entry', {'verification': None}, 'invalid_verification_structure'),
+    ('entry', {'claim': {}}, 'invalid_claim_structure'),
+    ('verification', {'support': 'partial'}, 'verification_not_supported'),
+    ('verification', {'support': 'acceptable'}, 'invalid_verification_structure'),
+    ('verification', {'claim_index': True}, 'invalid_claim_index'),
+    ('claim', {'question_ids': ['other']}, 'unknown_question_reference'),
+    ('claim', {'evidence_ids': ['absent']}, 'unknown_evidence_reference'),
+    ('claim', {'text': 'We trained the controller with 5 seeds.'}, 'claim_is_quote_copy'),
+    ('claim', {'text': 'We train control policies.'}, 'claim_not_paraphrased'),
+    ('claim', {'text': '实验中 We trained the controller with 5 seeds. 完成。'}, 'claim_not_paraphrased'),
+    ('claim', {'text': '   '}, 'empty_claim'),
+])
+def test_saved_analysis_audits_actual_records_not_stored_verdict(saved_analysis, field, change, issue):
+    analysis, profile, paper = saved_analysis
+    item = analysis['accepted_claims'][0]
+    {'analysis': analysis, 'entry': item, 'claim': item['claim'], 'verification': item['verification'],
+     'evidence': analysis['evidence'][0]}[field].update(change)
+    audit = audit_analysis(analysis, profile, paper)
+    assert audit['status'] == 'needs_review' and issue in {item['code'] for item in audit['issues']}
+    assert audit['accepted_claim_count'] == audit['support_span_count'] == 0
+
+
+@pytest.mark.parametrize(('key', 'issue'), [
+    ('accepted_claims', 'duplicate_claim_index'), ('evidence', 'ambiguous_evidence_reference')])
+def test_duplicate_references_invalidate_both_instances(saved_analysis, key, issue):
+    analysis, profile, paper = saved_analysis
+    analysis[key] *= 2
+    audit = audit_analysis(analysis, profile, paper)
+    assert issue in {item['code'] for item in audit['issues']} and audit['accepted_claim_count'] == 0
+
+
+@pytest.mark.parametrize(('problem', 'retained'), [('missing', []), ('unknown', []), ('duplicate', []), ('ok', ['c1'])])
+def test_review_quarantines_uncertain_claims_without_replacing_their_evidence(paperqa, tmp_path, problem, retained):
+    path = tmp_path / 'paper.html'
+    path.write_text('fixture', encoding='utf8')
+
+    def respond(system, prompt):
+        if 'Original source contexts:' in prompt:
+            return {'claims': [claim()], 'research_suggestions': [
+                    {'text': '复核训练设置', 'why': '检查可重复性', 'claim_ids': ['c1']}]}
+        result = review(*{'missing': [], 'duplicate': ['c1', 'c1']}.get(problem, ['c1']))
+        if problem == 'unknown':
+            result['claims'][0]['verdict'] = 'maybe'
+        return result
+
+    with closing(Store(tmp_path)) as store, closing(replay(store, respond, 2)) as client:
+        report = paper_analysis.analyze(**reader_input(), path=path, cache_dir=tmp_path, client=client)
+        assert [c['claim_id'] for c in report['claims']] == retained
+        assert bool(report['research_suggestions']) == bool(retained)
+        assert client.calls == 2
+
+
+def test_single_suggestion_verdict_cannot_approve_extra_advice():
+    valid = {'text': '复核训练设置', 'why': '检查可重复性', 'claim_ids': ['c1']}
+    extra = {**valid, 'text': '更换样本选择方式'}
+    data = {'claims': [claim()], 'research_suggestions': [None, valid, extra], 'followup_queries': [{}]}
+    audit = []
+    parsed, invalid = paper_analysis.parse_provider_reading(json.dumps(data), suggestion_audit=audit,
+        selected_records=[{'evidence_id': 'e10', 'text': 'The original training protocol.'}])
+    assert not invalid and [s.text for s in parsed.research_suggestions] == [valid['text']]
+    assert [row['index'] for row in audit] == [0, 2] and not parsed.followup_queries
+
+
+@pytest.mark.parametrize('mode', ['model_budget_unavailable', 'canceled', 'input_budget',
+                                  'no_new_material', 'fallback_model_failed'])
+def test_long_reading_router_falls_back_to_original_evidence_without_retries(mode):
+    records = [{'evidence_id': 'e1', 'text': 'First passage', 'section': 'Background'},
+               {'evidence_id': 'e2', 'text': 'See table.' * 50, 'provenance': [{'page_no': 8}]}]
+    initial = {'records': records[:1], 'chunks': paperqa_reading.source_chunks(records[:1])}
+    trace = []
+
+    def respond(prompt, schema, instruction):
+        assert json.loads(prompt)['catalog'][1]['pages'] == [8, 8]
+        if mode == 'fallback_model_failed':
+            raise OSError('offline')
+        assert mode == 'no_new_material'
+        return schema(routes=[{'question_id': 'q1', 'locator_ids': ['s2']}])
+
+    client = SimpleNamespace(backend='sol-high', config=LLMConfig(), last_usage={}, structured=respond,
+                             should_stop=lambda: mode == 'canceled',
+                             remaining=lambda: 2 if mode == 'model_budget_unavailable' else 3)
+    result = paperqa_reading.reading_materials(records, initial, questions=[{'id': 'q1', 'description': 'Which?'}],
+        client=client, max_characters=len(records[0]['text']) if mode == 'input_budget' else 80, trace=trace)
+    assert result['records'] == records[:1] and result['material_strategy']['routing']['status'] == mode
+    expected = {'no_new_material': ['completed'], 'fallback_model_failed': ['failed']}.get(mode, [])
+    assert [event['status'] for event in trace] == expected
+
+
+@pytest.mark.parametrize(('budget', 'expected_calls'), [(2, 1), (3, 3), (4, 4)])
+def test_truncated_grounded_reading_reserves_at_least_one_verification_call(saved_analysis, budget, expected_calls):
+    from neuroei.llm import ModelFailure
+
+    analysis, profile, paper = saved_analysis
+    evidence = EvidenceRecord.model_validate(analysis['evidence'][0])
+    item, = analysis['accepted_claims']
+    calls = []
+
+    def reply(prompt, schema, role):
+        calls.append(schema)
+        if calls.count(schema) == 1:
+            raise ModelFailure('Truncated/incomplete model output')
+        if schema is grounded.GroundedAnalysis:
+            assert '精简模式' in prompt and '最多2条' in prompt
+            return schema(items=[{'claim': item['claim'], **item['grounding']}])
+        assert '只给verdicts数组' in prompt
+        return schema(verdicts=[item['verification']])
+
+    client = SimpleNamespace(remaining=lambda: budget - len(calls), structured=reply)
+    if budget == 4:
+        report = grounded.analyze_grounded(client, profile, paper, [evidence], '训练设置')
+        assert report['degraded_output'] and audit_analysis(report, profile, paper)['accepted_claim_count'] == 1
+    else:
+        with pytest.raises(ModelFailure, match='Truncated'):
+            grounded.analyze_grounded(client, profile, paper, [evidence], '训练设置')
+    assert len(calls) == expected_calls

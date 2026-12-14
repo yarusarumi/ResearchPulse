@@ -7,11 +7,11 @@ def numeric_literals(text):
     text = text.replace("{,}", "").replace("−", "-").replace("–", "-")
     text = re.sub(r"(?<=\d),(?=\d{3}(?:\D|$))", "", text)
     words = {word: str(i) for i, word in enumerate(
-        "zero one two three four five six seven eight nine ten eleven twelve".split())}
+        ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"])}
     # Recognize explicit small number words; do not read 'five hundred' as the quantity five.
     text = re.sub(r"\b(" + "|".join(words) + r")\b(?![ -]+(?:hundred|thousand|million|billion)\b)",
-                  lambda match: words[match[0].lower()], text, flags=re.I)
-    return {Decimal(value) for value in re.findall(r"[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", text)}
+                  lambda match: words[match[0].lower()], text, flags=re.IGNORECASE)
+    return {Decimal(value) for value in re.findall(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?", text)}
 
 
 def check_numbers(claim, evidence):

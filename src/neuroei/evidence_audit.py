@@ -196,7 +196,7 @@ def audit_analysis(analysis: dict, profile: ProjectProfile, paper: PaperRecord, 
     if paraphrase is None:
         paraphrase = analysis.get("gate_version") in (
             GATE_VERSION, "grounding-gates-v3-paraphrase", "grounding-gates-v4-comparison-ellipsis",
-            "grounding-gates-v5-quantity-boundaries",
+            "grounding-gates-v5-quantity-boundaries", "grounding-gates-v6-quoted-quantities",
         )
     passing = support_spans = 0
     for position, entry in enumerate(raw_accepted):

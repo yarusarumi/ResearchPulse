@@ -9,7 +9,7 @@ from pydantic import Field
 from .config import StrictModel
 from .llm import ModelFailure
 from .models import Claim, EvidenceRecord, Verification
-from .quote_locations import contains_quote
+from .quote_locations import contains_label, contains_quote
 from .verification import check_numbers
 
 
@@ -104,12 +104,12 @@ def paraphrase_reason(claim_text, quotes):
     return None
 
 
-GATE_VERSION = "grounding-gates-v6-quoted-quantities"
+GATE_VERSION = "grounding-gates-v7-comparison-and-assumption-scope"
 EXTRACTION_VERSION = "located-quality-v2"
 
 
 def _comparison_label_present(label, quote):
-    if normalized(label) in quote:
+    if contains_label(normalized(label), quote):
         return True
     # Explicit English shared-noun ellipsis: “absolute instead of relative actions”.
     # Both contrasting adjectives and the shared noun must occur in this one quote.
@@ -121,6 +121,8 @@ def _comparison_label_present(label, quote):
 
 def grounding_check(item, by_id, *, paraphrase=True):
     reasons = []
+    if not item.claim.text.strip():
+        reasons.append("empty_claim")
     cited = set(item.claim.evidence_ids)
     if any(by_id[eid].quality_flags for eid in cited if eid in by_id):
         reasons.append("parser_quality_review_required")
@@ -152,17 +154,18 @@ def grounding_check(item, by_id, *, paraphrase=True):
             for label in (comparison.intervention, comparison.comparator):
                 if not _comparison_label_present(label, quote):
                     reasons.append("comparison_label_not_in_same_source_span")
-                if normalized(label) not in normalized(item.claim.text):
+                if not contains_label(normalized(label), normalized(item.claim.text)):
                     reasons.append("comparison_label_not_in_claim")
             if normalized(comparison.intervention) == normalized(comparison.comparator):
                 reasons.append("comparison_labels_identical")
     if item.assumption_scope != "none":
-        conditions = " ".join(normalized(s.quote) for s in item.supports if s.role == "condition").casefold()
+        spans = [normalized(s.quote).casefold() for s in item.supports if s.role == "condition"]
+        conditions = " ".join(spans)
         if not conditions:
             reasons.append("assumption_condition_span_required")
-        if item.assumption_scope == "solver_quality" and not (
-                re.search(r"\b(solver|optimizer)\b", conditions) and re.search(r"\b(monotonic\w*|improv\w*)\b", conditions)
-                and re.search(r"\b(budget|computation\w*)\b", conditions)):
+        if item.assumption_scope == "solver_quality" and not any(
+                re.search(r"\b(solver|optimizer)\b", span) and re.search(r"\b(monotonic\w*|improv\w*)\b", span)
+                and re.search(r"\b(budget|computation\w*)\b", span) for span in spans):
             reasons.append("solver_quality_not_grounded_in_solver_budget_span")
         if item.assumption_scope == "policy_optimization" and not re.search(r"\b(ppo|surrogate|advantage\w*)\b", conditions):
             reasons.append("policy_assumption_not_grounded")

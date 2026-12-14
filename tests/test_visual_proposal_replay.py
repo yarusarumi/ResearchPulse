@@ -156,3 +156,66 @@ def test_malformed_saved_proposal_cannot_abort_weekly_reuse():
     assert not proposal_issues({'category': 'conditional_result'})
     with pytest.raises(ValueError, match='实验设计无效'):
         render_design({**DESIGN, 'minimum_effect': '−0.4'})
+
+
+@pytest.mark.parametrize(('question', 'target'), [
+    ('图1的实验', 'Figure 1'), ('补充图1', 'Supplementary Figure 1'),
+    ('表1 的总计', 'Table 1'), ('表 S1 的总计', 'Supplementary Table 1'),
+])
+def test_main_and_supplementary_crops_are_distinct(question, target):
+    label = 'figure' if 'Figure' in target else 'table'
+    other = target.removeprefix('Supplementary ') if target.startswith('Supplementary') else 'Supplementary ' + target
+    earlier = [region(i, other, label) for i in range(1, 5)]
+    row = region(9, target, label)
+    assert visual.choose_pdf_regions([*earlier, row], [{'description': question}], selected=earlier)[0] == row
+
+
+@pytest.mark.parametrize('case', ['valid', 'failed', 'missing_item', 'extra_turn', 'empty', 'exit'])
+def test_visual_replay_uses_only_one_completed_response(monkeypatch, case):
+    reviewer = visual.CodexVisionReviewer('offline', {}, 'fixture', 'high')
+    monkeypatch.setattr(visual, 'prepared_image', lambda data: b'crop')
+    item = {'type': 'agent_message', 'text': json.dumps({'legend': ['base'], 'cells': [], 'gaps': []})}
+    done = {'type': 'turn.completed'}
+    events = [{'type': 'item.completed', 'item': item}, done]
+    if case == 'missing_item':
+        events[0].pop('item')
+    elif case == 'empty':
+        events.pop(0)
+    elif case in ('failed', 'extra_turn'):
+        events.append(done if case == 'extra_turn' else {'type': 'turn.failed'})
+
+    def respond(cmd, **kwargs):
+        assert cmd[0] == 'offline' and cmd[cmd.index('--model') + 1] == 'fixture'
+        assert b'unverified_ocr' in kwargs['input'] and kwargs['input'].count(b'X') == 1800
+        assert not kwargs['env'] and reviewer.policy.endswith('fixture:high')
+        return SimpleNamespace(returncode=int(case == 'exit'), stdout=b'\n'.join(json.dumps(e).encode() for e in events))
+
+    monkeypatch.setattr(visual.subprocess, 'run', respond)
+    report = visual.inspect_region(reviewer, b'png', 'X' * 2000)
+    if case == 'valid':
+        assert report['status'] == 'needs_human_verification' and report['details']['legend'] == ['base']
+    else:
+        assert report == {'status': 'unavailable'}
+
+
+@pytest.mark.parametrize('failure', ['render', 'model', 'duplicate_region', 'unknown_region'])
+def test_unusable_visual_replies_do_not_create_citable_details(failure):
+    row = region(2, 'Table 1')
+    calls = []
+
+    def render(*args):
+        if failure == 'render':
+            raise OSError('no region')
+        return b'crop'
+
+    def respond(prompt, schema, instruction, *, images):
+        calls.append(images)
+        if failure == 'model':
+            raise ValueError('missing')
+        ids = [1, 1] if failure == 'duplicate_region' else [2]
+        return schema(regions=[{'region': i, 'cells': [], 'legend': ['A'], 'gaps': []} for i in ids])
+
+    client = SimpleNamespace(backend='sol-high', remaining=lambda: 1, structured=respond)
+    report, = visual.review_pdf_regions('a.pdf', [row], [], client, render=render)
+    assert report['status'] == 'unavailable' and 'details' not in report
+    assert calls == ([] if failure == 'render' else [(b'crop',)])

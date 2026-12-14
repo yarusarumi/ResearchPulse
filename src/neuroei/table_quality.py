@@ -2,10 +2,32 @@
 import re
 
 
-def table_quality(text):
+def _rows(text):
     rows = [[cell.strip() for cell in line.strip().strip("|").split("|")]
             for line in text.splitlines() if line.strip().startswith("|")]
-    rows = [row for row in rows if not all(re.fullmatch(r"[:\- ]+", cell) for cell in row)]
+    return [row for row in rows if not all(re.fullmatch(r"[:\- ]+", cell) for cell in row)]
+
+
+def column_conflict(text, quote):
+    """Check explicit metric/value pairs only when the quoted table has a unique, simple header."""
+    rows = _rows(quote)
+    if len(rows) < 2 or len({len(row) for row in rows}) != 1:
+        return False
+    headers = [h.casefold() for h in rows[0]]
+    for index, header in enumerate(headers[1:], 1):
+        if not re.fullmatch(r"[a-z][a-z0-9_-]{2,40}", header) or headers.count(header) != 1:
+            continue
+        pattern = (r"(?<![a-z0-9_-])" + re.escape(header)
+                   + r"\s*(?:得分|分数|结果|score)?\s*(?:为|是|[=:：]|is)\s*([+−-]?\d+(?:\.\d+)?)(?![.\d%])")
+        for match in re.finditer(pattern, text, re.IGNORECASE):
+            value = match[1]
+            if any(value in row[1:] for row in rows[1:]) and all(row[index] != value for row in rows[1:]):
+                return True
+    return False
+
+
+def table_quality(text):
+    rows = _rows(text)
     flags = []
     if len(rows) < 2:
         flags.append("table_rows_missing")

@@ -16,6 +16,7 @@ from test_readers_replay import supplement_zip
 from neuroei import feishu_image_ocr, html_reader, paper_analysis
 from neuroei.models import PaperRecord
 from neuroei.paper_analysis import parse_docling
+from neuroei.paperqa_reading import explicit_table_ids
 from neuroei.store import Store
 
 PAPER = PaperRecord(paper_id='arxiv:2610.90001', version='v2', title='Offline maze', published='2026-10-01',
@@ -137,6 +138,7 @@ def test_docling_provenance_stops_invalid_pages_before_prompt_or_visual_review(t
         SimpleNamespace(label='section_header', self_ref='#/texts/0', text='Results', prov=[location(1)]),
         SimpleNamespace(label='table', self_ref='#/tables/0', prov=[location(0), location(2), location(3)],
                         export_to_markdown=lambda doc: '| Task | Score |\n|---|---|\n| A | 7 |',
+                        caption_text=lambda doc: 'Supplementary Table 1: Main results',
                         data=SimpleNamespace(model_dump=lambda mode: {'num_rows': 2})),
         SimpleNamespace(label='picture', self_ref='#/pictures/0', prov=[location(2)],
                         caption_text=lambda doc: 'Figure 1'),
@@ -150,6 +152,9 @@ def test_docling_provenance_stops_invalid_pages_before_prompt_or_visual_review(t
     assert [r['page_no'] for r in table['provenance']] == [2]
     visual, figure = parsed['visual_regions']
     assert visual['evidence_id'] == table['evidence_id']
+    assert explicit_table_ids(parsed['evidence'], '表 S1 的实验') == [table['evidence_id']]
+    assert not explicit_table_ids(parsed['evidence'], '表 1 的实验')
+    assert 'Supplementary' not in table['text']  # Caption is a locator, not a table cell.
     assert figure['caption'] == 'Figure 1' and figure['label'] == 'figure'
     prompt = paper_analysis.reading_prompt(IDENTITY, [], [table])
     assert '"pages": [2]' in prompt and 'bbox' not in prompt

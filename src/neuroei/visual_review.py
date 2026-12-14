@@ -14,16 +14,17 @@ from pydantic import Field
 
 from .config import StrictModel
 from .llm import ModelFailure
+from .quote_locations import REFERENCE_NUMBER, SUPPLEMENT, reference_number
 
 MAX_REGIONS = 2
 MAX_INPUT_PIXELS = 12_000_000
 MAX_IMAGE_SIDE = 1_600
 POLICY = 'codex-luna-visual-review-v2'
-PDF_VISUAL_POLICY = 'sol-pdf-visual-evidence-v2'
+PDF_VISUAL_POLICY = 'sol-pdf-visual-evidence-v3'
 MAX_PDF_REGIONS = 3
 _FIGURE_REF = re.compile(
-    r'((?<![a-z0-9_])(?:fig(?:ure)?\.?|tables?|eq(?:uation)?\.?|pages?)|图|表|公式)'
-    r'\s*\(?([sS]?\d+(?:\.\d+)*[a-z]?|[IVXLCDM]+)(?![a-z0-9_])', re.IGNORECASE)
+    SUPPLEMENT + r'((?<![a-z0-9_])(?:fig(?:ure)?\.?|tables?|eq(?:uation)?\.?|pages?)|图|表|公式)'
+    r'\s*\(?' + REFERENCE_NUMBER, re.IGNORECASE)
 _REF_TYPES = {'fig': 'figure', 'figure': 'figure', 'table': 'table', 'tables': 'table',
               'eq': 'formula', 'equation': 'formula', 'page': 'scan_page', 'pages': 'scan_page',
               '图': 'figure', '表': 'table', '公式': 'formula'}
@@ -71,8 +72,8 @@ class PDFReview(StrictModel):
 
 
 def _references(text):
-    marked = {(_REF_TYPES[kind.lower().rstrip('.')], number.upper())
-              for kind, number in _FIGURE_REF.findall(text)}
+    marked = {(_REF_TYPES[kind.lower().rstrip('.')], reference_number(prefix, number))
+              for prefix, kind, number in _FIGURE_REF.findall(text)}
     return marked | {('scan_page', num) for num in re.findall(r'第\s*(\d+)\s*页', text)}
 
 
@@ -230,14 +231,13 @@ class CodexVisionReviewer:
                 '不要推算曲线、换算比率、改单位、补字或下实验结论。\n'
                 + json.dumps({'unverified_ocr': transcript[:1800]}, ensure_ascii=False)
             ).encode(), check=False, env=self.environment, capture_output=True, timeout=35)
-        if response.returncode:
+        from .codex_model_client import _read_turn
+
+        try:
+            answer, _ = _read_turn(response.stdout, response.returncode)
+        except ModelFailure:
             return None
-        data = [json.loads(line) for line in response.stdout.splitlines() if line.startswith(b'{')]
-        if sum(row.get('type') == 'turn.completed' for row in data) != 1:
-            return None
-        messages = [row['item']['text'] for row in data if row.get('type') == 'item.completed'
-                    and row['item']['type'] == 'agent_message']
-        return VisualReview.model_validate_json(messages[-1]).model_dump() if messages else None
+        return VisualReview.model_validate_json(answer).model_dump()
 
 
 def inspect_region(reviewer, image, transcript):

@@ -19,8 +19,8 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from .llm import ModelFailure
-from .quote_locations import contains_quote
-from .table_quality import table_quality
+from .quote_locations import contains_label, contains_quote
+from .table_quality import column_conflict, table_quality
 from .verification import numeric_literals
 
 
@@ -40,22 +40,27 @@ def numeric_values(text):
 
 # Reject a direct unit contradiction, without guessing units in unlabelled table cells.
 _QUANTITY_UNITS = re.compile(
-    r"(?<![A-Za-z0-9_.])([+-]?\d+(?:\.\d+)?)\s*-?\s*"
-    r"(个百分点|百分[点點]|[%％]|毫秒|秒|比特|字节|"
-    r"(?:percentage\s+points?|percent|milliseconds?|ms|seconds?|s|bits?|bytes?|[KMGT]i?B)(?![A-Za-z]))")
-_UNIT_ALIASES = {"个百分点": "pp", "百分点": "pp", "百分點": "pp", "％": "%", "percent": "%",
+    r"(?<![A-Za-z0-9_.])([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?)\s*-?\s*"
+    r"(个\s*百分点|百分[点點]|[%％]|毫秒|秒|比特|字节|"
+    r"(?:percentage\s+points?|percent|milliseconds?|ms|seconds?|s|bits?|bytes?|[KMGT]i?B|[munpkMGµμ]?(?:W|Hz))(?![A-Za-z]))")
+_UNIT_ALIASES = {"百分点": "pp", "百分點": "pp", "％": "%", "percent": "%",
                  "毫秒": "ms", "millisecond": "ms", "秒": "s", "second": "s", "比特": "bit", "字节": "byte"}
 
 
 def explicit_units(text):
     pairs = set()
     for value, unit in _QUANTITY_UNITS.findall(text.replace("−", "-")):
-        if unit.startswith("percentage"):
+        if unit.startswith(("percentage", "个")):
             unit = "pp"
         elif unit in ("milliseconds", "seconds", "bits", "bytes"):
             unit = unit[:-1]
-        pairs.add((Decimal(value), _UNIT_ALIASES.get(unit, unit)))
+        pairs.add((Decimal(value), _UNIT_ALIASES.get(unit, unit).replace("µ", "μ")))
     return pairs
+
+
+def unit_conflict(text, quotes):
+    sources = explicit_units(quotes)
+    return bool({v for v, _ in explicit_units(text) - sources} & {v for v, _ in sources})
 
 
 # Narrow check for explicitly reported seed exceptions. Free-text result semantics
@@ -287,6 +292,8 @@ def check_condition_supports(provider, contexts, records):
                     quotes.append(support.quote)
             if numeric_values(value) - numeric_values("\n".join(quotes)):
                 errors.append({"field": field, "reason": "condition_number_missing_from_own_quotes"})
+            elif unit_conflict(value, "\n".join(quotes)):
+                errors.append({"field": field, "reason": "condition_unit_conflicts_with_own_quotes"})
             elif seed_exception_conflict(value, quotes):
                 errors.append({"field": field, "reason": "seed_count_scope_conflict"})
         if set(claim.condition_supports) - set(ConditionSet.model_fields):
@@ -358,7 +365,13 @@ def parse_provider_reading(raw, *, selected_records=None, recovery_audit=None, s
     suggestions, rejected_suggestions = [], []
     for index, suggestion in enumerate(data["research_suggestions"]):
         try:
-            suggestions.append(Suggestion.model_validate(suggestion))
+            parsed_advice = Suggestion.model_validate(suggestion)
+            # Semantic review returns a single verdict, so it must see at most one suggestion.
+            if not parsed_advice.text.strip() or not parsed_advice.why.strip() or suggestions:
+                rejected_suggestions.append({"index": index, "suggestion": suggestion,
+                    "errors": [{"type": "extra_suggestion" if suggestions else "empty_suggestion"}]})
+                continue
+            suggestions.append(parsed_advice)
         except ValidationError as exc:
             rejected_suggestions.append({"index": index, "suggestion": suggestion,
                 "errors": exc.errors(include_url=False, include_input=False)})
@@ -533,8 +546,8 @@ def parse_docling(path, paper, *, artifacts_path=None, defer_scan_fallback=False
                 warnings.append(f"Discarded invalid page reference for {locator}")
                 continue
             provenance.append(loc)
+        caption = item.caption_text(doc) if (table or visual) and hasattr(item, "caption_text") else ""
         if visual:
-            caption = item.caption_text(doc) if hasattr(item, "caption_text") else ""
             for loc in provenance:
                 if loc.get("bbox"):
                     regions.append({**identity, "page_no": loc["page_no"], "bbox": loc["bbox"],
@@ -542,7 +555,7 @@ def parse_docling(path, paper, *, artifacts_path=None, defer_scan_fallback=False
                                     "caption": (caption or text or section or "")[:300]})
         if text.strip():
             records.append({**identity, "file": str(target), "section": section, "provenance": provenance,
-                            "text": text, "label": label,
+                            "text": text, "label": label, "caption": caption or None,
                             "table": item.data.model_dump(mode="json") if table else None,
                             "quality": table_quality(text) if table else None})
     parser = {"docling-slim": version("docling-slim"), "docling-core": version("docling-core")}
@@ -573,6 +586,8 @@ def check_reading(reading, records, question_ids):
     duplicated = {c.claim_id for c in reading.claims if sum(x.claim_id == c.claim_id for x in reading.claims) > 1}
     for claim in reading.claims:
         errors = []
+        if not claim.text.strip():
+            errors.append("empty_claim")
         if claim.claim_id in duplicated:
             errors.append("duplicate_claim_id")
         quotes = []
@@ -593,13 +608,14 @@ def check_reading(reading, records, question_ids):
             if numeric_values(literal) - source_numbers:
                 errors.append("literal_missing_from_bound_quotes")
         for literal in claim.comparator_literals:
-            if not any(literal in q for q in quotes):
+            if not any(contains_label(literal, q) for q in quotes):
                 errors.append("literal_missing_from_bound_quotes")
         if numeric_values(claim.text) - source_numbers:
             errors.append("claim_number_not_in_bound_quotes")
-        source_units = explicit_units("\n".join(quotes))
-        reported = explicit_units("\n".join([claim.text, *filter(None, claim.conditions.values())]))
-        if {value for value, _ in reported - source_units} & {value for value, _ in source_units}:
+        reported = "\n".join([claim.text, *filter(None, claim.conditions.values())])
+        if len(quotes) == 1 and "|" in quotes[0] and column_conflict(reported, quotes[0]):
+            errors.append("claim_value_in_wrong_table_column")
+        if unit_conflict(reported, "\n".join(quotes)):
             errors.append("claim_unit_conflicts_with_bound_quotes")
         required = {"dataset", "task", "training", "evaluation", "comparator", "metric", "statistical_unit"}
         if claim.experimental and not required.issubset(claim.conditions):
@@ -631,8 +647,8 @@ def check_reading(reading, records, question_ids):
             reasons.append("empty_suggestion")
         if not set(suggestion.claim_ids).issubset(valid):
             reasons.append("invalid_supporting_claim")
-        quotes = " ".join(s["quote"] for cid in suggestion.claim_ids if cid in by_id
-                          for s in by_id[cid]["supports"])
+        spans = [s["quote"] for cid in suggestion.claim_ids if cid in by_id for s in by_id[cid]["supports"]]
+        quotes = " ".join(spans)
         # Unknown hyperparameters stay variables. Even matching numbers remain semantic-review pending.
         # A symbolic parameter domain (e.g. δ > 0) does not claim a measured value.
         parameters = [re.sub(r"(?:^|[，,；;])\s*[a-zA-Zα-ω]\s*>\s*0\s*$", "", value)
@@ -642,8 +658,9 @@ def check_reading(reading, records, question_ids):
         prose = re.sub(r"[A-Za-z]_\{t\s*[-−+]\s*1\}", "", prose)
         if numeric_values(prose) - numeric_values(quotes):
             reasons.append("suggestion_numbers_not_in_supporting_quotes")
-        sources = explicit_units(quotes)
-        if {v for v, _ in explicit_units(prose) - sources} & {v for v, _ in sources}:
+        if seed_exception_conflict(prose, spans):
+            reasons.append("seed_count_scope_conflict")
+        if unit_conflict(prose, quotes):
             reasons.append("suggestion_unit_conflicts_with_bound_quotes")
         if reasons:
             sections["rejected_suggestions"].append({"suggestion": suggestion.model_dump(mode="json"),
@@ -675,13 +692,13 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
     visual_policy = pdf_visual_policy(client) if is_pdf else None
     directory = Path(cache_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    config = {"reader": "paper-analysis-v7.8", "gate_version": "literal-units-and-seed-scope-v9",
+    config = {"reader": "paper-analysis-v7.9", "gate_version": "literal-units-and-seed-scope-v10",
               "reading": "paperqa-experiment-controls-v6",
               "citation_gate": "native-scope-unique-exact-numeric-v6",
-              "provider_schema": "atomic-provider-claims-v1",
+              "provider_schema": "atomic-provider-claims-v2",
               "reading_materials": reading_materials_policy(client),
-              "retrieval": "paperqa-bge-m3-cpu-mmr-top4-table-ref-v4" if embedding_model_path else
-                           "paperqa-sparse-mmr-4096-top4-table-ref-v4",
+              "retrieval": "paperqa-bge-m3-cpu-mmr-top4-table-ref-v5" if embedding_model_path else
+                           "paperqa-sparse-mmr-4096-top4-table-ref-v5",
               "embedding_model_path": str(embedding_model_path) if embedding_model_path else None,
               "model_input_byte_budget": 200000,
               "max_characters": max_characters,

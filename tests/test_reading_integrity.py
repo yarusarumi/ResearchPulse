@@ -137,3 +137,89 @@ def test_seed_counts_stay_bound_to_the_named_benchmark(text, conflict):
     assert bool(accepted) != conflict
     if conflict:
         assert 'seed_count_scope_conflict' in rejected[0]['reasons']
+
+
+@pytest.mark.parametrize(('source', 'value'), [
+    ('Latency is 20 ms.', '20 秒'), ('Power was 5 mW.', '5 MW'), ('Window is 1.5e-3 s.', '1.5e-3 ms'),
+    ('Gain was 3 percent.', '3 个百分点')])
+def test_condition_cannot_borrow_unit_from_another_field(source, value):
+    output = provider(source)
+    claim = output.claims[0]
+    claim.conditions.training = value
+    claim.supports[0] = claim.supports[0].model_copy(update={'evidence_id': 'other', 'quote': value})
+    records = [{'evidence_id': 'e1', 'text': source}, {'evidence_id': 'other', 'text': value}]
+    checked, failures = check_condition_supports(output, [], records)
+    assert not checked.claims
+    assert failures[0]['errors'] == [{'field': 'training', 'reason': 'condition_unit_conflicts_with_own_quotes'}]
+
+
+def test_advice_must_preserve_exception_seed_counts():
+    quote = 'We used five seeds per benchmark, except for two seeds for Arcade.'
+    reading = provider(quote).as_reading(['q1'])
+    advice = reading.research_suggestions[0]
+    advice.why = 'Arcade 使用 5 个训练种子。'
+    _, _, sections = check_reading(reading, [{'evidence_id': 'e1', 'text': quote}], ['q1'])
+    assert not sections['research_suggestions']
+    assert 'seed_count_scope_conflict' in sections['rejected_suggestions'][0]['reasons']
+
+
+@pytest.mark.parametrize('literal', ['PPO', '   ', 'SAC'])
+def test_comparator_needs_whole_name_not_part_of_another_method(literal):
+    quote = 'We compared TRPPO with SACv2.'
+    reading = provider(quote).as_reading(['q1'])
+    reading.claims[0].comparator_literals = [literal]
+    accepted, rejected, _ = check_reading(reading, [{'evidence_id': 'e1', 'text': quote}], ['q1'])
+    assert not accepted and 'literal_missing_from_bound_quotes' in rejected[0]['reasons']
+
+
+@pytest.mark.parametrize(('quote', 'text', 'comparison', 'expected'), [
+    ('TRPPO versus SAC on games', 'PPO 优于 SAC', ('PPO', 'SAC', 0), 'comparison_label_not_in_same_source_span'),
+    ('PPO versus SAC on games', 'TRPPO 优于 SAC', ('PPO', 'SAC', 0), 'comparison_label_not_in_claim'),
+    ('PPO versus SAC on games', 'PPO 优于 SAC', ('PPO', 'PPO', 0), 'comparison_labels_identical'),
+    ('PPO versus SAC on games', 'PPO 优于 SAC', ('PPO', 'SAC', 1), 'comparison_support_missing'),
+    ('PPO versus SAC on games', 'PPO 优于 SAC', None, 'comparison_labels_required'),
+    ('PPO versus SAC on games', 'PPO 优于 SAC', ('PPO', 'SAC', 0), None),
+    ('Use absolute instead of relative actions on games', 'absolute actions 优于 relative actions',
+     ('absolute actions', 'relative actions', 0), None),
+])
+def test_comparison_requires_same_span_and_exact_method_names(quote, text, comparison, expected):
+    item = GroundedItem(claim={'text': text, 'kind': 'paper_fact', 'evidence_ids': ['e'],
+                               'question_ids': ['q'], 'limitation': '仅此任务'},
+                        supports=[{'evidence_id': 'e', 'role': 'control', 'quote': quote}],
+                        comparison=dict(zip(('intervention', 'comparator', 'support_index'), comparison))
+                        if comparison else None)
+    evidence = EvidenceRecord(evidence_id='e', text=quote, file='f', paper_id='p', paper_version='v',
+                              block_id='b', page=1, parser_version='1')
+    assert grounding_check(item, {'e': evidence})['reasons'] == ([expected] if expected else [])
+
+
+@pytest.mark.parametrize(('scope', 'error'), [
+    ('none', 'solver_quality_scope_required'),
+    ('solver_quality', 'solver_quality_not_grounded_in_solver_budget_span'),
+    ('policy_optimization', 'policy_assumption_not_grounded'),
+    ('dynamics_bound', 'dynamics_assumption_not_grounded'),
+])
+def test_assumption_must_come_from_an_applicable_condition(scope, error):
+    spans = ['We use a solver.', 'The budget improves accuracy in a different experiment.']
+    item = GroundedItem(claim={'text': '求解器假设随计算预算单调改善', 'kind': 'paper_fact', 'evidence_ids': ['e'],
+                               'question_ids': ['q'], 'limitation': '仅此任务'},
+                        supports=[{'evidence_id': 'e', 'role': 'condition', 'quote': s} for s in spans],
+                        assumption_scope=scope)
+    evidence = EvidenceRecord(evidence_id='e', text=' '.join(spans), file='f', paper_id='p', paper_version='v',
+                              block_id='b', page=1, parser_version='1')
+    assert grounding_check(item, {'e': evidence})['reasons'] == [error]
+
+
+@pytest.mark.parametrize(('source', 'supported', 'inflated'), [
+    ('.5%', '0.5%', '5%'), ('−.25 mW', '−0.25 mW', '25 mW'), ('.5e-2 s', '0.005 秒', '0.05 秒')])
+def test_leading_decimal_and_sign_survive_claim_and_suggestion_validation(source, supported, inflated):
+    quote = f'The reported value was {source}.'
+    reading = provider(quote).as_reading(['q1'])
+    reading.claims[0].text = supported
+    reading.research_suggestions[0].why = inflated
+    records = [{'evidence_id': 'e1', 'text': quote}]
+    accepted, _, sections = check_reading(reading, records, ['q1'])
+    assert len(accepted) == 1 and not sections['research_suggestions']
+    assert 'suggestion_numbers_not_in_supporting_quotes' in sections['rejected_suggestions'][0]['reasons']
+    reading.claims[0].text = inflated
+    assert not check_reading(reading, records, ['q1'])[0]

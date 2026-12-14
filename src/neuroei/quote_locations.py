@@ -4,6 +4,24 @@ import re
 _QUANTITY = re.compile(r"[+\-−–]?(?:\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)(?:[eE][+\-−–]?\d+)?")
 
 
+SUPPLEMENT = r"((?<![a-z0-9_])supplementary\s+|补充\s*)?"
+REFERENCE_NUMBER = r"(s?\d+(?:\.\d+)*[a-z]?|[IVXLCDM]+)(?![a-z0-9_]|\.\d)"
+
+
+def reference_number(prefix, number):
+    """Treat Supplementary Table 1 and Table S1 as the same reference, distinct from Table 1."""
+    return 'S' + number.upper().removeprefix('S') if prefix else number.upper()
+
+
+def contains_label(label, text):
+    """Require whole ASCII method names, including when embedded in Chinese prose."""
+    if not label.strip():
+        return False
+    left = r'(?<![A-Za-z0-9_])' if re.match(r'[A-Za-z0-9_]', label) else ''
+    right = r'(?![A-Za-z0-9_])' if re.search(r'[A-Za-z0-9_]$', label) else ''
+    return bool(re.search(left + re.escape(label) + right, text))
+
+
 def presentation_text(text):
     # Only prose typography: do not normalize signs, decimals, equations or units.
     text = re.sub(r"(?<=[A-Za-z])[\u2010\u2011\u2013](?=[A-Za-z])", "-", text)
