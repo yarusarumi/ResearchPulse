@@ -135,6 +135,7 @@ def daily_model_records(records, prior_sources, day, manifest, review=None):
         path = paths[parent_source]
         prefix = ' / '.join(path)
         edited_today = record.source_modified_at and record.source_modified_at.astimezone(TZ).date() > day
+        retry_text = False
         changed = []
         ambiguous = []
         has_dated_sections = has_undated_material = False
@@ -149,8 +150,12 @@ def daily_model_records(records, prior_sources, day, manifest, review=None):
             if (edited_today and block_day is not None and block_day != day
                     and block.block_id not in pending):
                 continue
-            if old.get(block.block_id) == block.text.replace('\r\n', '\n') and not (
-                    block.block_id in incomplete and block_day == day):
+            if block.block_id in incomplete and (block_day or record.record_date) == day:
+                # A failed block needs a full retry, even if a line diff would be empty.
+                retry_text |= block.block_id == 'text'
+                changed.append(block)
+                continue
+            if old.get(block.block_id) == block.text.replace('\r\n', '\n'):
                 continue
             if (review and block_day is None and record.record_date != day
                     and block.block_id != 'text' and block.text.strip()):
@@ -187,7 +192,7 @@ def daily_model_records(records, prior_sources, day, manifest, review=None):
                 else:
                     unverified.append(record.source_id)
             continue
-        if len(changed) == 1 and changed[0].block_id == 'text' and 'text' in old:
+        if len(changed) == 1 and changed[0].block_id == 'text' and 'text' in old and not retry_text:
             # A cloud Markdown/text file is one block. Keep the exact changed line ranges
             # so the reader can still resolve each quote to its original position.
             block = changed[0]
@@ -410,13 +415,16 @@ class SharedFolder(Feishu):
                 invalidate_grant(self.store, self.account['user_id'], self.grant_id)
                 raise FeishuAuthorizationRequired('飞书授权已失效，请重新授权。')
             response.raise_for_status()
-            is_json = response.headers.get('content-type', '').startswith('application/json')
+            mime = response.headers.get('content-type', '').partition(';')[0].strip().lower()
+            if (response.status_code != 200 or 'content-range' in response.headers
+                    or mime in ('text/html', 'application/xhtml+xml')):
+                raise DocumentReadUnavailable('飞书未返回完整的文本文件，请重试。')
             data = bytearray()
             for chunk in response.iter_bytes():
                 data.extend(chunk)
                 if len(data) > 400_000:
                     raise DocumentReadUnavailable('飞书文本文件超过 400 KB。')
-        if is_json:
+        if mime == 'application/json':
             try:
                 code = json.loads(data).get('code')
             except (ValueError, AttributeError):
@@ -479,6 +487,8 @@ def _manual_page(document, source_id, offset, limit):
         if limit is not None and len(lines) >= limit:
             break
         if page_chars + len(line['text']) + 1 > 200_000:
+            if not lines:
+                raise ManualSelectionError('单行超过预览上限，请先在飞书中将该行拆分。')
             truncated = True
             break
         lines.append({**line, 'date': line['date'].isoformat() if line['date'] else None})

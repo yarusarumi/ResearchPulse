@@ -12,11 +12,12 @@ from pydantic import AwareDatetime, Field, PrivateAttr, model_validator
 from .config import StrictModel, code_revision
 from .execution import project_lock
 from .feishu_image_ocr import is_image_transcript
-from .llm import ModelFailure, ModelUnavailable, RETRYABLE_MODEL_AVAILABILITY
+from .llm import RETRYABLE_MODEL_AVAILABILITY, ModelFailure, ModelUnavailable
 from .models import SourceBlock
+from .quote_locations import contains_quote
 
 TZ = ZoneInfo("Asia/Shanghai")
-POLICY = "project-understanding-v1.6.11"
+POLICY = "project-understanding-v1.6.12"
 QUOTE_RESOLUTION_POLICY = "unique-source-span-nbsp-space-v1"
 MANUAL_SELECTION_POLICY = "feishu-manual-lines-v1"
 MAX_UNDERSTANDING_INPUT_CHARS = 180_000
@@ -94,7 +95,7 @@ class Citation(StrictModel):
 
 class StateItem(StrictModel):
     id: str
-    kind: Literal["goal", "question", "method", "data", "setting", "result", "difficulty",
+    kind: Literal["goal", "question", "method", "data", "setting", "result", "observation", "difficulty",
                   "hypothesis", "plan", "constraint", "exclusion", "suggestion"]
     text: str = Field(min_length=1)
     epistemic: Literal["recorded", "unconfirmed", "inference"]
@@ -260,7 +261,7 @@ def model_payload(payload):
         obj = {k: item[k] for k in ("id", "kind", "text", "epistemic", "conditions", "occurred_on",
                "relation", "target_ids", "state_status", "temporal_status") if k in item}
         obj["citations"] = [{k: ref.get(k) for k in ("source_id", "block_id", "quote", "record_date",
-            "source_modified_at")} for ref in item.get("source_refs", item["citations"])]
+            "source_modified_at")} for ref in item.get("source_refs", item.get("citations", []))]
         items.append(obj)
     return {k: v for k, v in {**payload, "journals": journals, "prior_items": items}.items()
             if k != "instruction"}  # The same instruction is already the system message.
@@ -367,9 +368,11 @@ def _validate_extraction(extraction, records, prior):
             reviews[source_id] = RecordReview(source_id=source_id, decision="no_research_change",
                                               reason="Missing review treated as no change")
             warnings.append(f"missing_review:{source_id}")
+    needs_context = set()
     for review in reviews.values():
         if review.decision == "needs_context":
             # Preserve the model's items but downgrade them to unconfirmed evidence.
+            needs_context.add(review.source_id)
             review.decision = "research_change"
             review.reason = (review.reason + " [model requested more context]")[:500]
             warnings.append(f"source_needs_context:{review.source_id}")
@@ -384,6 +387,42 @@ def _validate_extraction(extraction, records, prior):
             warnings.append(f"duplicate_item_dropped:{item.id}")
             continue
         item_ids.add(item.id)
+        valid_refs = []
+        image_refs = 0
+        for ref in item.citations:
+            record = sources.get(ref.source_id)
+            if record is None:
+                warnings.append(f"citation_source_outside_update:{item.id}:{ref.source_id} "
+                                "(Citation source is outside this update's journals)")
+                continue
+            block = next((b for b in record.blocks if b.block_id == ref.block_id), None)
+            if block is None:
+                warnings.append(f"citation_block_unknown:{item.id}:{ref.block_id} "
+                                "(Citation block does not belong to its source journal)")
+                continue
+            if ref.quote not in block.text or not contains_quote(ref.quote, block.text):
+                warnings.append(f"citation_quote_mismatch:{item.id}:{ref.block_id} "
+                                "(Citation must match an exact quotation in its cited block)")
+                continue
+            if reviews[ref.source_id].decision != "research_change":
+                warnings.append(f"citation_not_research_change:{item.id}:{ref.source_id} "
+                                "(State item must cite a research_change record)")
+                continue
+            valid_refs.append(ref)
+            image_refs += is_image_transcript(block.section)
+            cited.add(ref.source_id)
+        item.citations = valid_refs
+        if not item.citations:
+            warnings.append(f"item_dropped_without_valid_citation:{item.id}")
+            item_ids.discard(item.id)
+            continue
+        if image_refs == len(valid_refs):
+            item.epistemic = "unconfirmed"
+        if image_refs and item.relation in ("corrects", "contradicts"):
+            item.relation = "add"
+            item.target_ids = []
+        if any(ref.source_id in needs_context for ref in item.citations):
+            item.epistemic = "unconfirmed"
         if item.epistemic == "inference" and item.kind not in ("question", "hypothesis", "suggestion"):
             item.epistemic = "unconfirmed"
             warnings.append(f"inference_downgraded:{item.id}")
@@ -405,33 +444,6 @@ def _validate_extraction(extraction, records, prior):
                 warnings.append(f"relation_downgraded:{item.id}")
                 item.relation = "add"
                 item.target_ids = []
-        valid_refs = []
-        for ref in item.citations:
-            record = sources.get(ref.source_id)
-            if record is None:
-                warnings.append(f"citation_source_outside_update:{item.id}:{ref.source_id} "
-                                "(Citation source is outside this update's journals)")
-                continue
-            block = next((b for b in record.blocks if b.block_id == ref.block_id), None)
-            if block is None:
-                warnings.append(f"citation_block_unknown:{item.id}:{ref.block_id} "
-                                "(Citation block does not belong to its source journal)")
-                continue
-            if ref.quote not in block.text:
-                warnings.append(f"citation_quote_mismatch:{item.id}:{ref.block_id} "
-                                "(Citation must match an exact quotation in its cited block)")
-                continue
-            if reviews[ref.source_id].decision != "research_change":
-                warnings.append(f"citation_not_research_change:{item.id}:{ref.source_id} "
-                                "(State item must cite a research_change record)")
-                continue
-            valid_refs.append(ref)
-            cited.add(ref.source_id)
-        item.citations = valid_refs
-        if not item.citations:
-            warnings.append(f"item_dropped_without_valid_citation:{item.id}")
-            item_ids.discard(item.id)
-            continue
         primary = sources[item.citations[0].source_id]
         if (item.occurred_on and primary.record_date and item.occurred_on > primary.record_date
                 and item.kind != "plan"):
@@ -448,6 +460,10 @@ def _validate_extraction(extraction, records, prior):
     needs = []
     question_ids = set()
     for need in extraction.needs:
+        need.question_id = need.question_id.strip()
+        if not need.question_id or not need.description.strip() or not need.next_decision.strip():
+            warnings.append(f"need_dropped_incomplete:{need.question_id}")
+            continue
         if need.question_id in question_ids:
             warnings.append(f"duplicate_question_dropped:{need.question_id}")
             continue
@@ -456,7 +472,7 @@ def _validate_extraction(extraction, records, prior):
             warnings.append(f"need_dropped_without_items:{need.question_id}")
             continue
         need.change_item_ids = change_ids
-        need.queries = [query for query in need.queries if query.strip()]
+        need.queries = list(dict.fromkeys(query.strip() for query in need.queries if query.strip()))
         if not need.queries:
             warnings.append(f"need_dropped_without_queries:{need.question_id}")
             continue
@@ -481,20 +497,6 @@ def _validate_extraction(extraction, records, prior):
         raise UnusableExtraction("No usable items or needs in model output: " + "; ".join(warnings))
     extraction.warnings = [*extraction.warnings, *warnings]
     return extraction
-
-
-def _mark_image_observations(extraction, records):
-    images = {(record.source_id, block.block_id) for record in records for block in record.blocks
-              if is_image_transcript(block.section)}
-    if not images:
-        return
-    for item in extraction.items:
-        is_image = [(ref.source_id, ref.block_id) in images for ref in item.citations]
-        if all(is_image):
-            item.epistemic = 'unconfirmed'
-        if any(is_image) and item.relation in ('corrects', 'contradicts'):
-            item.relation = 'add'
-            item.target_ids = []
 
 
 def _table_header_for_quote(text, quote, offset):
@@ -695,6 +697,9 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
     manual_source = manual_selection.get("source_id") if isinstance(manual_selection, dict) else None
     if manual_selection is not None and not manual_source:
         return {**base, "status": "failed", "reason": "manual_selection_invalid"}
+    manual_images = {f"{manual_source}:image:{block_id}"
+                     for block_id in ((manual_selection or {}).get("image_block_ids") or [])}
+    image_records = []
     incomplete_sources = state.get("incomplete_sources", {})
     eligible, future = [], 0
     source_cutoff = imported_at or as_of
@@ -704,6 +709,8 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
                 (record.source_modified_at and record.source_modified_at > source_cutoff)):
             future += 1
             continue
+        if record.source_id in manual_images:
+            image_records.append(record)
         prior_source = state["sources"].get(record.source_id, {})
         changed = (prior_source.get("version") != record.content_version or prior_source.get("deferred_dated_blocks")
                    or record.source_id in incomplete_sources)
@@ -748,9 +755,8 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
         target = next((record for record in eligible if record.source_id == manual_source), None)
         if target is None:
             return {**base, "status": "failed", "reason": "manual_selection_source_missing"}
-        try:
-            line_start, line_end = int(manual_selection["line_start"]), int(manual_selection["line_end"])
-        except (KeyError, TypeError, ValueError):
+        line_start, line_end = manual_selection.get("line_start"), manual_selection.get("line_end")
+        if type(line_start) is not int or type(line_end) is not int:
             return {**base, "status": "failed", "reason": "manual_selection_invalid"}
         if target.blocks and target.blocks[0].revision != manual_selection.get("revision"):
             return {**base, "status": "failed", "reason": "manual_selection_stale",
@@ -761,11 +767,8 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
         sliced = _slice_manual_record(target, line_start, line_end)
         if not sliced.blocks:
             return {**base, "status": "failed", "reason": "manual_selection_empty"}
-        image_ids = [str(block_id) for block_id in (manual_selection.get('image_block_ids') or [])]
-        image_records = [record for record in batch.records
-                         if record.source_id in {f"{manual_source}:image:{block_id}" for block_id in image_ids}]
-        if len(image_records) < len(image_ids):
-            base["warnings"].append(f"manual_selection_images_missing:{len(image_ids) - len(image_records)}")
+        if len(image_records) < len(manual_images):
+            base["warnings"].append(f"manual_selection_images_missing:{len(manual_images) - len(image_records)}")
         model_records = [sliced, *image_records]
         eligible = [target, *image_records]
         base["warnings"].append(f"manual_selection_lines:{line_start}-{line_end}")
@@ -980,7 +983,6 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
                             "run_id": run, "request_id": "progress-" + run if may_request else None,
                             "audit_ref": getattr(extractor, "audit_ref", None), "resolutions": resolutions}, immutable=True)
                         base["citation_resolution_refs"].append(resolution_ref)
-                    _mark_image_observations(extraction, records)
                     extraction = _validate_extraction(extraction, records, new_state["items"])
                 except UnderstandingContextBudgetExceeded:
                     raise
@@ -1044,10 +1046,12 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
                 ref_ids = []
                 for ref in refs:
                     ref_id = "understanding-evidence-" + identity([scope, ref])
-                    body = {"user_id": user, "project_id": project, **ref}
-                    store.put("understanding_evidence", ref_id, body, immutable=True)
-                    evidence_refs[ref_id] = body
-                    ref_ids.append(ref_id)
+                    if ref_id not in evidence_refs:
+                        body = {"user_id": user, "project_id": project, **ref}
+                        store.put("understanding_evidence", ref_id, body, immutable=True)
+                        evidence_refs[ref_id] = body
+                    if ref_id not in ref_ids:
+                        ref_ids.append(ref_id)
                 description = "研究问题：" + need.description
                 if need.method_needed:
                     description += "；所需方法：" + need.method_needed
@@ -1108,12 +1112,17 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
         return result
     # Duplicate stable questions across chunks combine sources rather than changing their identity.
     merged = {}
+    descriptions = {}
     for q in questions:
+        descriptions.setdefault(q.id, []).append(q.description)
         if q.id in merged:
-            merged[q.id].source_refs.extend(q.source_refs)
-            merged[q.id].description += "；" + q.description
+            existing = merged[q.id]
+            existing.source_refs = list(dict.fromkeys([*existing.source_refs, *q.source_refs]))
+            existing.priority = max(existing.priority, q.priority)
         else:
             merged[q.id] = q
+    for q in merged.values():
+        q.description = "；".join(dict.fromkeys(descriptions[q.id]))
     if deferred_images:
         eligible = [record for record in eligible if record.source_id not in deferred_images]
         base['warnings'].append(f'feishu_image_analysis_pending:{len(deferred_images)}')

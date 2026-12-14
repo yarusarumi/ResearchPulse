@@ -22,7 +22,8 @@ def folder(monkeypatch):
             data = {'files': [{'token': token, 'name': name, 'type': kind, 'parent_token': 'root'}
                               for token, (name, kind, _) in files.items()], 'has_more': False}
         elif path.endswith('/download'):
-            return httpx.Response(200, content=files[path.split('/')[-2]][2])
+            content = files[path.split('/')[-2]][2]
+            return content if isinstance(content, httpx.Response) else httpx.Response(200, content=content)
         elif path.endswith('/blocks'):
             token = path.split('/')[-2]
             data = {'items': [{'block_id': token, 'block_type': 1, 'children': []}]}
@@ -56,6 +57,19 @@ def test_yearless_daily_title_survives_listing_and_selection(folder, stamp, day)
     assert batch.records[0].record_date == day
     selected, unknown, deferred, skipped = folders.daily_model_records(batch.records, {}, day, rows)
     assert selected == batch.records and not (unknown or deferred or skipped)
+    record, = batch.records
+    prior = {record.source_id: {'record': record.model_dump(mode='json'), 'version': record.content_version,
+                                'pending_block_ids': [record.blocks[0].block_id]}}
+    assert folders.daily_model_records(batch.records, prior, day, rows)[0] == batch.records
+
+
+def test_oversized_line_cannot_return_endless_empty_preview(folder, monkeypatch):
+    files, args = folder
+    files['long'] = ('超长.md', 'file', 'x' * 200001)
+    monkeypatch.setattr(folders, 'current_grant_id', lambda *_: 'fixture')
+    monkeypatch.setattr(folders, '_MANUAL_PREVIEWS', folders.OrderedDict())
+    with pytest.raises(folders.ManualSelectionError, match='单行'):
+        folders.manual_preview(*args, 'feishu:long', limit=1)
 
 
 def test_one_empty_document_does_not_block_other_verified_files(folder):
@@ -64,12 +78,14 @@ def test_one_empty_document_does_not_block_other_verified_files(folder):
     files['blank'] = ('空白文档', 'docx', None)
     files['broken'] = ('损坏.txt', 'file', b'\xff')
     files['empty'] = ('空白.md', 'file', ' \n')
+    files['html'] = ('登录.md', 'file', httpx.Response(200, html='<html>Login</html>'))
+    files['partial'] = ('部分.txt', 'file', httpx.Response(206, text='部分内容'))
     files['valid'] = ('日报.md', 'file', '可阅读的正文')
     rows = folders.freeze_folder(store, account, binding, stamp, 'imported')
     args = (store, account, 'project', binding)
     result = folders.folder_batch(*args, rows, stamp)
     assert [r['source_id'] for r in result['records']] == ['feishu:valid']
-    assert [f['token'] for f in result.pop('document_failures')] == ['blank', 'broken', 'empty']
+    assert [f['token'] for f in result.pop('document_failures')] == ['blank', 'broken', 'empty', 'html', 'partial']
     batch = JournalBatch.model_validate(result)
     assert batch.verified_document_gap and not batch.blocked
     failed = folders.folder_batch(*args, rows[:-1], stamp)
