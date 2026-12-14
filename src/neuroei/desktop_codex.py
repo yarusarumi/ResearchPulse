@@ -42,6 +42,11 @@ def _read_messages(stream, results):
         results.put(None)
 
 
+def _list_field(row, key):
+    value = row.get(key)
+    return value if isinstance(value, list) else ()
+
+
 def _rows(data):
     models = {}
     for row in data:
@@ -53,7 +58,7 @@ def _rows(data):
                 or not isinstance(modalities, list) or 'text' not in modalities):
             continue
         efforts = []
-        for item in row.get('supportedReasoningEfforts') or ():
+        for item in _list_field(row, 'supportedReasoningEfforts'):
             effort = item.get('reasoningEffort') if isinstance(item, dict) else None
             if isinstance(effort, str) and EFFORT_PATTERN.fullmatch(effort) and effort not in efforts:
                 efforts.append(effort)
@@ -61,9 +66,9 @@ def _rows(data):
         if default_effort not in efforts:
             default_effort = efforts[0] if efforts else None
         label = row.get('displayName')
-        tiers = row.get('serviceTiers') or ()
-        fast = 'fast' in (row.get('additionalSpeedTiers') or ()) or any(
-            isinstance(tier, dict) and tier.get('id') in ('priority', 'fast') for tier in tiers)
+        fast = 'fast' in _list_field(row, 'additionalSpeedTiers') or any(
+            isinstance(tier, dict) and tier.get('id') in ('priority', 'fast')
+            for tier in _list_field(row, 'serviceTiers'))
         models[model] = {'id': model, 'label': label.strip()[:120] if isinstance(label, str) and label.strip() else model,
                          'efforts': efforts, 'default_effort': default_effort, 'is_default': row.get('isDefault') is True,
                          'supports_images': 'image' in modalities, 'supports_fast': fast}
@@ -81,7 +86,10 @@ def _quota(result):
         window = snapshot.get(key)
         if not isinstance(window, dict):
             continue
-        name = {300: 'five_hour', 10080: 'weekly'}.get(window.get('windowDurationMins'))
+        duration = window.get('windowDurationMins')
+        if type(duration) not in (int, float):
+            continue
+        name = {300: 'five_hour', 10080: 'weekly'}.get(duration)
         used = window.get('usedPercent')
         if name and type(used) in (int, float) and 0 <= used <= 100:
             reset = window.get('resetsAt')
@@ -132,6 +140,7 @@ def _read_catalog(runner):
             label = next((value.strip()[:254] for key in ('displayName', 'name', 'email')
                           if isinstance(value := account.get(key), str) and value.strip()), '')
             data = []
+            cursors = set()
             params = {'limit': 100, 'includeHidden': False}
             state = {'signed_in': True, 'account_label': label}
             try:
@@ -139,17 +148,18 @@ def _read_catalog(runner):
                     page = send('model/list', params)
                     rows = page.get('data')
                     if not isinstance(rows, list):
-                        raise ValueError('Codex 模型列表格式无效。')
+                        raise TypeError('Codex 模型列表格式无效。')
                     data.extend(rows)
                     cursor = page.get('nextCursor')
                     if not cursor:
-                        state['models'] = _rows(data)
                         break
-                    if not isinstance(cursor, str) or cursor == params.get('cursor'):
+                    if not isinstance(cursor, str) or cursor in cursors:
                         raise ValueError('Codex 模型列表分页无效。')
+                    cursors.add(cursor)
                     params['cursor'] = cursor
-            except (Empty, OSError, ValueError):
-                pass
+            except (Empty, OSError, TypeError, ValueError):
+                state['models_incomplete'] = True
+            state['models'] = _rows(data)
             try:
                 state['quota'] = _quota(send('account/rateLimits/read', {}))
             except (Empty, OSError, ValueError):
@@ -174,6 +184,10 @@ def catalog(runner: Path | None) -> dict:
         if codex_login_ready(runner):
             return {**state, 'signed_in': True, 'message': '已登录 Codex，但暂时无法读取模型列表，请重试。'}
         return {**state, 'message': '暂时无法确认 Codex 登录，请检查网络或更新 Codex CLI。'}
+    if state.get('models_incomplete'):
+        state['message'] = ('只读取到部分 Codex 模型，请刷新列表。' if state['models'] else
+                            '已登录 Codex，但暂时无法读取模型列表，请重试。')
+        return state
     message = ('已读取当前账号的 Codex 模型。' if state['models'] else
                '当前账号未返回可选模型。' if state['signed_in'] else '请先用 ChatGPT 账号登录 Codex。')
     return {**state, 'message': message}

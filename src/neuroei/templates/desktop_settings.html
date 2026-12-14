@@ -232,6 +232,7 @@ async function loadCatalog() {
         codexLogin.textContent = signed_in ? '重新登录或切换账号' : '登录 Codex';
         codexStatus.textContent = !installed ? '请安装 Codex CLI，或使用 DeepSeek。安装后刷新模型列表。'
             : !signed_in ? '请在 Codex 打开的官方浏览器页面登录。'
+            : catalog.models_incomplete ? catalog.message
             : !models.length ? '已登录 Codex。暂时无法获取可选模型，请稍后刷新。'
             : beforeModel && selected?.id !== beforeModel ? '之前的模型在此账号下不可用，请重新选择并保存。'
             : '已登录 Codex。以下是当前账号可选的模型。';

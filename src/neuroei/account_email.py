@@ -70,10 +70,14 @@ class SMTPMailer:
         message.set_content(body)
         if html:
             message.add_alternative(html, subtype="html")
+        self._send(message)
+
+    def _send(self, message):
         context = ssl.create_default_context()
         transport = (smtplib.SMTP_SSL(self.host, self.port, timeout=8, context=context)
                      if self.security == 'ssl' else smtplib.SMTP(self.host, self.port, timeout=8))
         submitted = False
+        failure = None
         try:
             with transport as smtp:
                 if self.security == 'starttls':
@@ -82,12 +86,19 @@ class SMTPMailer:
                     smtp.login(self.username, self.password)
                 try:
                     smtp.send_message(message)
-                except (smtplib.SMTPServerDisconnected, TimeoutError, ConnectionError):
-                    raise DeliveryUnconfirmed from None
-                submitted = True
+                except (smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused,
+                        smtplib.SMTPNotSupportedError) as exc:
+                    failure = exc
+                except OSError:
+                    failure = DeliveryUnconfirmed()
+                else:
+                    submitted = True
         except OSError:
-            if not submitted:
+            # A failure on QUIT must not replace the outcome of DATA.
+            if not submitted and failure is None:
                 raise
+        if failure is not None:
+            raise failure
 
     def __call__(self, email, action, token, username=None):
         label = {'register': '注册 ResearchPulse', 'reset': '重置 ResearchPulse 密码', 'bind': '绑定 ResearchPulse 邮箱'}[action]
@@ -97,15 +108,7 @@ class SMTPMailer:
         message.set_content(f'{account_line}请打开链接完成操作（{VALID_FOR_MINUTES} 分钟内有效）：\n'
                             f'{self.origin}/account/{action}#{token}\n\n'
                             '若你没有发起这项请求，可以忽略这封邮件。')
-        context = ssl.create_default_context()
-        transport = (smtplib.SMTP_SSL(self.host, self.port, timeout=8, context=context)
-                     if self.security == 'ssl' else smtplib.SMTP(self.host, self.port, timeout=8))
-        with transport as smtp:
-            if self.security == 'starttls':
-                smtp.starttls(context=context)
-            if self.username:
-                smtp.login(self.username, self.password)
-            smtp.send_message(message)
+        self._send(message)
 
 
 def deliver(mailer, email, action, token, username):
@@ -114,6 +117,8 @@ def deliver(mailer, email, action, token, username):
         try:
             mailer(email, action, token, username)
             return
+        except DeliveryUnconfirmed:
+            raise
         except smtplib.SMTPRecipientsRefused as exc:
             if delay is None or not any(400 <= code < 500 for code, _ in exc.recipients.values()):
                 raise
