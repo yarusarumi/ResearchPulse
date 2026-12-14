@@ -33,7 +33,7 @@ JOURNAL_ADVICE_PROMPT = (
     "do not guess left/right or upper/lower. Keep unknown hardware, sample counts, timings and thresholds undecided. "
     "Keep text and why focused, and put optional experimental variables in proposed_parameters. "
 )
-SECTION_ROUTING_POLICY = "sol-section-routing-v1"
+SECTION_ROUTING_POLICY = "sol-section-routing-v2"
 SECTION_ROUTING_INPUT_LIMIT = 52_000
 SECTION_ROUTING_CATALOG_SECTIONS = 52
 SECTION_ROUTING_CATALOG_FIGURES = 32
@@ -159,10 +159,34 @@ def _routed_chunks(choices, queries, lookup, selected_names):
         def overlap(chunk, terms=terms):
             return len(terms.intersection(re.findall(r"[a-z0-9]{3,}", chunk["text"].casefold())))
 
-        matches = sorted(members, key=overlap, reverse=True)
-        candidates.append(matches[:3])
-    ordered = {chunk["name"]: chunk for i in range(3) for members in candidates for chunk in members[i:i + 1]}
-    return ordered.values()
+        candidates.append(iter(sorted(members, key=overlap, reverse=True)))
+
+    # A figure and its section can refer to the same chunk. Spend each turn on new evidence.
+    seen = set(selected_names)
+    for _ in range(3):
+        for group in candidates:
+            chunk = next((c for c in group if c["name"] not in seen), None)
+            if chunk:
+                seen.add(chunk["name"])
+                yield chunk
+
+    # A result often depends on the preceding method subsection. Add at most one
+    # such passage after all requested locators, within the same input budget.
+    prior_methods = {}
+    requested = {loc for _, loc in choices}
+    for loc, group in lookup.items():
+        if not loc.startswith("s"):
+            continue
+        section = group[0]["section"] or ""
+        number = re.match(r"^(\d+(?:\.\d+)*)\.\d+\b", section)
+        if not number:
+            continue
+        if re.search(r"\b(methods?|methodology|algorithm|approach|protocol|architecture)\b|方法|算法|实验设计", section, re.IGNORECASE):
+            prior_methods[number[1]] = group
+        elif (loc in requested and (method := prior_methods.get(number[1]))
+              and not any(c["name"] in seen for c in method)):
+            yield method[0]
+            return
 
 
 def _route_sections(records, chunks, retrieval, questions, client, trace, max_characters, fallback):
@@ -536,17 +560,24 @@ async def read(retrieval, questions, client, trace, checkpoint=None, *, followup
         "Respond in Chinese. Distinguish paper conclusions, author interpretations and system suggestions. "
         "Lead with the direct answer to the research question, naming the mechanism, comparison baseline "
         "and applicable conditions. If the evidence is insufficient, identify the missing comparison. "
-        "Select up to six directly supported claims. Explain the problem, mechanism, and limits. "
-        "For empirical papers prefer the result that tests this answer. Skip unrelated benchmark numbers. "
+        "Use at most six supported claims. Before listing benchmark values, explain which operation changes, "
+        "why it affects the outcome and under what assumptions. Include an alternative implementation if it "
+        "changes the interpretation. Distinguish the mechanism from the observations that test it. "
+        "If a formula, axis or panel is missing, state exactly what needs checking in unanswered. "
+        "Never reconstruct missing terms or weights from memory. Skip unrelated benchmark numbers. "
         "For theory or surveys give the assumptions and scope instead of forcing an experiment. "
         "Give at most one actionable suggestion. Ground its rationale in specific linked claims. "
         "Design the smallest test that distinguishes the competing explanations in this question. "
         "In the suggestion text name the hypothesis, arms, matched control, and what is held fixed. "
+        "If the proposed setup breaks a condition of the paper, first give a paired contrast under the "
+        "paper's original matched conditions, with and without the proposed correction. Measure both its "
+        "intermediate effect and the final outcome. Then isolate the departure in the user's setup. "
         "When changes are bundled, isolate each against the same baseline and include their combination "
-        "to check interaction. If a nuisance quantity varies with treatment, match or measure it explicitly. "
+        "to check interaction. Match or measure nuisance variables explicitly. "
         "Identify the independent observation unit and the paired repeats needed to estimate uncertainty. "
         "Keep tuning and final evaluation data separate. Match resource budgets on the relevant axis. "
         "Pair the mechanism diagnostic with the actual endpoint. Report each relevant subgroup or tradeoff. "
+        "Prefer a minimal decisive comparison first. Make extra arms conditional on what remains unresolved. "
         "For timing, specify warmup and synchronized measurement on the same hardware. "
         "Name the primary metric, opposing predictions and a result that would leave the test inconclusive. "
         "Lack of significance cannot establish equivalence. Include only controls relevant to this question. "

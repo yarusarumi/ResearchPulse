@@ -32,6 +32,11 @@ def now():
     return datetime.now(UTC).isoformat()
 
 
+# In a proposed test, the sign of a difference is a prediction, not a reported value.
+_DIRECTION = r"Δ[A-Za-z_]*\s*[<>≤≥]\s*0(?=\s*(?:[时且或则而，。；,;、]|$))"
+_PREDICTION = re.compile(rf"(?:若|如果|预期|预测|允许|假设)\s*{_DIRECTION}(?:\s*[时且或]\s*{_DIRECTION})*")
+
+
 def numeric_values(text):
     # Digits in identifiers (world2vec, TD-MPC2, DreamerV3) are not experimental quantities.
     prose = re.sub(r"(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*(?![A-Za-z0-9_])", "", text)
@@ -655,7 +660,8 @@ def check_reading(reading, records, question_ids):
         # A symbolic parameter domain (e.g. δ > 0) does not claim a measured value.
         parameters = [re.sub(r"(?:^|[，,；;])\s*[a-zA-Zα-ω]\s*>\s*0\s*$", "", value)
                       for value in suggestion.proposed_parameters.values()]
-        prose = " ".join([suggestion.text, suggestion.why, *parameters])
+        plan = _PREDICTION.sub("", suggestion.text)
+        prose = " ".join([plan, suggestion.why, *parameters])
         # Adjacent time indices in a proposed metric are notation, not measured quantities.
         prose = re.sub(r"[A-Za-z]_\{t\s*[-−+]\s*1\}", "", prose)
         if numeric_values(prose) - numeric_values(quotes):
@@ -694,8 +700,8 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
     visual_policy = pdf_visual_policy(client) if is_pdf else None
     directory = Path(cache_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    config = {"reader": "paper-analysis-v7.9", "gate_version": "literal-units-and-seed-scope-v11",
-              "reading": "paperqa-experiment-controls-v6",
+    config = {"reader": "paper-analysis-v7.9", "gate_version": "literal-units-and-seed-scope-v12",
+              "reading": "paperqa-experiment-controls-v7",
               "citation_gate": "native-scope-unique-exact-numeric-v6",
               "provider_schema": "atomic-provider-claims-v2",
               "reading_materials": reading_materials_policy(client),

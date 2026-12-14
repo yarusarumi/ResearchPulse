@@ -250,3 +250,21 @@ def test_attached_conditions_cannot_borrow_the_default_seed_count_for_an_excepti
     assert not checked.claims and failures[0]['errors'] == [{'field': 'training', 'reason': 'seed_count_scope_conflict'}]
     output.claims[0].conditions.training = 'Arcade 使用 2 个种子。'
     assert check_condition_supports(output, [], records)[0].claims
+
+
+@pytest.mark.parametrize(('text', 'why', 'accepted'), [
+    ('H 预测 ΔD < 0 时 ΔT < 0；瓶颈转移允许 ΔD < 0 而耗时增加。', '比较读写量和耗时。', True),
+    ('若 ΔT > 0 且 ΔD < 0，则不支持假设。', '需在同一设备复测。', True),
+    ('论文报告 ΔT > 0。', '检查计时口径。', False),
+    ('若 ΔT > 0.5，则继续。', '未定阈值。', False),
+    ('若 ΔT > 0 毫秒，则继续。', '检查计时口径。', False),
+    ('若 ΔT > 0 且测得 19 次。', '检查计时口径。', False),
+    ('若 ΔT > 0，则复测。', '原文假设 ΔT > 0。', False),
+])
+def test_proposed_directional_predictions_do_not_excuse_unsourced_measurements(text, why, accepted):
+    quote = 'We measured runtime.'
+    reading = provider(quote).as_reading(['q1'])
+    reading.research_suggestions[0].text = text
+    reading.research_suggestions[0].why = why
+    _, _, sections = check_reading(reading, [{'evidence_id': 'e1', 'text': quote}], ['q1'])
+    assert bool(sections['research_suggestions']) is accepted

@@ -616,3 +616,22 @@ def test_paperqa_retrieval_requires_unambiguous_source_ids_and_links_whole_table
             ([*records, dict(records[1], text='Different experiment.')], questions, 'evidence')]:
         with pytest.raises(ValueError, match=reason):
             run(paperqa_reading.retrieve(invalid, query))
+
+
+def test_section_and_figure_share_a_slot_without_dropping_the_result_explanation():
+    def part(name, heading, text):
+        return {'name': name, 'section': heading, 'text': text}
+
+    unrelated = part('other', '1.1 Method', 'Different study.')
+    method = part('method', '2.1 Proposed algorithm', 'One step is recomputed.')
+    findings = [part(name, '2.2 Evaluation', text) for name, text in [
+        ('head', 'Benchmark.'), ('data', 'Measurements.'), ('figure', 'Fig. 5'), ('tail', 'Why it happened.')]]
+    lookup = {'s1': [unrelated], 's2': [method], 's3': findings, 'f1': [findings[2]]}
+    picks = [('q', 'f1'), ('q', 's3')]
+    order = [c['name'] for c in paperqa_reading._routed_chunks(picks, {'q': '解释原因'}, lookup, set())]
+    assert order[0] == 'figure'
+    assert sorted(order) == ['data', 'figure', 'head', 'method', 'tail']
+    prior = {'head', 'method'}
+    assert {c['name'] for c in paperqa_reading._routed_chunks(picks, {'q': '解释原因'}, lookup, prior)} == {
+        'data', 'figure', 'tail'}
+    assert prior == {'head', 'method'}
