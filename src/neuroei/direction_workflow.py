@@ -15,6 +15,7 @@ from .direction_queries import (
 )
 from .directions import (
     direction_paper_history,
+    direction_pool_matches,
     load_direction,
     optional,
     require_direction_project,
@@ -37,6 +38,10 @@ from .synthesis import render_synthesis, synthesize
 from .workflow import cached_analysis_usable, latest_papers
 
 ZONE = ZoneInfo('Asia/Shanghai')
+
+
+class NoEnabledSources(ValueError):
+    pass
 
 
 class DirectionClient(FlashClient):
@@ -71,24 +76,21 @@ def clean_report_text(content, facts=()):
     content = content.replace('原文绑定：source_spans_present', '原文绑定：已定位原文片段')
     content = content.replace('原文绑定：supported', '原文绑定：已对应原文')
     content = re.sub(r'\n{3,}', '\n\n', content)
-    for fact in facts:
-        if fact.kind == 'question' and fact.id in content:
-            label = fact.text if len(fact.text) <= 40 else fact.text[:40] + '…'
-            content = content.replace(fact.id, '「' + label + '」')
+    labels = {fact.id: '「' + (fact.text if len(fact.text) <= 40 else fact.text[:40] + '…') + '」'
+              for fact in facts if fact.kind == 'question' and fact.id in content}
+    if labels:
+        keys = sorted(labels, key=len, reverse=True)
+        content = re.sub('|'.join(map(re.escape, keys)), lambda match: labels[match[0]], content)
     return content
 
 
-def keep_renderable_entries(context, day, run_id, entries):
-    """Drop readings that the report audit would reject, so one stale reading cannot fail the run."""
-    kept = []
-    for entry in entries:
-        try:
-            reading_report(project=context, report_date=day, run_id=run_id, entries=[entry],
-                           context_kind='direction')
-        except ValueError:
-            continue
-        kept.append(entry)
-    return kept
+def _renderable(context, day, run_id, entry):
+    """Only publish a reading as completed once it passes the report audit."""
+    try:
+        reading_report(project=context, report_date=day, run_id=run_id, entries=[entry], context_kind='direction')
+    except ValueError:
+        return False
+    return True
 
 
 def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id=None, read_limit=1,
@@ -98,8 +100,12 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
     if run_id is not None and not re.fullmatch(r'directionrun-[a-f0-9]{32}', run_id):
         raise ValueError('Invalid direction run identity')
     user = user.strip()
-    day = report_date or datetime.now(ZONE).date().isoformat()
-    if date.fromisoformat(day) > datetime.now(ZONE).date():
+    today = datetime.now(ZONE).date()
+    day = report_date if report_date is not None else today.isoformat()
+    report_day = date.fromisoformat(day)
+    if report_day.isoformat() != day:
+        raise ValueError('Direction report date must use YYYY-MM-DD')
+    if report_day > today:
         raise ValueError('Direction report cannot be future dated')
     store = Store(config.data_dir)
     direction = load_direction(store, user, direction_id)
@@ -125,6 +131,8 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
                 raise ValueError('Requested rerun is no longer the latest run; no redispatch')
         elif rerun_of is not None:
             raise ValueError('Requested rerun has no matching same-day run')
+        if run_id and optional(store, 'direction_run', run_id):
+            raise ValueError('Direction run identity already used')
         social = media_snapshot(store, user, did, report_date=day)
         record = {'run_id': run_id or 'directionrun-' + uuid4().hex, 'user_id': user, 'direction_id': did,
             'direction_version': direction['version'], 'context_version': context.version, 'date': day,
@@ -143,7 +151,6 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
             store, user, did, datetime.fromisoformat(record['started_at']))
         client = DirectionClient(config.llm.model_copy(update={'max_calls_per_run': record['max_llm_requests'],
                                   'request_attempts': 1, 'schema_repair_attempts': 1}), store, record['run_id'])
-        client.hold(SYNTHESIS_RESERVE)
 
         def save():
             record['llm_requests'] = client.calls
@@ -164,12 +171,14 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
         try:
             if pool_id:
                 pool = store.get('pool', pool_id)
-                if pool['until'] > day:
-                    raise ValueError('Stored pool is from a future reporting window')
+                if not direction_pool_matches(pool, pool_id, user, did):
+                    raise ValueError('Stored pool identity mismatch')
+                if not date.fromisoformat(pool['since']) <= date.fromisoformat(pool['until']) <= report_day:
+                    raise ValueError('Stored pool has an invalid or future reporting window')
                 record.update(pool_id=pool_id, source_mode='explicit_public_paper_pool_replay')
             else:
                 if not config.sources.enabled and not config.sources.journals:
-                    raise ValueError('No enabled public sources')
+                    raise NoEnabledSources('No enabled public sources')
                 record['phase'] = 'plan_queries'
                 save()
                 plan = resolve_direction_queries(client, store, direction)
@@ -177,7 +186,7 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
                               query_plan_id=plan['plan_id'], phase='collect', sources_completed=0,
                               sources_planned=len(plan['queries']) * len(config.sources.enabled) + len(config.sources.journals))
                 save()
-                since = (date.fromisoformat(day) - timedelta(days=6)).isoformat()
+                since = (report_day - timedelta(days=6)).isoformat()
                 results = []
                 adapter = Sources(min(config.sources.max_results, 30))
                 adapter.coordination_dir = store.root
@@ -223,6 +232,9 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
             record['media_links'] = {'pool_id': media_links['pool_id'], **media_links['counts']}
             save()
             current()
+            # Do not reserve the last available ranking call for a synthesis that may have no inputs.
+            reserve = min(SYNTHESIS_RESERVE, max(0, client.remaining() - 1))
+            client.hold(reserve)
             ranking = recommend(client, context, papers, limit=3, context_kind='direction',
                                 retrieval_query=ranking_query)
             record['recommendations'] = [r.model_dump() for r in ranking]
@@ -236,7 +248,7 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
                           history_policy_version='candidate-history-v1',
                           candidate_history_complete=history['candidate_history_complete'])
             save()
-            entries, attempted = [], 0
+            report_entries, attempted = [], 0
             lookup = {paper.paper_id: paper for paper in papers}
             for rec in ranking:
                 current()
@@ -256,7 +268,7 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
                 cached = [a for a in store.list('direction_analysis')
                           if (a.get('paper_id'), a.get('paper_version'), a.get('profile_version'), a.get('direction_id')) ==
                              (paper.paper_id, paper.version, context.version, did)
-                          and a.get('retrieval', {}).get('strategy') in
+                          and (a.get('retrieval') or {}).get('strategy') in
                               {'bm25-section-coverage-v2', 'bm25-section-coverage-v3'}]
                 superseded = {a.get('supersedes_analysis_id') for a in cached}
                 cached = [a for a in cached if a.get('run_id') and a['run_id'] not in superseded
@@ -286,10 +298,10 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
                                         code_revision=record['code_revision'], available_blocks=len(evidence),
                                         selected_blocks=len(selected))
                         store.put('direction_analysis', analysis['run_id'], analysis, immutable=True)
-                        record['new_fulltext_analyses'].append(paper.paper_id)
                     except DirectionChanged:
                         raise
                     except Exception as exc:  # noqa: BLE001 - preserve a draft with explicit reading gaps
+                        analysis = None
                         item.update(status='unavailable', error_type=type(exc).__name__,
                                     reading_skip_reason='reading_error')
                         record.setdefault('reading_errors', {})[paper.paper_id] = type(exc).__name__
@@ -297,26 +309,25 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
                     item['reading_skip_reason'] = ('read_limit' if attempted >= read_limit else 'model_budget')
                 if analysis:
                     source_run = optional(store, 'direction_run', analysis['run_id'].split(':', 1)[0])
-                    item['analysis_date'] = (source_run or {}).get('date') or (None if cached else day)
-                    item.update(status='completed', analysis_id=analysis['run_id'],
-                                reader='cached_direction_analysis' if cached else 'official_public_text',
-                                assurance=analysis_assurance(analysis))
-                    entries.append({'paper': paper, 'analysis': analysis,
-                                    'analysis_date': item['analysis_date'], 'reading_reused': bool(cached)})
+                    analysis_day = (source_run or {}).get('date') or (None if cached else day)
+                    entry = {'paper': paper, 'analysis': analysis,
+                             'analysis_date': analysis_day, 'reading_reused': bool(cached)}
+                    if _renderable(context, day, record['run_id'], entry):
+                        item.update(status='completed', analysis_id=analysis['run_id'], analysis_date=analysis_day,
+                                    reader='cached_direction_analysis' if cached else 'official_public_text',
+                                    assurance=analysis_assurance(analysis))
+                        report_entries.append(entry)
+                        if not cached:
+                            record['new_fulltext_analyses'].append(paper.paper_id)
+                    else:
+                        item.update(status='unavailable', reading_skip_reason='stale_analysis')
                 record['papers'].append(item)
                 save()
             record['reading_attempts'] = attempted
-            report_entries = keep_renderable_entries(context, day, record['run_id'], entries)
-            for entry in entries:
-                if entry in report_entries:
-                    continue
-                for item in record['papers']:
-                    if item['paper_id'] == entry['paper'].paper_id:
-                        item.update(status='unavailable', reading_skip_reason='stale_analysis')
             current()
             record['phase'] = 'report'
             save()
-            client.release(SYNTHESIS_RESERVE)
+            client.release(reserve)
             try:
                 record['synthesis'] = synthesize(client, context, report_entries, {
                     'since': pool['since'], 'until': pool['until'],
@@ -332,7 +343,7 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
             except Exception as exc:  # noqa: BLE001 - a budget or synthesis failure preserves located readings
                 record['synthesis'] = {'insights': [], 'claim_lookup': {}, 'evidence_gaps': []}
                 record['synthesis_unavailable'] = True
-                record['synthesis_failure'] = type(exc).__name__ + ': ' + str(exc)[:120]
+                record['synthesis_failure'] = type(exc).__name__
             content = f"**关注方向：** {direction['title']}\n\n"
             content += f"{day} · {user}\n\n"
             if project_context:
@@ -352,12 +363,8 @@ def run_direction_daily(config, user, direction_id, *, report_date=None, pool_id
                 reading_statuses={p['paper_id']: p for p in record['papers']},
                 reading_report_included=bool(report_entries))
             if record.get('synthesis_unavailable'):
-                content += ('\n## 科研综合未完成\n\n本期科研综合没有跑通（' + record.get('synthesis_failure', '原因未记录')
-                            + '）。推荐、阅读与单篇分析的记录都已保留；这一步失败说明跨文献综合不可用，'
-                            '不代表本期没有进展，也不应据此判断某个方向没有新发现。\n\n')
-                gaps = [gap for gap in (record['synthesis'].get('evidence_gaps') or []) if gap]
-                if gaps:
-                    content += '\n'.join('- 证据缺口：' + gap for gap in gaps) + '\n\n'
+                content += ('\n## 科研综合未完成\n\n本期跨文献综合暂不可用，已保留推荐、阅读与单篇分析记录。'
+                            '不能据此判断该方向没有新进展。\n\n')
             elif record['synthesis'].get('insights') or record['synthesis'].get('evidence_gaps'):
                 content += render_synthesis(record['synthesis'], context_kind='direction', profile=context)
             else:

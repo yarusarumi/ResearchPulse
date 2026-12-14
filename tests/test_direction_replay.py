@@ -6,6 +6,7 @@ from model_samples import replay_client
 
 from neuroei import direction_workflow, workflow
 from neuroei.config import Config
+from neuroei.direction_workflow import DirectionClient
 from neuroei.directions import direction_context, save_direction
 from neuroei.projects import approve
 from neuroei.store import Store
@@ -66,6 +67,272 @@ def test_direction_reuses_only_the_requested_paper_pool(workspace):
     with pytest.raises(ValueError, match='pool'):
         direction_workflow.run_direction_daily(*args, report_date=DAY, pool_id='other')
     assert calls == ['direction-q0']
+
+
+@pytest.mark.parametrize('kwargs', [
+    {'read_limit': 4}, {'run_id': 'invalid'}, {'report_date': '2099-12-31'},
+    {'report_date': '20261108'}, {'rerun_of': 'missing'},
+])
+def test_invalid_direction_request_does_not_start_a_run(workspace, kwargs):
+    store, did, _, calls = workspace
+    with pytest.raises(ValueError):
+        direction_workflow.run_direction_daily(Config(), 'reader', did, pool_id='snapshot',
+                                              **{'report_date': DAY, 'read_limit': 0, **kwargs})
+    assert not calls and not store.list('direction_run')
+
+
+@pytest.mark.parametrize('changes', [
+    {'pool_id': 'other'}, {'until': '2026-11-09'}, {'since': '2026-11-09'}, {'user_id': 'other'},
+])
+def test_direction_rejects_mismatched_pool_before_ranking(workspace, changes):
+    store, did, _, calls = workspace
+    store.put('pool', 'snapshot', {**store.get('pool', 'snapshot'), **changes})
+    args = Config(), 'reader', did
+    result = direction_workflow.run_direction_daily(*args, report_date=DAY, pool_id='snapshot', read_limit=0)
+    assert result['status'] == 'failed' and not calls and not store.list('direction_report')
+    with pytest.raises(ValueError, match='inspection'):
+        direction_workflow.run_direction_daily(*args, report_date=DAY, pool_id='snapshot')
+
+
+def test_daily_rerun_never_overwrites_run_id_or_marks_repeated_papers_as_new(workspace):
+    store, did, _, calls = workspace
+    args = Config(), 'reader', did
+    kwargs = {'report_date': DAY, 'pool_id': 'snapshot', 'read_limit': 0}
+    first = direction_workflow.run_direction_daily(*args, **kwargs)
+    with pytest.raises(ValueError, match='identity'):
+        direction_workflow.run_direction_daily(*args, **kwargs, rerun_of=first['run_id'], run_id=first['run_id'])
+    assert store.get('direction_run', first['run_id']) == first
+    second = direction_workflow.run_direction_daily(*args, **kwargs, rerun_of=first['run_id'])
+    assert second['rerun_of'] == first['run_id'] and second['previous_run_id'] == first['run_id']
+    assert not second['new_papers'] and not second['first_seen_recommendations']
+    with pytest.raises(ValueError, match='latest'):
+        direction_workflow.run_direction_daily(*args, **kwargs, rerun_of=first['run_id'])
+    assert len(calls) == 2
+
+
+def test_history_is_conservative_when_a_direction_pool_is_no_longer_available(workspace):
+    from neuroei.directions import direction_paper_history
+
+    store, did, _, _ = workspace
+    base = {'user_id': 'reader', 'direction_id': did, 'date': DAY, 'status': 'failed',
+            'run_id': 'test', 'candidate_count': 1}
+    store.put('pool', 'swapped', {**store.get('pool', 'snapshot'), 'pool_id': 'swapped', 'user_id': 'foreign'})
+    rows = [{**base, 'pool_id': pid} for pid in ('other', 'swapped', 'removed')]
+    history = direction_paper_history(store, rows + [base, {**base, 'user_id': 'other', 'pool_id': 'snapshot'}],
+                                      'reader', did, DAY)
+    assert history['missing_pool_ids'] == ['other', 'removed', 'swapped', 'unrecorded-pool:test']
+    assert not history['candidate_history_complete'] and not history['first_seen']
+
+
+def test_direction_orders_public_queries_and_keeps_partial_results(workspace, monkeypatch):
+    from neuroei.models import SourceResult
+
+    store, did, _, calls = workspace
+    source, = store.get('pool', 'snapshot')['sources']
+    events = []
+
+    def collect(adapter, name, query, since, until):
+        assert adapter.coordination_dir == store.root
+        assert (name, query, since, until) == ('arxiv', 'robot tracking', '2026-11-02', DAY)
+        events.append(name)
+        return SourceResult.model_validate({**source, 'papers': source['papers'][-1:]})
+
+    def journal(name, since, until):
+        events.append(name)
+        return SourceResult(source=name, query='rss', since=since, until=until, status='failed', error='HTTP429')
+
+    monkeypatch.setattr(direction_workflow.Sources, 'collect', collect)
+    monkeypatch.setattr('neuroei.journals.collect_journal', journal)
+    config = Config(sources={'enabled': ['arxiv'], 'journals': ['Science']})
+    result = direction_workflow.run_direction_daily(config, 'reader', did, report_date=DAY, read_limit=0)
+    assert result['status'] == 'partial' and result['sources_planned'] == result['sources_completed'] == 2
+    assert events == ['arxiv', 'Science'] and calls == ['direction-q0']
+    pool = store.get('pool', result['pool_id'])
+    assert pool['direction_id'] == did and pool['papers'][0]['version'] == 'v10'
+    assert '检索词：robot tracking' in store.get('direction_report', result['report_id'])['content']
+
+
+def test_direction_ranking_retries_invalid_references_only_once(workspace, monkeypatch):
+    store, did, _, calls = workspace
+
+    def respond(system, payload):
+        assert system.startswith('发现与推荐')
+        calls.append(payload)
+        return {'recommendations': [{'paper_id': 'absent', 'relevance': 3, 'reason': 'unknown',
+                                     'question_ids': ['direction-q0']}]}
+
+    monkeypatch.setattr(direction_workflow, 'DirectionClient', lambda *_: replay_client(store, respond, calls=6))
+    result = direction_workflow.run_direction_daily(Config(), 'reader', did, report_date=DAY, pool_id='snapshot')
+    assert result['error_code'] == 'invalid_recommendation_references' and len(calls) == 2
+    assert calls[1]['reference_repair']['paper_ids'] == ['arxiv:2610.12345']
+    assert not store.list('direction_report')
+
+
+def test_low_budget_still_allows_a_rank_when_reading_is_disabled(workspace):
+    _, did, _, calls = workspace
+    result = direction_workflow.run_direction_daily(Config(llm={'max_calls_per_run': 1}), 'reader', did,
+                                                    report_date=DAY, pool_id='snapshot', read_limit=0)
+    assert result['status'] == 'completed' and calls == ['direction-q0'] and result['llm_requests'] == 1
+
+
+def test_direction_without_sources_fails_before_retrieval_and_paused_runs_are_blocked(workspace):
+    store, did, _, calls = workspace
+    args = Config(sources={'enabled': [], 'journals': []}), 'reader', did
+    result = direction_workflow.run_direction_daily(*args, report_date=DAY)
+    assert result['status'] == 'failed' and result['phase'] == 'collect'
+    assert '未启用公开来源' in result['summary']
+    save_direction(store, {'user_id': 'reader', 'direction_id': did, 'enabled': False,
+                           'title': '暂停', 'expected_version': result['direction_version']})
+    with pytest.raises(ValueError, match='paused'):
+        direction_workflow.run_direction_daily(*args, report_date=DAY, pool_id='snapshot')
+    assert not calls and not store.list('direction_report')
+
+
+def test_direction_synthesis_failure_keeps_recommendations_without_exception_text(workspace, monkeypatch):
+    store, did, _, _ = workspace
+
+    def fail(*args, **kwargs):
+        raise ValueError('private-model-output')
+
+    monkeypatch.setattr(direction_workflow, 'synthesize', fail)
+    result = direction_workflow.run_direction_daily(Config(), 'reader', did, report_date=DAY,
+                                                    pool_id='snapshot', read_limit=0)
+    assert result['status'] == 'partial' and result['synthesis_unavailable']
+    report = store.get('direction_report', result['report_id'])
+    assert 'Robot tracking' in report['content'] and '科研综合未完成' in report['content']
+    assert 'private-model-output' not in str((store.list('direction_run'), report))
+
+
+@pytest.mark.parametrize('fault', [None, 'save', 'profile', 'stale'])
+def test_linked_direction_uses_only_saved_and_renderable_readings(workspace, monkeypatch, fault):
+    import json
+
+    from neuroei.direction_weekly import run_direction_weekly
+    from neuroei.llm import FlashClient
+
+    store, _, pid, calls = workspace
+    linked = save_direction(store, {'user_id': 'reader', 'title': '跨平台评估', 'project_id': pid,
+                                    'questions': ['能否迁移？']})
+    did = linked['direction_id']
+    paper = store.get('pool', 'snapshot')['papers'][-1]
+    quote = 'We held out test trajectories for evaluation.'
+    evidence = {'paper_id': paper['paper_id'], 'paper_version': 'v10', 'block_id': 'S1.p1',
+                'evidence_id': 'e', 'section': 'Methods', 'file': 'paper.html',
+                'text': quote, 'parser_version': 'fixture'}
+
+    def fetch(requested):
+        assert requested.version == 'v10'
+        if fault == 'profile':
+            store.put('active_profile', pid, {'key': 'changed'})
+        return {'evidence': [evidence], 'section_context': {}, 'limitations': []}
+
+    def respond(client, prompt, *, system, json_mode):
+        assert json_mode and client.remaining() > 0
+        role = system.splitlines()[0]
+        calls.append(role)
+        client.calls += 1
+        if role == '发现与推荐':
+            assert f'project:{pid}:direction-q0' in prompt
+            body = {'recommendations': [{'paper_id': paper['paper_id'], 'question_ids': ['direction-q0'],
+                                         'relevance': 3, 'reason': '留出测试适合评估迁移效果。'}]}
+        elif role == '有原文定位的科研分析':
+            assert quote in prompt and json.loads(prompt)['paper']['version'] == 'v10'
+            body = {'items': [{'claim': {'kind': 'paper_fact', 'text': '研究采用留出的测试轨迹进行评估。',
+                                         'evidence_ids': ['e'], 'question_ids': ['direction-q0'],
+                                         'limitation': '未验证跨平台迁移。'},
+                               'supports': [{'evidence_id': 'e', 'role': 'method', 'quote': quote}]}]}
+        elif role == '比较条件与原文证据核验':
+            assert quote in prompt and '留出的测试轨迹' in prompt
+            body = {'verdicts': [{'claim_index': 0, 'support': 'supported', 'reason': '原文已说明。'}]}
+        else:
+            assert role == '跨论文科研情报综合'
+            ref, = json.loads(prompt)['claims']
+            body = {'insights': [{'category': 'open_question', 'text': '跨平台验证能否复现？',
+                                  'claim_refs': [ref], 'question_ids': ['direction-q0'],
+                                  'conditions_and_limits': '只有单平台测试。'}], 'evidence_gaps': []}
+        return json.dumps(body)
+
+    put = Store.put
+
+    def persist(self, kind, *args, **kwargs):
+        if kind == 'direction_analysis' and fault == 'save':
+            raise OSError('private file name')
+        return put(self, kind, *args, **kwargs)
+
+    monkeypatch.setattr(direction_workflow, 'DirectionClient', DirectionClient)
+    monkeypatch.setattr(FlashClient, 'complete', respond)
+    monkeypatch.setattr(direction_workflow, 'fetch_arxiv_html', fetch)
+    monkeypatch.setattr(Store, 'put', persist)
+    args = Config(), 'reader', did
+    kwargs = {'report_date': DAY, 'pool_id': 'snapshot'}
+    first = direction_workflow.run_direction_daily(*args, **kwargs)
+    if fault == 'profile':
+        assert first['status'] == 'cancelled' and calls == ['发现与推荐']
+        assert not store.list('direction_report')
+        return
+    item, = first['papers']
+    if fault == 'save':
+        assert first['status'] == 'partial' and item['status'] == 'unavailable'
+        assert 'analysis_id' not in item and '跨论文科研情报综合' not in calls
+        return
+    assert first['status'] == 'completed' and len(calls) == 4
+    analysis = store.get('direction_analysis', item['analysis_id'])
+    assert '留出的测试轨迹' in store.get('direction_report', first['report_id'])['content']
+    if fault == 'stale':
+        analysis['evidence'][0]['text'] = 'Different passage'
+        store.put('direction_analysis', item['analysis_id'], analysis)
+        with pytest.raises(ValueError, match='evidence'):
+            run_direction_weekly(*args, DAY, allow_model=False)
+    second = direction_workflow.run_direction_daily(*args, **kwargs, rerun_of=first['run_id'], read_limit=0)
+    reused, = second['papers']
+    if fault == 'stale':
+        assert reused['status'] == 'unavailable' and 'analysis_id' not in reused
+        assert '留出的测试轨迹' not in store.get('direction_report', second['report_id'])['content']
+        return
+    assert reused['analysis_id'] == item['analysis_id'] and second['reading_attempts'] == 0
+    assert calls[4:] == ['发现与推荐', '跨论文科研情报综合']
+    weekly = run_direction_weekly(*args, DAY, allow_model=False)
+    assert weekly['project_context'] == first['project_context'] and weekly['llm_requests'] == 0
+    assert '关联项目研究档案' in weekly['content'] and '跨平台验证' in weekly['content']
+
+
+def test_question_labels_keep_project_and_direction_references_distinct(workspace):
+    from neuroei.directions import resolve_direction_context
+
+    store, _, pid, _ = workspace
+    linked = save_direction(store, {'user_id': 'reader', 'title': '迁移', 'project_id': pid,
+                                    'questions': ['测试平台？']})
+    context, _ = resolve_direction_context(store, linked)
+    details = '<details><summary>追溯详情</summary>direction-q0</details>'
+    text = f'project:{pid}:direction-q0 和 direction-q0\n' + details
+    assert direction_workflow.clean_report_text(text, context.facts) == '「怎样验证泛化？」 和 「测试平台？」\n' + details
+
+
+@pytest.mark.parametrize('status', ['missing', 'disabled', 'denied', 'wrong-profile', 'unapproved'])
+def test_linked_report_rechecks_permissions_and_approval_before_retrieval(workspace, status):
+    from neuroei.directions import resolve_direction_context
+
+    store, _, pid, calls = workspace
+    linked = save_direction(store, {'user_id': 'reader', 'title': '迁移', 'project_id': pid})
+    if status in ('wrong-profile', 'unapproved'):
+        key = store.get('active_profile', pid)['key']
+        profile = store.get('profile', key)
+        if status == 'wrong-profile':
+            store.put('profile', key, {**profile, 'project_id': 'other'})
+        else:
+            store.put('profile', pid + ':draft', {**profile, 'version': 'draft'})
+            store.put('active_profile', pid, {'key': pid + ':draft'})
+        with pytest.raises(ValueError, match='identity mismatch|approved'):
+            resolve_direction_context(store, linked)
+    else:
+        store.put('account', 'id', {'user_id': 'id', 'role': 'member', 'disabled': status == 'disabled',
+                                    'display_name': 'someone' if status == 'missing' else 'reader'})
+        with pytest.raises(PermissionError):
+            resolve_direction_context(store, linked)
+        with pytest.raises(PermissionError):
+            direction_workflow.run_direction_daily(Config(), 'reader', linked['direction_id'],
+                                                   report_date=DAY, pool_id='snapshot', read_limit=0)
+    assert not calls and not store.list('direction_run')
 
 
 def test_project_resume_preserves_the_pool_and_weekly_report_inputs(workspace, monkeypatch):

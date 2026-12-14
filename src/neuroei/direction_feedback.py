@@ -11,7 +11,7 @@ from uuid import UUID
 from pydantic import Field, field_validator, model_validator
 
 from .config import StrictModel
-from .directions import load_direction, optional, require_direction_project
+from .directions import direction_pool_matches, load_direction, optional, require_direction_project
 from .execution import project_lock
 from .models import now
 
@@ -83,6 +83,8 @@ def _pool_paper(store, run, paper_id):
     pool = optional(store, 'pool', run['pool_id'])
     if pool is None:
         raise ValueError('Direction run pool is missing; refresh the report')
+    if not direction_pool_matches(pool, run['pool_id'], run['user_id'], run['direction_id']):
+        raise ValueError('Direction run pool identity mismatch')
     version = displayed['version']
     matches = [item for item in pool.get('papers') or []
                if item.get('paper_id') == paper_id and item.get('version') == version]
@@ -91,18 +93,21 @@ def _pool_paper(store, run, paper_id):
     return matches[0]
 
 
-def _run_report(store, run_id, user, direction_id, version, report_id):
+def _run_report(store, run, run_id, report_id):
     report = store.get('direction_report', report_id)
-    if report.get('run_id') != run_id:
+    if run.get('run_id') != run_id or report.get('run_id') != run_id:
         raise ValueError('Direction report does not belong to this run')
-    if report.get('user_id') != user:
+    if report.get('report_id', report_id) != report_id or report.get('date') != run.get('date'):
+        raise ValueError('Direction report identity or date mismatch')
+    if report.get('user_id') != run['user_id']:
         raise ValueError('Direction report belongs to another user')
-    if report.get('direction_id') != direction_id:
+    if report.get('direction_id') != run['direction_id']:
         raise ValueError('Direction report belongs to another direction')
-    if report.get('direction_version') != version:
+    if report.get('direction_version') != run['direction_version']:
         raise ValueError('Direction report cites another settings version')
     if report.get('project_context'):
-        require_direction_project(store, {'user_id': user, 'project_id': report['project_context']['project_id']})
+        require_direction_project(store, {'user_id': run['user_id'],
+                                          'project_id': report['project_context']['project_id']})
     return report
 
 
@@ -141,7 +146,7 @@ def save_direction_feedback(store, payload):
     if run.get('direction_version') != request.direction_version:
         raise ValueError('Feedback must cite the settings version used by this run')
     # Historical settings versions stay feedbackable, but the report must belong to this run.
-    _run_report(store, request.run_id, user, did, request.direction_version, request.report_id)
+    _run_report(store, run, request.run_id, request.report_id)
     recommended = next((item for item in run.get('recommendations') or []
                         if item.get('paper_id') == request.paper_id), None)
     if recommended is None:
@@ -190,7 +195,7 @@ def direction_feedback_state(store, user, direction_id, *, run_id=None, report_i
         version = run.get('direction_version')
         selected = report_id or run.get('report_id')
         if selected:
-            _run_report(store, run_id, user, did, version, selected)
+            _run_report(store, run, run_id, selected)
         papers = []
         for rec in run.get('recommendations') or []:
             paper = _pool_paper(store, run, rec['paper_id'])

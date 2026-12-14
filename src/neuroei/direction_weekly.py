@@ -8,7 +8,13 @@ from zoneinfo import ZoneInfo
 
 from .config import code_revision
 from .direction_queries import ERROR_MESSAGES, DirectionChanged
-from .directions import load_direction, optional, require_direction_project, resolve_direction_context
+from .directions import (
+    direction_pool_matches,
+    load_direction,
+    optional,
+    require_direction_project,
+    resolve_direction_context,
+)
 from .execution import project_lock
 from .llm import FlashClient, ModelFailure
 from .models import PaperRecord, now
@@ -195,14 +201,15 @@ def weekly_freshness(store, report):
     included_runs = {str(run.get('run_id')): run for run in runs
                      if str(run.get('run_id')) in included}
     revisions = {}
-    for rep in store.list('direction_report'):
+    for report_id, rep in store.items('direction_report'):
         run_id = str(rep.get('run_id') or '')
-        if run_id not in included_runs:
+        if run_id not in included_runs or rep.get('user_id') != user or rep.get('direction_id') != did:
             continue
-        report_id = str(rep.get('report_id') or '')
-        if not report_id:
+        run = included_runs[run_id]
+        if (rep.get('report_id') not in (None, report_id) or rep.get('date') != run.get('date')
+                or rep.get('direction_version') != run.get('direction_version')):
             continue
-        row = _report_snapshot(rep)
+        row = _report_snapshot({**rep, 'report_id': report_id})
         if report_id in input_reports:
             revised = _moment_value(rep.get('revised_at'))
             if revised is not None and revised > generated:
@@ -310,6 +317,9 @@ def _resolve_entry(store, run, analysis_id, recommended, did, context):
         raise ValueError('Direction analysis belongs to another direction or has no direction identity')
     if recommended is not None and paper_id not in recommended:
         return None
+    if any(item.get('paper_id') == paper_id and item.get('version', paper_version) != paper_version
+           for item in run.get('papers', [])):
+        raise ValueError('Daily display and analysis disagree; no version substitution')
     if not run.get('pool_id'):
         raise ValueError('Direction run has no stored paper pool; exact paper version cannot be resolved')
     try:
@@ -317,6 +327,8 @@ def _resolve_entry(store, run, analysis_id, recommended, did, context):
     except ValueError:
         raise ValueError('Direction run paper pool is missing; exact paper version cannot be resolved') \
             from None
+    if not direction_pool_matches(pool, run['pool_id'], run['user_id'], did):
+        raise ValueError('Direction run paper pool identity mismatch')
     match = [item for item in pool.get('papers', [])
              if item.get('paper_id') == paper_id and item.get('version') == paper_version]
     if not match:
@@ -324,6 +336,10 @@ def _resolve_entry(store, run, analysis_id, recommended, did, context):
     paper = PaperRecord.model_validate(match[0])
     if not cached_analysis_usable(analysis, paper, context):
         raise ValueError('Direction analysis contains stale or unbound evidence')
+    if analysis.get('verification_method') == 'source-span-label-scope-gates-v2':
+        from .evidence_audit import audit_analysis
+        if audit_analysis(analysis, context, paper)['status'] != 'checks_passed':
+            raise ValueError('Stored analysis failed source evidence audit')
     source_run_id = str(analysis.get('run_id') or '').split(':', 1)[0]
     source_run = optional(store, 'direction_run', source_run_id) if source_run_id else None
     return {'paper': paper, 'analysis': analysis, 'run_id': run['run_id'],
@@ -342,22 +358,28 @@ def _deduplicate(entries):
     return [chosen[key] for key in sorted(chosen)]
 
 
-def _reusable_judgments(selected, entries):
+def _reusable_judgments(selected, entries, context):
     """A one-paper window needs a coverage ledger, not another paraphrase of the same claims."""
     if len(entries) != 1:
         return None
     analysis = entries[0]['analysis']
-    accepted = {analysis['run_id'] + '#claim-' + str(item['verification']['claim_index']): item['claim']
-                for item in analysis.get('accepted_claims', [])}
+    questions = {fact.id for fact in context.facts if fact.kind == 'question'}
+    accepted = {analysis['run_id'] + '#claim-' + str(item['verification']['claim_index']): item
+                for item in analysis.get('accepted_claims', [])
+                if item['verification'].get('support', 'supported') == 'supported'}
     from .experiment_design import proposal_issues
     for run in sorted(selected, key=_moment, reverse=True):
         result = run.get('synthesis') or {}
         lookup = result.get('claim_lookup') or {}
         if not result.get('insights') or not lookup or not set(lookup) <= accepted.keys():
             continue
-        if any(source.get('claim') != accepted[ref] for ref, source in lookup.items()):
+        if any(source.get('claim') != accepted[ref]['claim'] or source.get('paper_id') != analysis['paper_id']
+               or source.get('version') != analysis['paper_version']
+               or source.get('source_spans', []) != accepted[ref].get('grounding', {}).get('supports', [])
+               for ref, source in lookup.items()):
             continue
         if any(not item.get('claim_refs') or not set(item['claim_refs']) <= lookup.keys()
+               or not item.get('question_ids') or not set(item['question_ids']) <= questions
                or proposal_issues(item) for item in result['insights']):
             continue
         return deepcopy(result), run['report_id']
@@ -560,12 +582,15 @@ def _run_locked(store, config, user, direction, since, until, window, progress, 
                 'direction_version': version, 'context_version': context.version,
                 'period': {'since': since, 'until': until},
                 'input_report_ids': report_ids, 'analysis_ids': analysis_ids}
+    revisions = {report['report_id']: report['revised_at'] for _, report in pairs if report.get('revised_at')}
+    if revisions:
+        identity['input_revisions'] = revisions
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True, ensure_ascii=False).encode()).hexdigest()[:32]
     report_id = 'directionweekly-' + digest
     existing = optional(store, 'direction_weekly', report_id)
     if existing:
         return {**existing, 'reused': True}
-    reusable = _reusable_judgments(selected, entries)
+    reusable = _reusable_judgments(selected, entries, context)
     if not reusable and not allow_model:
         raise ValueError('No matching saved judgments for reuse-only weekly report; no model call made')
     target = store.root / 'directions' / did / (report_id + '.md')

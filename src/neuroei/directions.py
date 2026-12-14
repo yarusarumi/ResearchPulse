@@ -149,6 +149,12 @@ def direction_state(store, user, projects=None):
                        'identity_scope': 'local_user_label_not_authenticated_multiuser_service'}}
 
 
+def direction_pool_matches(pool, pool_id, user, direction_id):
+    """Legacy public pools lack owner fields. Never ignore a conflicting identity."""
+    return (pool.get('pool_id', pool_id) == pool_id and pool.get('user_id', user) == user
+            and pool.get('direction_id', direction_id) == direction_id)
+
+
 def direction_paper_history(store, runs, user, direction_id, until):
     """Candidate discovery and recommendation are different events, scoped to this direction."""
     seen, recommended, missing = {}, {}, set()
@@ -164,7 +170,8 @@ def direction_paper_history(store, runs, user, direction_id, until):
                 recommended.setdefault(key, day)
         if run.get('pool_id'):
             pool = optional(store, 'pool', run['pool_id'])
-            if pool is None or pool.get('until', day) > day:
+            if (pool is None or pool.get('until', day) > day
+                    or not direction_pool_matches(pool, run['pool_id'], user, direction_id)):
                 missing.add(run['pool_id'])
             else:
                 for paper in pool.get('papers', []):
