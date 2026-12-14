@@ -8,19 +8,19 @@ from rank_bm25 import BM25Okapi
 from neuroei.research import tokenize
 
 if __package__:
-    from .run import K, eligible_labels, grade, read, request_for, suite
+    from .run import K, eligible_labels, grade, read, request_for, selected_cases, suite
 else:
-    from run import K, eligible_labels, grade, read, request_for, suite
+    from run import K, eligible_labels, grade, read, request_for, selected_cases, suite
 
 
-def evaluate_titles():
-    data = suite("v2")
-    titles = read(Path(__file__).with_name("titles-v2.json"))
+def evaluate_titles(version="v2"):
+    data = suite(version)
+    titles = read(Path(__file__).with_name(f"titles-{version}.json"))
     if titles.keys() != data["papers"].keys():
         raise ValueError("Title pool does not match version manifest")
     papers = {pid: {"published": row[0]} for pid, row in titles.items()}
     rows = []
-    for case in data["cases"]:
+    for case in selected_cases(data):
         request = request_for(case, data["as_of"])
         labels = eligible_labels(case, request, papers)
         ids = sorted(labels)
@@ -38,7 +38,7 @@ def evaluate_titles():
         group = [r for r in rows if split == "all" or r["split"] == split]
         scored = [r["ndcg_at_3"] for r in group if r["ndcg_at_3"] is not None]
         summary[split] = {"cases": len(group), "answerable": len(scored),
-                          "mean_ndcg_at_3": round(sum(scored)/len(scored), 4),
+                          "mean_ndcg_at_3": round(sum(scored)/len(scored), 4) if scored else None,
                           "hard_hits": sum(bool(r["hard_hits"]) for r in group)}
     return {"suite": data["version"], "method": "title-bm25", "summary": summary, "questions": rows}
 
@@ -46,8 +46,9 @@ def evaluate_titles():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--suite", choices=["v2", "v3"], default="v2")
     args = parser.parse_args()
-    report = evaluate_titles()
+    report = evaluate_titles(args.suite)
     if args.output:
         args.output.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
     print(json.dumps(report["summary"], indent=2))

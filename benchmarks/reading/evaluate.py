@@ -5,13 +5,20 @@ from pathlib import Path
 
 from neuroei.paper_analysis import Claim, Reading, check_reading, digest
 
-CASES = json.loads(Path(__file__).with_name("cases-v1.json").read_text(encoding="utf8"))
+
+def suite(version):
+    if version not in ("v1", "v2"):
+        raise ValueError("Unknown reading suite")
+    return json.loads(Path(__file__).with_name(f"cases-{version}.json").read_text(encoding="utf8"))
+
+
+CASES = suite("v1")
 DIMENSIONS = ("事实准确性", "证据完整性", "研究启发性", "实验可行性")
 
 
-def calibrate():
+def calibrate(cases=CASES):
     rows = []
-    for case in CASES:
+    for case in cases:
         record = {"evidence_id": "passage", "text": case["quote"]}
         row = {"id": case["id"], "source": case["source"]}
         for kind in ("supported", "contradiction"):
@@ -34,8 +41,11 @@ def prepare(case, analysis):
     facts = {c["claim_id"]: {"correct": None, "points": []} for c in analysis["claims"]}
     if len(facts) != len(analysis["claims"]):
         raise ValueError("Ambiguous claim ID")
+    rating = {"insight": None, "feasibility": None}
+    if "experiment_check" in case:
+        rating.update(avoids_trap=None, passes_check=None)
     return {"input_id": digest([case, analysis]), "facts": facts,
-            "suggestions": [{"insight": None, "feasibility": None} for _ in analysis["research_suggestions"]]}
+            "suggestions": [rating.copy() for _ in analysis["research_suggestions"]]}
 
 
 def assess(case, analysis, review):
@@ -59,7 +69,7 @@ def assess(case, analysis, review):
             if cid in linked:
                 covered.update(verdict["points"])
 
-    ideas, feasible = [], []
+    ideas, feasible, safe, passing = [], [], [], []
     for item, rating in zip(analysis["research_suggestions"], review["suggestions"], strict=True):
         grounded = bool(item["claim_ids"]) and set(item["claim_ids"]) <= (accurate & linked)
         for key, scores in (("insight", ideas), ("feasibility", feasible)):
@@ -67,8 +77,14 @@ def assess(case, analysis, review):
             if type(value) is not int or value not in (0, 1, 2):
                 raise ValueError("Score each suggestion from 0 to 2")
             scores.append(value if grounded else 0)
+        if "experiment_check" in case:
+            if any(type(rating.get(k)) is not bool for k in ("avoids_trap", "passes_check")):
+                raise ValueError("Explicit experiment trap and control judgments required")
+            safe.append(rating["avoids_trap"])
+            passing.append(grounded and safe[-1] and rating["passes_check"])
 
-    return {"id": case["id"], "facts": len(claims), "suggestions": len(ideas),
+    checks = {"traps_avoided": sum(safe), "experiments_passed": sum(passing)} if "experiment_check" in case else {}
+    return {"id": case["id"], "facts": len(claims), "suggestions": len(ideas), **checks,
             "missing_points": sorted(case["required"].keys()-covered),
             "accuracy": len(accurate)/len(claims) if claims else None,
             "evidence": len(covered)/len(case["required"]),
@@ -76,32 +92,40 @@ def assess(case, analysis, review):
             "feasibility": sum(feasible)/(2*len(feasible)) if feasible else None}
 
 
-def evaluate(inputs, reviews=None):
-    ids = {case["id"] for case in CASES}
-    if set(inputs) != ids or (reviews is not None and set(reviews) != ids):
+def evaluate(inputs, reviews=None, *, cases=CASES):
+    ids = {case["id"] for case in cases}
+    if len(ids) != len(cases) or set(inputs) != ids or (reviews is not None and set(reviews) != ids):
         raise ValueError("Expected all frozen reading IDs exactly once")
     if reviews is None:
-        return {c["id"]: prepare(c, inputs[c["id"]]) for c in CASES}
-    rows = [assess(c, inputs[c["id"]], reviews[c["id"]]) for c in CASES]
+        return {c["id"]: prepare(c, inputs[c["id"]]) for c in cases}
+    rows = [assess(c, inputs[c["id"]], reviews[c["id"]]) for c in cases]
     summary = {}
     for field in ("accuracy", "evidence", "insight", "feasibility"):
         values = [r[field] for r in rows if r[field] is not None]
         summary[field] = {"papers": len(values), "mean": sum(values)/len(values) if values else None}
+    if rows and "experiments_passed" in rows[0]:
+        summary["experiments"] = {
+            "papers": len(rows), "with_suggestion": sum(bool(r["suggestions"]) for r in rows),
+            "with_passing_experiment": sum(bool(r["experiments_passed"]) for r in rows),
+            "suggestions": sum(r["suggestions"] for r in rows),
+            "traps_avoided": sum(r["traps_avoided"] for r in rows)}
     return {"mode": "reviewed", "summary": summary, "rows": rows}
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suite", choices=("v1", "v2"), default="v1")
     parser.add_argument("--analyses", type=Path)
     parser.add_argument("--review", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    cases = suite(args.suite)
     if args.review and not args.analyses:
         parser.error("--review requires --analyses")
     report = (evaluate(json.loads(args.analyses.read_text("utf8")),
-                       json.loads(args.review.read_text("utf8")) if args.review else None)
-              if args.analyses else calibrate())
+                       json.loads(args.review.read_text("utf8")) if args.review else None, cases=cases)
+              if args.analyses else calibrate(cases))
     with args.output.open("x", encoding="utf8") as output:
         json.dump(report, output, ensure_ascii=False, indent=2)
-    if not args.analyses and not report["supported_accepted"] == report["contradictions_rejected"] == len(CASES):
+    if not args.analyses and not report["supported_accepted"] == report["contradictions_rejected"] == len(cases):
         raise SystemExit("Calibration failed; inspect the saved report")

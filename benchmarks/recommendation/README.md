@@ -101,3 +101,26 @@ python benchmarks/reading/evaluate.py --analyses analyses.json --review review.j
 按 `benchmarks/reading/cases-v1.json` 锁定 PDF 版本，复用 Docling 文本，使用 PaperQA 稀疏选段，未做图像复核。保留每次 `paper_analysis.analyze` 的原始结果和拒绝记录。中间版 R06 的相邻时刻下标、最终版 R01 的正阈值约束触发了数字误判，修复后校验请求与响应模式一致，使用相同原答重放并重新送审。最终版 R03 没有通过校验的建议。
 
 独立 Codex 评审按原文、引文和逐篇问题评分，前两轮随机标记 A/B，补测单独评分。只核对通过校验的主张和两项必查证据，不能推断全文无误。建议两项以有建议的论文为分母。把缺失按零计入全部 8 篇时，启发性从 56.25% 升到 81.25%，可行性从 68.75% 升到 87.50%。
+
+
+## 2026-12-14 独立问题与实验建议专项评测
+
+[逐题结果和逐篇复核意见](scores-20261214-independent.json) 使用 GPT-6.3 Astra high。推荐 v3 的 20 道新题包含 38 篇固定版本的公开预印本和 128 对标注，论文与 v2 不重叠。每题都列出一篇容易混淆的候选及其缺失条件。Q35–50 评测一次，Q51–54 留作后续验证，默认不参与标题基线或模型调用。已测题今后可用于回归。标签为 AI 整理，尚待人工复核。
+
+| 固定候选 | 14 道有答案题的平均 nDCG@3 | 16 题中困难负样本进入前三 |
+| --- | ---: | ---: |
+| 标题 BM25 | 88.84% | 9 |
+| BGE-M3 与 PaperFlow 初排、模型审查摘要 | 86.04% | 1 |
+
+模型一次审查一题，共 16 次。综合分 87.79，前三名覆盖 15/15 篇核心论文和 16/18 篇相关性至少为 2 的论文。Q42、Q45 各漏一篇补充论文。只返回核心论文也会少得低相关候选的排序分。两道无直接答案题均只返回背景资料，其中 Q49 的背景论文是困难负样本。无论文被误判为直接证据。固定候选无法测量开放检索召回率。
+
+深读 v2 的 R09–16 与原深读题目、论文不重复，论文来自之前的推荐库。8 篇固定版 PDF 使用 Docling 文本与 PaperQA 稀疏检索，共调用 17 次。核对两组独立 AI 评语时绑定每篇输入，未向生成模型提供标签、证据要点或实验检查项。8 篇结果均为部分核验，未做图像核对或人工评审。通过校验的 48 条主张均有文本支持，必查点覆盖 14/16。通用启发性与可行性均为 100%，8 条建议避开了预设的错误结论，只有 4 条通过逐篇实验检查。缺项包括同温下的补偿对照、跨独立数据集重复、分词义召回和 GPU 同步计时。保留这些缺项用于后续回归。
+
+```powershell
+python benchmarks/recommendation/offline.py --suite v3
+python benchmarks/reading/evaluate.py --suite v2 --output calibration-v2.json
+python benchmarks/recommendation/fetch.py --suite v3 --source landing snapshot-v3.json
+python benchmarks/recommendation/run.py --suite v3 --snapshot snapshot-v3.json --model <BGE-M3目录> --output <新结果目录>
+```
+
+前两条可离线运行，后两条分别访问固定版本原文页与调用模型。深读按上文分两步生成、填写评审表，两次均加 `--suite v2`。新表每条建议必须分别填写是否避开陷阱 `avoids_trap` 和是否满足专项检查 `passes_check`。

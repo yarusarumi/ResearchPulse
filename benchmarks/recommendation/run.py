@@ -67,7 +67,7 @@ def grade(recommendations, labels):
         if (row.get("applicability_review") or {}).get("applicability") == "direct"
         and labels.get(row["paper_id"], 0) < 2
     ]
-    if max(labels.values()) < 2:
+    if max(labels.values(), default=0) < 2:
         return {"ndcg_at_3": None, "direct_at_3": 0, "false_direct": false_direct,
                 "score": 100 if not false_direct and all(labels.get(pid, 0) == 1 for pid in ids) else 0}
     metrics = relevance_metrics(ids, labels, k=K)["metrics"] if ids else {"ndcg_at_3": 0.0}
@@ -175,10 +175,16 @@ def validate_snapshot(data, snapshot):
             raise ValueError(f"Snapshot paper identity mismatch: {pid}")
 
 
+def selected_cases(data, requested=None):
+    if requested:
+        return [case for case in data["cases"] if case["id"] in requested]
+    return [case for case in data["cases"] if case["split"] != "reserve"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, required=True)
-    parser.add_argument("--suite", choices=["v1", "v2"], default="v1")
+    parser.add_argument("--suite", choices=["v1", "v2", "v3"], default="v1")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--model", type=Path)
     inputs.add_argument("--replay-scores", type=Path)
@@ -189,7 +195,7 @@ def main():
     data = suite(args.suite)
     snapshot = read(args.snapshot)
     validate_snapshot(data, snapshot)
-    cases = [case for case in data["cases"] if not args.case or case["id"] in args.case]
+    cases = selected_cases(data, args.case)
     if not cases or (args.case and set(args.case) != {case["id"] for case in cases}):
         parser.error("No matching cases")
     args.output.mkdir(parents=True, exist_ok=True)
@@ -217,7 +223,7 @@ def main():
                "snapshot_fetched_at": snapshot["fetched_at"],
                "asked": len(cases), "completed": len(all_results), "errors": errors}
     grouped = {"all": all_results, **{split: [row for row in all_results if row["split"] == split]
-                                    for split in ("development", "holdout")}}
+                                    for split in ("development", "holdout", "reserve")}}
     for split, rows in grouped.items():
         if rows and not errors:
             summary[split] = round(sum(row["score"] for row in rows) / len(rows), 2)

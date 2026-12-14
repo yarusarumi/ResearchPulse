@@ -1,0 +1,454 @@
+{
+  "version": "v3",
+  "as_of": "2026-12-14T12:00:00+08:00",
+  "papers": {
+    "1412.6980": "v9",
+    "1506.02142": "v6",
+    "1612.01474": "v3",
+    "1703.04977": "v2",
+    "1706.04599": "v2",
+    "1708.02002": "v2",
+    "1711.05101": "v3",
+    "1802.05957": "v1",
+    "1806.03335": "v2",
+    "1806.07366": "v6",
+    "1903.04684": "v2",
+    "1904.06019": "v3",
+    "1904.09237": "v1",
+    "1905.03222": "v1",
+    "1906.00910": "v2",
+    "1906.02530": "v2",
+    "1906.02629": "v3",
+    "1906.02691": "v3",
+    "1907.02893": "v3",
+    "1910.05446": "v3",
+    "1911.05722": "v3",
+    "2002.05709": "v3",
+    "2006.07733": "v3",
+    "2006.09882": "v5",
+    "2007.01434": "v1",
+    "2007.08199": "v7",
+    "2010.02502": "v4",
+    "2011.10566": "v1",
+    "2012.07421": "v3",
+    "2102.09672": "v1",
+    "2102.12092": "v2",
+    "2104.14294": "v2",
+    "2106.00170": "v3",
+    "2107.07511": "v6",
+    "2111.06377": "v3",
+    "2206.00364": "v2",
+    "2210.03142": "v3",
+    "2303.01469": "v2"
+  },
+  "cases": [
+    {
+      "id": "Q35",
+      "split": "holdout",
+      "question": "调参资源相同的条件下，如何验证动量法和自适应方法的排名反转是否来自搜索空间？需要有跨任务的优化器比较及模型选择协议，单次胜负不够。",
+      "queries": [
+        "optimizer comparisons hyperparameter tuning protocol",
+        "Adam momentum search space"
+      ],
+      "labels": {
+        "1706.04599": 0,
+        "1906.02629": 0,
+        "1412.6980": 1,
+        "1711.05101": 1,
+        "1904.09237": 1,
+        "2007.01434": 1,
+        "1910.05446": 3
+      },
+      "hard_negative": {
+        "1711.05101": "改变衰减实现可以提高泛化，但没有控制多种优化器各自的调参空间。"
+      }
+    },
+    {
+      "id": "Q36",
+      "split": "holdout",
+      "question": "代码里对 Adam 的损失加平方范数惩罚，换成逐次直接缩小参数，能否靠重新缩放学习率得到等效训练？寻找能区分两种更新且测过泛化的研究。",
+      "queries": [
+        "Adam weight decay L2 regularization equivalence",
+        "adaptive gradient generalization"
+      ],
+      "labels": {
+        "1706.04599": 0,
+        "1802.05957": 0,
+        "1906.02629": 0,
+        "1412.6980": 1,
+        "1904.09237": 1,
+        "1910.05446": 1,
+        "1711.05101": 3
+      },
+      "hard_negative": {
+        "1904.09237": "同样研究自适应更新，但收敛反例没有比较参数衰减和损失惩罚。"
+      }
+    },
+    {
+      "id": "Q37",
+      "split": "holdout",
+      "question": "在简单凸目标上也出现梯度偶发放大、Adam 无法收敛。请找明确构造反例并讨论历史梯度记忆方式的论文，区分理论收敛和验证集调参。",
+      "queries": [
+        "convex counterexample Adam convergence",
+        "long term memory adaptive gradient"
+      ],
+      "labels": {
+        "1802.05957": 0,
+        "1806.07366": 0,
+        "1412.6980": 1,
+        "1711.05101": 1,
+        "1910.05446": 1,
+        "1904.09237": 3
+      },
+      "hard_negative": {
+        "1910.05446": "优化器实证排序对超参数敏感，不能充当凸问题上的反例。"
+      }
+    },
+    {
+      "id": "Q38",
+      "split": "holdout",
+      "question": "想通过给教师网络做标签平滑改善分类概率校准，再把分布蒸馏进学生网络。是否有论文同时检验了教师的校准与学生的迁移效果？",
+      "queries": [
+        "label smoothing teacher knowledge distillation calibration",
+        "teacher accuracy student network"
+      ],
+      "labels": {
+        "1703.04977": 0,
+        "2210.03142": 0,
+        "1706.04599": 1,
+        "1612.01474": 1,
+        "1906.02530": 1,
+        "2007.08199": 1,
+        "1906.02629": 3
+      },
+      "hard_negative": {
+        "1706.04599": "测试后校准没有检验平滑标签训练的教师能否把类别间信息传给学生。"
+      }
+    },
+    {
+      "id": "Q39",
+      "split": "holdout",
+      "question": "训练集上的概率校准并不保证分布漂移后仍然有效。需要在多种偏移程度下比较多种不确定性方法的实证，尤其关注预测是否仍值得信任。",
+      "queries": [
+        "predictive uncertainty dataset shift benchmark",
+        "calibration distribution shift methods"
+      ],
+      "labels": {
+        "1806.03335": 0,
+        "1706.04599": 1,
+        "1506.02142": 1,
+        "1703.04977": 1,
+        "2012.07421": 1,
+        "1612.01474": 2,
+        "1906.02530": 3
+      },
+      "hard_negative": {
+        "2012.07421": "真实分布偏移基准侧重任务准确率，无法单独判定预测置信度的可靠性。"
+      }
+    },
+    {
+      "id": "Q40",
+      "split": "holdout",
+      "question": "单张图像的深度估计和语义分割中，怎样把观测本身的噪声同新数据可以减少的模型不确定性分开？要求论文在视觉任务上同时处理两者。",
+      "queries": [
+        "computer vision joint aleatoric epistemic uncertainty",
+        "depth segmentation observation noise"
+      ],
+      "labels": {
+        "2104.14294": 0,
+        "1708.02002": 0,
+        "1906.02629": 0,
+        "1612.01474": 1,
+        "1506.02142": 1,
+        "1906.02530": 1,
+        "1703.04977": 3
+      },
+      "hard_negative": {
+        "1506.02142": "基于 dropout 的模型不确定性不足以证明同时估计了观测噪声。"
+      }
+    },
+    {
+      "id": "Q41",
+      "split": "holdout",
+      "question": "没有负样本、没有大批量也不维护动量编码器，孪生网络仍能学出表征吗？希望看到针对坍塌的停止梯度验证，而非单报线性评估成绩。",
+      "queries": [
+        "Siamese stop gradient collapse",
+        "without negative samples momentum encoder"
+      ],
+      "labels": {
+        "2111.06377": 0,
+        "2002.05709": 1,
+        "1911.05722": 1,
+        "2006.07733": 1,
+        "2006.09882": 1,
+        "2104.14294": 1,
+        "2011.10566": 3
+      },
+      "hard_negative": {
+        "2006.07733": "虽不依赖负样本，但目标网络仍以在线网络的移动平均更新。"
+      }
+    },
+    {
+      "id": "Q42",
+      "split": "holdout",
+      "question": "比较在线学习中避免显式负样本配对的两种路径，预测另一视图的目标表征，或交换聚类分配。哪些研究给出了相应机制？两种路径可分别举证。",
+      "queries": [
+        "online target prediction negative pairs",
+        "swapped prediction cluster assignments views"
+      ],
+      "labels": {
+        "2111.06377": 0,
+        "2002.05709": 1,
+        "1911.05722": 1,
+        "1906.00910": 1,
+        "2011.10566": 2,
+        "2006.07733": 3,
+        "2006.09882": 3
+      },
+      "hard_negative": {
+        "1911.05722": "带队列的对比字典保留了对照样本，不能当成无负样本的路径。"
+      }
+    },
+    {
+      "id": "Q43",
+      "split": "holdout",
+      "question": "显存容不下超大批量，仍想使用显式对比学习。哪些工作把字典与当前小批量解耦，并解释怎样让跨步缓存的特征保持一致？",
+      "queries": [
+        "momentum contrast queue dictionary mini batch",
+        "consistent encoder visual features"
+      ],
+      "labels": {
+        "2111.06377": 0,
+        "2002.05709": 1,
+        "2006.07733": 1,
+        "2006.09882": 1,
+        "2011.10566": 1,
+        "1906.00910": 1,
+        "1911.05722": 3
+      },
+      "hard_negative": {
+        "2002.05709": "无记忆库的对比学习对批量的分析不能证明跨步特征队列保持一致。"
+      }
+    },
+    {
+      "id": "Q44",
+      "split": "holdout",
+      "question": "想知道无标注视觉预训练中，变换组合、非线性投影头和批量大小对下游表征质量分别有什么作用。需要同一对比学习框架中的组件分析。",
+      "queries": [
+        "contrastive learning composition augmentation",
+        "nonlinear projection batch size representation"
+      ],
+      "labels": {
+        "2104.14294": 0,
+        "2111.06377": 0,
+        "1911.05722": 1,
+        "2006.09882": 1,
+        "2011.10566": 1,
+        "1906.00910": 1,
+        "2002.05709": 3
+      },
+      "hard_negative": {
+        "2011.10566": "不依赖大批量是不同架构的存在性结果，没有隔离三项组件的贡献。"
+      }
+    },
+    {
+      "id": "Q45",
+      "split": "holdout",
+      "question": "不改变原有扩散训练目标，只修改采样过程，能否构造非马尔可夫路径来缩短生成时间？要区分重训、教师蒸馏和推理时复用模型。",
+      "queries": [
+        "non Markovian diffusion same training objective",
+        "sampling speed pretrained diffusion"
+      ],
+      "labels": {
+        "1802.05957": 0,
+        "2102.12092": 0,
+        "2303.01469": 1,
+        "2210.03142": 1,
+        "2102.09672": 1,
+        "2206.00364": 2,
+        "2010.02502": 3
+      },
+      "hard_negative": {
+        "2102.09672": "通过学习反向方差减少采样步数仍涉及训练选择。"
+      }
+    },
+    {
+      "id": "Q46",
+      "split": "holdout",
+      "question": "部署时既要单步生成，也希望增加计算量改善质量。寻找支持从扩散教师蒸馏及独立训练两条路线的同一框架，两种训练途径都要有依据。",
+      "queries": [
+        "one step multistep generation consistency",
+        "distillation standalone generative model"
+      ],
+      "labels": {
+        "1906.02691": 0,
+        "2102.12092": 0,
+        "2010.02502": 1,
+        "2206.00364": 1,
+        "2210.03142": 1,
+        "2102.09672": 1,
+        "2303.01469": 3
+      },
+      "hard_negative": {
+        "2210.03142": "渐进蒸馏能减少推理步数，但不能建立无教师独立训练的证据。"
+      }
+    },
+    {
+      "id": "Q47",
+      "split": "holdout",
+      "question": "要把无分类器引导扩散中的条件和无条件两次求值压缩进一个模型，再减少采样步数。哪些论文明确检验这个两阶段方案？",
+      "queries": [
+        "classifier free guided diffusion distillation",
+        "conditional unconditional progressive distillation"
+      ],
+      "labels": {
+        "1802.05957": 0,
+        "2102.12092": 0,
+        "2010.02502": 1,
+        "2206.00364": 1,
+        "2303.01469": 1,
+        "2102.09672": 1,
+        "2210.03142": 3
+      },
+      "hard_negative": {
+        "2303.01469": "一致性模型支持蒸馏，但摘要没有直接建立条件与无条件合并这一阶段。"
+      }
+    },
+    {
+      "id": "Q48",
+      "split": "holdout",
+      "question": "多个域泛化算法声称优于普通经验风险最小化。需要统一实现和模型选择协议下的横向比较，以排除验证集选择偏差。",
+      "queries": [
+        "domain generalization model selection benchmark empirical risk minimization",
+        "common evaluation protocol"
+      ],
+      "labels": {
+        "1706.04599": 0,
+        "2012.07421": 1,
+        "1907.02893": 1,
+        "1910.05446": 1,
+        "1906.02530": 1,
+        "2007.01434": 3
+      },
+      "hard_negative": {
+        "1907.02893": "提出跨环境共享最优分类器的学习原则不等于比较不同模型选择策略。"
+      }
+    },
+    {
+      "id": "Q49",
+      "split": "holdout",
+      "question": "是否有人在同一视觉骨干和训练预算下，交叉改变随机像素遮挡重建与动量教师自蒸馏，分离两者对语义分割边界精度的独立影响？只接受联合因子实验。",
+      "queries": [
+        "self supervised masked autoencoder momentum teacher semantic segmentation factorial ablation",
+        "vision transformer patch reconstruction"
+      ],
+      "labels": {
+        "1703.04977": 0,
+        "2104.14294": 1,
+        "2111.06377": 1,
+        "2006.07733": 1,
+        "2011.10566": 1,
+        "2002.05709": 1
+      },
+      "hard_negative": {
+        "2104.14294": "观察到语义结构不代表做过遮挡重建与动量教师的交叉消融。"
+      }
+    },
+    {
+      "id": "Q50",
+      "split": "holdout",
+      "question": "在同一带标签噪声的密集检测数据上，要求同时干预前景背景失衡与错误标注比例，并报告置信度校准和检测精度的交互效应。哪篇给出这种对照？",
+      "queries": [
+        "dense object detection noisy labels class imbalance interaction",
+        "calibration focal loss factorial ablation"
+      ],
+      "labels": {
+        "1910.05446": 0,
+        "1708.02002": 1,
+        "2007.08199": 1,
+        "1706.04599": 1,
+        "1906.02629": 1,
+        "1906.02530": 1
+      },
+      "hard_negative": {
+        "1708.02002": "降低易分负样本权重针对类别失衡，没有给出标签噪声与校准的联合对照。"
+      }
+    },
+    {
+      "id": "Q51",
+      "split": "reserve",
+      "question": "面对异方差回归，同一个全局残差分位点会使预测区间局部过宽。如何得到随输入变化的区间宽度，同时保留有限样本覆盖保证？",
+      "queries": [
+        "heteroscedastic regression adaptive prediction intervals",
+        "finite sample conformal quantile regression"
+      ],
+      "labels": {
+        "2107.07511": 1,
+        "1904.06019": 1,
+        "1903.04684": 1,
+        "2106.00170": 1,
+        "1905.03222": 3
+      },
+      "hard_negative": {
+        "2106.00170": "长期频率保证与有限样本区间宽度自适应是两个问题。"
+      }
+    },
+    {
+      "id": "Q52",
+      "split": "reserve",
+      "question": "训练与目标总体的协变量分布不同，但有大量未标注目标特征。若能可靠估计密度比，怎样修正预测集的覆盖率？",
+      "queries": [
+        "weighted conformal prediction covariate shift",
+        "likelihood ratio unlabeled target data"
+      ],
+      "labels": {
+        "2107.07511": 1,
+        "2106.00170": 1,
+        "1903.04684": 1,
+        "1905.03222": 1,
+        "1904.06019": 3
+      },
+      "hard_negative": {
+        "2106.00170": "自适应在线覆盖并未要求估计密度比，不能代替协变量加权证明。"
+      }
+    },
+    {
+      "id": "Q53",
+      "split": "reserve",
+      "question": "在线到达的分布未知且随时间变化。研究目标是长期平均误覆盖频率，不能预先获得目标密度比，哪项工作给出直接保证？",
+      "queries": [
+        "online adaptive prediction sets distribution shift",
+        "long run coverage frequency"
+      ],
+      "labels": {
+        "2107.07511": 1,
+        "1904.06019": 1,
+        "1905.03222": 1,
+        "1903.04684": 1,
+        "2106.00170": 3
+      },
+      "hard_negative": {
+        "1904.06019": "重要性加权依赖的密度比在这里不可得。"
+      }
+    },
+    {
+      "id": "Q54",
+      "split": "reserve",
+      "question": "不加分布假设，若目标是每个输入点的精确条件覆盖而非总体边际覆盖，有何不可能性结果和放宽路径？",
+      "queries": [
+        "limits distribution free conditional predictive inference",
+        "exact conditional coverage relaxation"
+      ],
+      "labels": {
+        "2107.07511": 1,
+        "1905.03222": 1,
+        "2106.00170": 1,
+        "1904.06019": 1,
+        "1903.04684": 3
+      },
+      "hard_negative": {
+        "1905.03222": "区间随输入变化不自动等于每个输入点的条件覆盖保证。"
+      }
+    }
+  ]
+}

@@ -1,0 +1,154 @@
+{
+  "1412.6980": [
+    "2014-12-22T13:54:29Z",
+    "Adam: A Method for Stochastic Optimization"
+  ],
+  "1506.02142": [
+    "2015-06-06T12:30:43Z",
+    "Dropout as a Bayesian Approximation: Representing Model Uncertainty in Deep Learning"
+  ],
+  "1612.01474": [
+    "2016-12-05T18:54:43Z",
+    "Simple and Scalable Predictive Uncertainty Estimation using Deep Ensembles"
+  ],
+  "1703.04977": [
+    "2017-03-15T07:27:12Z",
+    "What Uncertainties Do We Need in Bayesian Deep Learning for Computer Vision?"
+  ],
+  "1706.04599": [
+    "2017-06-14T17:33:50Z",
+    "On Calibration of Modern Neural Networks"
+  ],
+  "1708.02002": [
+    "2017-08-07T06:32:42Z",
+    "Focal Loss for Dense Object Detection"
+  ],
+  "1711.05101": [
+    "2017-11-14T14:24:06Z",
+    "Decoupled Weight Decay Regularization"
+  ],
+  "1802.05957": [
+    "2018-02-16T14:41:39Z",
+    "Spectral Normalization for Generative Adversarial Networks"
+  ],
+  "1806.03335": [
+    "2018-06-08T19:47:54Z",
+    "Randomized Prior Functions for Deep Reinforcement Learning"
+  ],
+  "1806.07366": [
+    "2018-06-19T17:50:12Z",
+    "Neural Ordinary Differential Equations"
+  ],
+  "1903.04684": [
+    "2019-03-12T01:23:37Z",
+    "The limits of distribution-free conditional predictive inference"
+  ],
+  "1904.06019": [
+    "2019-04-12T03:06:00Z",
+    "Conformal Prediction Under Covariate Shift"
+  ],
+  "1904.09237": [
+    "2019-04-19T16:21:38Z",
+    "On the Convergence of Adam and Beyond"
+  ],
+  "1905.03222": [
+    "2019-05-08T17:21:11Z",
+    "Conformalized Quantile Regression"
+  ],
+  "1906.00910": [
+    "2019-06-03T16:24:57Z",
+    "Learning Representations by Maximizing Mutual Information Across Views"
+  ],
+  "1906.02530": [
+    "2019-06-06T11:42:53Z",
+    "Can You Trust Your Model's Uncertainty? Evaluating Predictive Uncertainty Under Dataset Shift"
+  ],
+  "1906.02629": [
+    "2019-06-06T15:03:11Z",
+    "When Does Label Smoothing Help?"
+  ],
+  "1906.02691": [
+    "2019-06-06T16:35:38Z",
+    "An Introduction to Variational Autoencoders"
+  ],
+  "1907.02893": [
+    "2019-07-05T15:26:26Z",
+    "Invariant Risk Minimization"
+  ],
+  "1910.05446": [
+    "2019-10-11T23:51:09Z",
+    "On Empirical Comparisons of Optimizers for Deep Learning"
+  ],
+  "1911.05722": [
+    "2019-11-13T18:53:26Z",
+    "Momentum Contrast for Unsupervised Visual Representation Learning"
+  ],
+  "2002.05709": [
+    "2020-02-13T18:50:45Z",
+    "A Simple Framework for Contrastive Learning of Visual Representations"
+  ],
+  "2006.07733": [
+    "2020-06-13T22:35:21Z",
+    "Bootstrap your own latent: A new approach to self-supervised Learning"
+  ],
+  "2006.09882": [
+    "2020-06-17T14:00:42Z",
+    "Unsupervised Learning of Visual Features by Contrasting Cluster Assignments"
+  ],
+  "2007.01434": [
+    "2020-07-02T23:08:07Z",
+    "In Search of Lost Domain Generalization"
+  ],
+  "2007.08199": [
+    "2020-07-16T09:23:13Z",
+    "Learning from Noisy Labels with Deep Neural Networks: A Survey"
+  ],
+  "2010.02502": [
+    "2020-10-06T06:15:51Z",
+    "Denoising Diffusion Implicit Models"
+  ],
+  "2011.10566": [
+    "2020-11-20T18:59:33Z",
+    "Exploring Simple Siamese Representation Learning"
+  ],
+  "2012.07421": [
+    "2020-12-14T11:14:56Z",
+    "WILDS: A Benchmark of in-the-Wild Distribution Shifts"
+  ],
+  "2102.09672": [
+    "2021-02-18T23:44:17Z",
+    "Improved Denoising Diffusion Probabilistic Models"
+  ],
+  "2102.12092": [
+    "2021-02-24T06:42:31Z",
+    "Zero-Shot Text-to-Image Generation"
+  ],
+  "2104.14294": [
+    "2021-04-29T12:28:51Z",
+    "Emerging Properties in Self-Supervised Vision Transformers"
+  ],
+  "2106.00170": [
+    "2021-06-01T01:37:32Z",
+    "Adaptive Conformal Inference Under Distribution Shift"
+  ],
+  "2107.07511": [
+    "2021-07-15T17:59:50Z",
+    "A Gentle Introduction to Conformal Prediction and Distribution-Free Uncertainty Quantification"
+  ],
+  "2111.06377": [
+    "2021-11-11T18:46:40Z",
+    "Masked Autoencoders Are Scalable Vision Learners"
+  ],
+  "2206.00364": [
+    "2022-06-01T10:03:24Z",
+    "Elucidating the Design Space of Diffusion-Based Generative Models"
+  ],
+  "2210.03142": [
+    "2022-10-06T18:03:56Z",
+    "On Distillation of Guided Diffusion Models"
+  ],
+  "2303.01469": [
+    "2023-03-02T18:30:16Z",
+    "Consistency Models"
+  ]
+}

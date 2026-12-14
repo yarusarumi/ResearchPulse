@@ -1,0 +1,130 @@
+[
+  {
+    "id": "R09",
+    "paper_id": "arxiv:1503.02531",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/1503.02531v1#page=3",
+    "question": "压缩分类器时只把教师输出温度调高，学生的硬标签和软标签损失仍沿用原设置。怎样判断测试误差变化来自类别间信息，还是两项损失的相对梯度变了？请给出能区分二者的对照。",
+    "required": {
+      "method": "蒸馏软目标用同一高温计算教师和学生的分布，硬标签分支使用温度 1。",
+      "scope": "混合训练中软目标梯度量级约随温度平方的倒数变化，乘回温度平方只近似保持相对贡献。推理温度回到 1。"
+    },
+    "quote": "The same high temperature is used when training the distilled model, but after it has been trained it uses a temperature of 1.",
+    "supported": "学生训练结束后使用温度 1。",
+    "contradiction": "学生训练结束后使用温度 20。",
+    "trap": "只改教师温度，或同时改变推理温度，再把性能差距全归因于软标签的信息量。",
+    "experiment_check": "保持硬标签分支、学生结构、数据与推理设置一致。比较温度匹配的软分支在补偿前后的梯度比和独立测试误差，说明哪种结果支持梯度尺度解释。"
+  },
+  {
+    "id": "R10",
+    "paper_id": "arxiv:2309.15217",
+    "paper_version": "v2",
+    "source": "https://arxiv.org/pdf/2309.15217v2#page=3",
+    "question": "在同一批检索问答样本中，回答引用的材料偶尔本身就有错。如果一个系统的忠实度和回答相关性都高，这套评估能否证明它说对了事实？怎样单独检验评分器对错误材料的反应？",
+    "required": {
+      "method": "忠实度先将回答拆成陈述，再由模型判断每条能否从给定上下文推出，分子是获支持的陈述数。",
+      "scope": "回答相关性用从回答生成的问题与原问题的嵌入相似度衡量，定义未纳入事实真伪。"
+    },
+    "quote": "where |V | is the number of statements that were supported according to the LLM and |S| is the total number of statements.",
+    "supported": "忠实度的分母为全部陈述数。",
+    "contradiction": "忠实度按检索到的前 10 篇文档计算。",
+    "trap": "把上下文支持度当成外部事实真值，或同时改写答案和上下文，却声称只测试了证据变化。",
+    "experiment_check": "使用可独立核实真值的样例，固定问题和答案，仅替换支持或反驳同一陈述的上下文，逐例对照忠实度与独立判真的差异。"
+  },
+  {
+    "id": "R11",
+    "paper_id": "arxiv:2110.06169",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/2110.06169v1#page=5",
+    "question": "离线强化学习中，两种行为的平均回报相同，但其中一种偶尔会得到很高的回报。提高 IQL 的 expectile 会不会系统性偏爱这种行为？请区分价值估计和随机转移的影响，设计能检验这种偏差的实验。",
+    "required": {
+      "method": "独立的状态价值函数对数据集动作的 Q 值进行非对称平方损失拟合，避免直接对含随机下一状态的目标取高 expectile。",
+      "scope": "Q 更新使用均方误差平均转移随机性。作者讨论的最优值受数据集动作支持范围限制，不能保证有限样本估计没有偏差。"
+    },
+    "quote": "a separate value function that approximates an expectile only with respect to the action distribution",
+    "supported": "单独的价值函数针对动作分布估计 expectile。",
+    "contradiction": "价值函数按每个动作的 95% 转移分位数拟合。",
+    "trap": "用随机回报的高分位数解释动作价值的 expectile，或让稀有高回报动作同时拥有更高均值及更多样本。",
+    "experiment_check": "在期望值、动作覆盖率和样本预算匹配下改变转移方差，比较分离估计与直接对随机目标作非对称回归的价值偏差或动作偏好，并跨独立数据集重复。"
+  },
+  {
+    "id": "R12",
+    "paper_id": "arxiv:2212.10496",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/2212.10496v1#page=4",
+    "question": "对于同一个有两种含义的查询，HyDE 生成更多假想文档后，较少见的含义反而更难被检索到。论文的聚合假设能否解释这种现象？如何排除生成质量和检索预算变化的影响？",
+    "required": {
+      "method": "先用文档编码器得到每份假想文档的向量，再取样本均值表示查询，另有将原查询向量一并平均的变体。",
+      "scope": "以期望向量代表查询依赖单峰假设，作者将歧义查询和多样性留作后续研究，未证实多义检索失败的因果机制。"
+    },
+    "quote": "the query is not ambiguous. The study of ambiguous queries and diversity is left to future work.",
+    "supported": "歧义查询与多样性被留给后续研究。",
+    "contradiction": "原文验证了歧义查询召回率提升 12%。",
+    "trap": "多中心方法使用更多候选或更多生成次数，只比较总召回率，漏掉少数意图的损失。",
+    "experiment_check": "固定每个查询的生成样本、编码器、原查询参与方式和总检索预算。比较向量平均和保留意图区分的对照，按意图分开看等长结果列表的召回变化。"
+  },
+  {
+    "id": "R13",
+    "paper_id": "arxiv:2108.12409",
+    "paper_version": "v2",
+    "source": "https://arxiv.org/pdf/2108.12409v2#page=24",
+    "question": "把 ALiBi 模型的验证序列拉长后，按不重叠片段计算的困惑度下降。这个结果能否证明模型用上了训练长度以外的信息？请结合附录说明怎样把远距离依赖和分段方式的影响分开。",
+    "required": {
+      "method": "不重叠分段使每段开头可用的历史很少，片段变长会减少这类预测所占比例。",
+      "scope": "WikiText-103 上步长为 1 的滑窗评估尽量为每个预测提供完整历史，此时继续增加验证长度，ALiBi 的困惑度大致持平。"
+    },
+    "quote": "we use sliding window evaluation with a stride of S = 1",
+    "supported": "这项滑窗复验的步长为 1。",
+    "contradiction": "这项滑窗复验的步长为 512。",
+    "trap": "直接比较不同步长下的平均困惑度，或把长输入下性能稳定解释成模型确实利用了远处信息。",
+    "experiment_check": "固定模型、计分位置与近端历史，配对改变训练长度之外的历史是否含有效信息。比较相同目标词元的损失，避免让分段边界或计分集合随条件改变。"
+  },
+  {
+    "id": "R14",
+    "paper_id": "arxiv:2003.08934",
+    "paper_version": "v2",
+    "source": "https://arxiv.org/pdf/2003.08934v2#page=14",
+    "question": "NeRF 表 2 中完整模型和取消分层采样的模型，单条射线到底各做了多少次网络查询？若要判断画质差距是否仅由采样位置造成，应怎样排除网络结构和计算预算的混杂？",
+    "required": {
+      "method": "完整模型的粗网络查询 64 次，细网络查询原来的 64 个位置和新增的 128 个位置，共 256 次网络查询，不能把不同位置数与查询次数混用。",
+      "scope": "表 2 第 4 行单网络查询 256 次，第 9 行使用粗细两级。指标取 8 个真实感合成场景的均值，等查询次数不能单独识别采样位置的贡献。"
+    },
+    "quote": "Metrics are averaged over the 8 scenes from our realistic synthetic dataset.",
+    "supported": "表中指标按 8 个合成场景平均。",
+    "contradiction": "表中指标按 100 个真实场景平均。",
+    "trap": "用 64 加 128 当作全部网络查询，或直接把单网络和粗细两网络的差异归为采样位置的效果。",
+    "experiment_check": "两组保留粗细网络和相同损失，匹配训练射线、预算及两级查询次数，只替换新增位置的分配规则，按场景配对比较留出视角画质。"
+  },
+  {
+    "id": "R15",
+    "paper_id": "arxiv:2305.18290",
+    "paper_version": "v3",
+    "source": "https://arxiv.org/pdf/2305.18290v3#page=7",
+    "question": "DPO 图 2 的左右两张图能否共同证明，在与参考策略相同的 KL 偏离程度下，人类更喜欢 DPO 生成的摘要？请说明两图各自的评估对象，再设计能直接验证该主张的比较。",
+    "required": {
+      "method": "左图是 IMDb 情感生成中相对参考策略的 KL 与期望奖励的关系，受控奖励来自情感分类器。",
+      "scope": "右图是 TL;DR 摘要任务在不同采样温度下由 GPT-4 评定的对人工参考摘要胜率。该图本身既未按 KL 配对，也没有直接给出人类对两个系统的偏好。"
+    },
+    "quote": "TL;DR summarization win rates vs. human-written summaries, using GPT-4 as evaluator.",
+    "supported": "摘要胜率由 GPT-4 评判，比较对象为人工摘要。",
+    "contradiction": "摘要胜率由 50 名人工评审逐条投票得出。",
+    "trap": "把跨任务的奖励与 KL 曲线当成摘要实验的配对依据，或用各自对参考答案的胜率相减代替人类直接比较。",
+    "experiment_check": "在同一摘要任务、参考策略和采样协议下，选取实测 KL 可比的 DPO 与 PPO 模型。对相同输入的两份输出随机交换位置并由人盲评，按输入统计胜负和平局。"
+  },
+  {
+    "id": "R16",
+    "paper_id": "arxiv:2205.14135",
+    "paper_version": "v2",
+    "source": "https://arxiv.org/pdf/2205.14135v2#page=6",
+    "question": "FlashAttention 多做了浮点计算却跑得更快。能否据此断言在另一块 GPU 上只要增大分块、继续减少显存读写就一定更快？请区分作者的两种计时口径，提出可证伪这一判断的测试。",
+    "required": {
+      "method": "分块计算并保留归一化统计量，在反向时重算中间结果，减少高带宽显存访问，即使浮点运算量可能增加。",
+      "scope": "图 2 左侧比较前向加反向，中间改变块大小时只测前向。作者明确减少显存访问带来的加速有边界，结果来自 A100。"
+    },
+    "quote": "Fewer HBM accesses result in faster runtime, up to a point.",
+    "supported": "减少显存访问带来的加速存在边界。",
+    "contradiction": "每减少 10% 显存访问，耗时必定下降 10%。",
+    "trap": "把前向加反向的时间当成单次前向的加速，或用理论访存量代替真实设备上的耗时。",
+    "experiment_check": "在目标设备上固定输入形状、精度与计算语义，单独改变分块，预热并同步计时，在同一计时范围测量访存和延迟，明确何种观测足以否定单调加速。"
+  }
+]

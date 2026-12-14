@@ -26,7 +26,7 @@
 | 飞书授权、目录分页、跨年日报、异常文件和图片缓存 | `test_feishu_user_auth.py`、`test_feishu_folders.py`、`test_feishu_image_progress.py` |
 | 项目背景生成、批次续跑、问题合并、图片与正文证据 | `test_project_brief.py`、`test_project_understanding_resume.py`、`test_journal_evidence.py` |
 | 项目编辑、导入修订、方向停启和排程、删除保护及历史 | `test_workspace_replay.py` |
-| Markdown、手工媒体、公众号正文、视频字幕及版本关联 | `test_import_replay.py` |
+| Markdown、手工媒体、公众号正文、视频字幕及版本关联 | `test_import_replay.py`、`test_media_sources.py` |
 | 方向生成、检索词缓存、日报日期、手动选段和图片转写 | `test_workflow_replay.py` |
 | 来源设置、检索补查、论文身份与全文版本 | `test_literature_preferences.py`、`test_discovery_adaptive.py`、`test_discovery_codex.py`、`test_openalex_pdf.py` |
 | 内置期刊与会议索引、arXiv、PubMed 精确补查 | `test_source_replay.py` |
@@ -43,6 +43,7 @@
 | 深读选段、阅读缓存、图表定位与实验建议 | `test_deep_reading_replay.py`、`test_visual_proposal_replay.py` |
 | 跨论文综合的版本和数字边界、评测标签 | `test_quality_evaluation.py` |
 | 任务取消、重新提交、补读中断与历史时间窗 | `test_job_lifecycle.py` |
+| 推荐任务续跑、并发写入、原文版本与断传 | `test_worker_replay.py`、`test_recommendation_reader.py` |
 | 推荐快照、补读、综合、引文显示与反馈版本 | `test_recommendation_events.py` |
 | 每日调度、邮件格式、失败补发和并发去重 | `test_project_daily_automation.py` |
 | 邮件投递确认、验证链接和网页账号流程 | `test_email_replay.py` |
@@ -54,7 +55,8 @@
 | 账号管理、报告与资料归属、工作区历史异常 | `test_portal_replay.py` |
 | 远程排序的版本匹配、中断恢复和结果接收 | `test_remote_ranking.py` |
 | 远程阅读的版本、断传、原子写入与超时 | `test_remote_reader.py`、`remote_samples.py` |
-| 推荐题库、深读引文校准、评审表与评分 | `test_benchmark_replay.py` |
+| 远程评审连接、转发中断与关闭 | `test_review_tunnel.py` |
+| 推荐留出题与保留题、深读引文校准、逐篇实验检查及评分 | `test_benchmark_replay.py` |
 | 飞书首次配置与本机回调 | `test_feishu_onboarding.py` 和 `feishu_onboarding.cjs` |
 | 便携更新、备份、出错回滚和用户数据保留 | `test_desktop_update.py` |
 

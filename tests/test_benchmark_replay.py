@@ -113,3 +113,86 @@ def test_missing_readings_and_absent_suggestions_are_not_perfect_scores():
     analysis = {**analysis_for(case), "claims": [], "research_suggestions": []}
     report = assess(case, analysis, prepare(case, analysis))
     assert report["accuracy"] is None and report["evidence"] == 0 and report["feasibility"] is None
+
+
+def test_independent_questions_use_new_papers_and_leave_reserve_untouched():
+    from benchmarks.recommendation.run import request_for, selected_cases
+
+    old, new = suite("v2"), suite("v3")
+    assert new["papers"].keys().isdisjoint(old["papers"])
+    active = selected_cases(new)
+    reserved = [c for c in new["cases"] if c["split"] == "reserve"]
+    assert len(active) == 16 and len(reserved) == 4
+    assert len({q["id"] for q in old["cases"] + new["cases"]}) == 54
+    assert set().union(*(c["labels"] for c in active)).isdisjoint(
+        set().union(*(c["labels"] for c in reserved)))
+    assert selected_cases(new, ["Q51"]) == reserved[:1]
+    assert set().union(*(c["labels"] for c in new["cases"])) == new["papers"].keys()
+    for case in new["cases"]:
+        assert set(case["labels"].values()) <= {0, 1, 2, 3}
+        assert case["hard_negative"] and all(case["labels"][pid] < 2 and why.strip()
+                                             for pid, why in case["hard_negative"].items())
+        prompt = request_for(case, new["as_of"]).model_dump_json()
+        assert all(note not in prompt for note in case["hard_negative"].values())
+    offline = evaluate_titles("v3")
+    assert offline["summary"]["all"]["answerable"] == 14
+    assert [r["id"] for r in offline["questions"]] == [c["id"] for c in active]
+    assert offline["summary"]["development"]["mean_ndcg_at_3"] is None
+    assert grade([], {})["ndcg_at_3"] is None
+
+
+def test_abstract_snapshot_uses_only_the_selected_public_version():
+    import httpx
+
+    from benchmarks.recommendation.fetch import read_landing
+
+    page = """<meta name="citation_arxiv_id" content="2601.90001">
+    <meta name="citation_title" content="Source &amp; Evidence">
+    <meta name="citation_abstract" content="A fixed abstract.">
+    <div class="submission-history">[v1] Thu, 1 Jan 2026 00:00:00 UTC
+    <strong>[v2]</strong> Fri, 2 Jan 2026 00:00:00 UTC</div>"""
+
+    def get(request):
+        return httpx.Response(200, text=page)
+
+    with httpx.Client(transport=httpx.MockTransport(get)) as client:
+        as_of = "2026-12-14T00:00:00Z"
+        row = read_landing(client, "2601.90001", "v2", as_of)
+        assert row["published"] < row["updated"] and row["abstract"] == "A fixed abstract."
+        assert row["title"] == "Source & Evidence"
+        with pytest.raises(ValueError, match="version"):
+            read_landing(client, "2601.90001", "v1", as_of)
+        page = page.replace("A fixed abstract.", "")
+        with pytest.raises(ValueError, match="Missing abstract"):
+            read_landing(client, "2601.90001", "v2", as_of)
+
+
+def test_new_reading_suite_separates_traps_missing_controls_and_missing_suggestions():
+    from benchmarks.reading.evaluate import suite as reading_suite
+
+    cases = reading_suite("v2")
+    assert {c["paper_id"] for c in CASES}.isdisjoint(c["paper_id"] for c in cases)
+    assert len({c["paper_id"] for c in cases}) == len(cases) == 8
+    for case in cases:
+        assert case["trap"].strip() and case["experiment_check"].strip()
+        assert case["paper_id"].split(":")[1] + case["paper_version"] in case["source"]
+    calibration = calibrate(cases)
+    assert calibration["supported_accepted"] == calibration["contradictions_rejected"] == len(cases)
+    inputs = {c["id"]: analysis_for(c) for c in cases}
+    inputs["R09"]["research_suggestions"] = []
+    reviews = evaluate(inputs, cases=cases)
+    for row in reviews.values():
+        row["facts"]["c1"] = {"correct": True, "points": ["method"]}
+        for rating in row["suggestions"]:
+            rating.update(insight=2, feasibility=2)
+    with pytest.raises(ValueError, match="trap"):
+        evaluate(inputs, reviews, cases=cases)
+    for key, row in reviews.items():
+        for rating in row["suggestions"]:
+            rating.update(avoids_trap=key != "R10", passes_check=key != "R11")
+    reviews["R12"]["facts"]["c1"]["correct"] = False
+    results = evaluate(inputs, reviews, cases=cases)
+    assert results["summary"]["experiments"] == {
+        "papers": 8, "with_suggestion": 7, "with_passing_experiment": 4, "suggestions": 7, "traps_avoided": 6}
+    with pytest.raises(ValueError, match="all frozen"):
+        evaluate(inputs, reviews, cases=cases + cases[:1])
