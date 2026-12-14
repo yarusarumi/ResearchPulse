@@ -97,10 +97,12 @@ def account_create_error(message):
 def active_projects(store):
     """Active profile pointer plus its project/version, without parsing profile bodies."""
     projects, deleted = [], deleted_scopes(store)
-    for pointer in store.select('active_profile', ('key',)):
+    for pointer in store.select('active_profile', ('key',), include_id=True):
         row = store.select('profile', ('project_id', 'version'), key=pointer['key'])
-        if not row:
-            raise ValueError(f"Missing profile: {pointer['key']}")
+        # A dangling import must not hide unrelated projects, or substitute another profile.
+        if (not row or row[0]['project_id'] != pointer['id']
+                or pointer['key'] != f"{pointer['id']}:{row[0]['version']}"):
+            continue
         if not scope_deleted(row[0], deleted):
             projects.append({**row[0], 'key': pointer['key']})
     return sorted(projects, key=lambda row: row['project_id'])
@@ -116,13 +118,13 @@ def profile_display(store, project, active_key, active_version, version=None):
     """
     active = version is None or version == active_version
     key = active_key if active else f'{project}:{version}'
-    fields = ('project_id', 'facts', 'unresolved') if active else ('project_id', 'facts', 'unresolved', 'approved_by')
+    fields = ('project_id', 'version', 'facts', 'unresolved', 'approved_by')
     row = store.select('profile', fields, key=key, decode=('facts', 'unresolved'))
     if not row:
         raise ValueError(f"Missing profile: {key}")
     body = row[0]
-    if body.get('project_id') != project:
-        raise ValueError('Profile project mismatch')
+    if (body['project_id'], body['version']) != (project, active_version if active else version):
+        raise ValueError('Profile project or version mismatch')
     approved_by = store.get('approval', active_key)['reviewer'] if active else body.get('approved_by')
     facts = _FACTS.validate_python(body.get('facts') or [])
     return {'version': active_version if active else version, 'active_version': active_version,
@@ -159,13 +161,15 @@ def paper_analysis(store, workflow_id, paper_id):
     if reading.get('status') != 'completed' or not reading.get('analysis_id'):
         return {'available': False, 'status': reading.get('status', 'not_requested')}
     analysis = store.get('analysis', reading['analysis_id'])
-    if (analysis['paper_id'], analysis['paper_version'], analysis['profile_version']) != (
-            paper.paper_id, paper.version, workflow['profile_version']):
+    if (analysis['run_id'], analysis['paper_id'], analysis['paper_version'], analysis['profile_version']) != (
+            reading['analysis_id'], paper.paper_id, paper.version, workflow['profile_version']):
         raise ValueError('Analysis belongs to another paper or profile version')
     # Reuse the same evidence/reference gates as the generated report.
     from .models import ProjectProfile
     from .reports import reading_report
     profile = ProjectProfile.model_validate(store.get('profile', f"{workflow['project_id']}:{workflow['profile_version']}"))
+    if profile.project_id != workflow['project_id']:
+        raise ValueError('Analysis project mismatch')
     reading_report(project=profile, report_date=workflow['date'], run_id=workflow_id,
                    entries=[{'paper': paper, 'analysis': analysis}])
     return {'available': True, 'analysis': analysis}
@@ -241,7 +245,8 @@ def portal_state(store, project=None, workflow_id=None, allowed=None, only_user=
     reports.sort(key=lambda r: (r['date'], r['kind'] or ''), reverse=True)
     inspection = None
     inspection_path = store.root / 'feishu-inputs' / 'inspection-latest.json'
-    if inspection_path.exists():
+    # The legacy inspection file describes the entire lab, without project ownership.
+    if allowed is None and inspection_path.exists():
         try:
             inspection = json.loads(inspection_path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
@@ -249,6 +254,8 @@ def portal_state(store, project=None, workflow_id=None, allowed=None, only_user=
     cards, sources = [], []
     if selected and selected.get('pool_id'):
         pool = store.get('pool', selected['pool_id'])
+        if pool['project_id'] != project:
+            raise ValueError('Workflow pool project mismatch')
         sources = [{k: s.get(k) for k in ('source', 'status', 'query', 'since', 'until', 'error', 'truncated')}
                    | {'count': len(s['papers'])} for s in pool['sources']]
         from .workflow import latest_papers
@@ -313,8 +320,8 @@ def csrf_tokens(root, current):
                     continue
                 known = item.get("token")
                 at = item.get("at")
-                if (isinstance(known, str) and isinstance(at, (int, float))
-                        and now_ts - at <= CSRF_TOKEN_TTL_SECONDS):
+                if (isinstance(known, str) and known and known.isascii() and isinstance(at, (int, float))
+                        and now_ts - CSRF_TOKEN_TTL_SECONDS <= at <= now_ts):
                     items.append({"token": known, "at": at})
         if not any(secrets.compare_digest(item["token"], current) for item in items):
             items.append({"token": current, "at": now_ts})
@@ -477,7 +484,7 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
 
         def token_ok(self):
             supplied = self.headers.get('X-Review-Token') or ''
-            return any(secrets.compare_digest(supplied, known) for known in accepted_tokens)
+            return supplied.isascii() and any(secrets.compare_digest(supplied, known) for known in accepted_tokens)
 
         def audit_action(self):
             return _ADMIN_ACTIONS.get(self.path, _SELF_PASSWORD_ACTION)
@@ -1299,6 +1306,8 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                     self.reject_post(400, str(exc), code=code)
                 elif isinstance(exc, QueryPlanningError):
                     self.reject_post(400, str(exc), code='query_planning_required')
+                elif self.path in ('/api/daily-scope-model', '/api/feishu-oauth/disconnect'):
+                    self.reject_post(400, str(exc) if type(exc) is ValueError else '设置未更新，请检查请求后重试。')
                 elif self.path == '/api/literature-preferences':
                     self.reject_post(400, str(exc) if isinstance(exc, ValueError) else '文献设置无效。')
                 elif isinstance(exc, ValueError) and self.path.startswith('/api/admin/'):
@@ -1471,3 +1480,4 @@ def serve(config, port):
         pass
     finally:
         server.server_close()
+        store.close()
