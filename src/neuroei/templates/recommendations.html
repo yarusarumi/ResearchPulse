@@ -217,6 +217,7 @@ button.primary:hover:not(:disabled){background:#115852}
 .delete-captcha-row img[hidden]{display:none}
 .reading-jump{display:inline-block;margin:6px 0 12px}
 .reading-evidence{scroll-margin-top:16px}
+.evidence-pdf{display:inline-block;padding:5px 0;line-height:1.6}
 @media(max-width:880px){.work-grid,.direction-runs{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:880px){.work-grid{grid-template-areas:"flow" "results" "background"}}
 @media(max-width:880px){.project-timeline-scroll{max-height:68vh;max-height:68svh}}
@@ -960,7 +961,11 @@ function evidencePDF(paper, evidence, pages) {
     if (!paper || !evidence || evidence.paper_id!==paper.paper_id || evidence.paper_version!==paper.paper_version) return '';
     if (pages.length!==1 || !Number.isInteger(pages[0]) || pages[0]<1) return '';
     const url = versionPDF(paper);
-    return url ? ` <a href="${escape(url)}#page=${pages[0]}" target="_blank" rel="noreferrer">打开原文第 ${pages[0]} 页</a>` : '';
+    return url ? ` <a class="evidence-pdf" href="${escape(url)}#page=${pages[0]}" target="_blank" rel="noreferrer">打开原文第 ${pages[0]} 页</a>` : '';
+}
+function evidencePages(paper, source, pages) {
+    return [...new Set(pages)].filter(page=>Number.isInteger(page) && page>0)
+        .map(page=>evidencePDF(paper,source,[page]) || ' · 第 '+page+' 页').join('');
 }
 function evidenceQuoteHTML(value) {
     const quote = String(value ?? '');
@@ -1038,8 +1043,17 @@ function evidenceGapsHTML(analysis,paper,input,claimLabels) {
 function hasReadingResults(analysis) {
     return Boolean(analysis?.claims?.length);
 }
+function claimQualifier(claim) {
+    if (claim?.kind === 'author_interpretation') return '作者解释';
+    if (claim?.kind === 'system_inference') return '系统推断，待验证';
+    return '';
+}
+function annotatedClaim(claim) {
+    const label = claimQualifier(claim);
+    return (label ? `<strong>${label}</strong> · ` : '') + escape(claim.text);
+}
 function readingStatusLabel(analysis) {
-    if (hasReadingResults(analysis)) return '深读结果可查看';
+    if (hasReadingResults(analysis)) return analysis.status==='partial' ? '有部分深读结果' : '深读结果可查看';
     return {completed:'暂无可引用结论',partial:'暂无可引用结论',failed:'本次深读失败',unavailable:'全文暂不可用'}[analysis.status]
         || statuses[analysis.status] || '深读状态未知';
 }
@@ -1050,7 +1064,7 @@ function readingSummary(analysis) {
     const parts = [fulltext, hasReadingResults(analysis) ? `有 ${analysis.claims.length} 条结论可查原文` : readingStatusLabel(analysis)];
     return parts.filter(Boolean).join(' · ');
 }
-function readingHTML(a,paper,input,questions=[]){const promoted=new Set(questions.flatMap(q=>q.suggestions));const remaining=a.research_suggestions.filter(s=>!promoted.has(s));const evidence=new Map(a.evidence.map(e=>[e.evidence_id,e])),claimText=new Map(a.claims.map(c=>[c.claim_id,c.text])),claimLabels=new Map(a.claims.map((c,i)=>[c.claim_id,'结论'+(i+1)]));const section=(values,empty)=>values.length?'<ul class="reading-points">'+values.map(v=>'<li'+(claimText.has(v)?' data-reading-claim="'+escape(v)+'"':'')+'>'+escape(claimText.get(v)||v)+'</li>').join('')+'</ul>':'<p class="muted">'+empty+'</p>',referenceText=text=>String(text??'').replace(/\bc\d+\b/g,id=>claimLabels.get(id)||id);return `<div class="reading-layout"><div class="reading-main"><p class="reading-scope">${escape(readingSummary(a))}</p>${a.warnings.some(w=>w.startsWith('model_reading_not_run;'))?'<p class="reading-scope">已完成解析与检索，尚未进行阅读分析。</p>':''}${a.reading_scope.agent_review?'<p class="reading-scope">此分析经辅助修订，尚待人工核验。</p>':''}${a.reading_scope.parser?.scan_fallback?'<p class="reading-scope">扫描版全文使用 OCR 转写。实验结果须核对原图。</p>':''}${readingQualityHTML(a)}${a.claims.length ? '<button class="reading-jump" data-reading-jump="evidence">跳到结论与原文依据</button>' : ''}<h4>方法</h4>${section(a.methods,'暂无通过校验的方法解读。')}<h4>主要发现</h4>${section(a.findings,'暂无通过校验的实验结果。')}<h4>适用限制</h4>${section(a.limitations,'暂无通过校验的适用限制。')}${evidenceGapsHTML(a,paper,input,claimLabels)}${remaining.length || !promoted.size ? `<h4>研究建议 <span class="inference-label">推断 · 待验证</span></h4>${remaining.map(r=>`<p>${escape(r.text)}</p><p class="reading-scope">${escape(referenceText(r.why))}</p>`).join('')||'<p class="muted">暂无建议。</p>'}` : ''}</div><div class="reading-evidence"><h4 tabindex="-1">结论与原文依据</h4>${a.claims.length ? '<button class="reading-jump" data-reading-jump="back">返回阅读概览</button>' : ''}${a.claims.length?a.claims.map((c,i)=>`<section data-claim-id="${escape(c.claim_id)}"><h4>结论${i+1}</h4><p>${escape(c.text)}</p><details><summary>实验条件</summary><p>${escape(Object.entries(c.conditions||{}).map(([k,v])=>readingConditionLabels[k]+'：'+(v??'尚未核实')).join('；'))}</p></details>${(c.supports||[]).map(ref=>{const e=evidence.get(ref.evidence_id),pages=[...new Set((e?.provenance||[]).map(p=>p.page_no??p.page??'未知'))];return `<blockquote data-evidence-id="${escape(ref.evidence_id)}">${evidenceQuoteHTML(ref.quote)}<footer>${escape(e?.label==='ocr_text'?'OCR 转写 · 请核对原图':e?.section||'章节未知')} · 页码 ${escape(pages.join('、')||'无页码')} · 论文 ${escape(paperVersionLabel(e?.paper_version))}${evidencePDF(paper,e,pages)}<details><summary>查看原文定位</summary><p>文档：${escape(e?.document_id)}<br>段落：${escape(e?.block_id||'定位缺失')}<br>证据：${escape(ref.evidence_id)}</p></details></footer></blockquote>`}).join('')}</section>`).join(''):'<p class="muted">尚无通过引文校验的结论。</p>'}</div></div>`;}
+function readingHTML(a,paper,input,questions=[]){const promoted=new Set(questions.flatMap(q=>q.suggestions));const remaining=a.research_suggestions.filter(s=>!promoted.has(s));const evidence=new Map(a.evidence.map(e=>[e.evidence_id,e])),claimText=new Map(a.claims.map(c=>[c.claim_id,annotatedClaim(c)])),claimLabels=new Map(a.claims.map((c,i)=>[c.claim_id,'结论'+(i+1)]));const section=(values,empty)=>values.length?'<ul class="reading-points">'+values.map(v=>'<li'+(claimText.has(v)?' data-reading-claim="'+escape(v)+'"':'')+'>'+(claimText.get(v)||escape(v))+'</li>').join('')+'</ul>':'<p class="muted">'+empty+'</p>',referenceText=text=>String(text??'').replace(/\bc\d+\b/g,id=>claimLabels.get(id)||id);return `<div class="reading-layout"><div class="reading-main"><p class="reading-scope">${escape(readingSummary(a))}</p>${a.warnings.some(w=>w.startsWith('model_reading_not_run;'))?'<p class="reading-scope">已完成解析与检索，尚未进行阅读分析。</p>':''}${a.reading_scope.agent_review?'<p class="reading-scope">此分析经辅助修订，尚待人工核验。</p>':''}${a.reading_scope.parser?.scan_fallback?'<p class="reading-scope">扫描版全文使用 OCR 转写。实验结果须核对原图。</p>':''}${readingQualityHTML(a)}${a.claims.length ? '<button class="reading-jump" data-reading-jump="evidence">跳到结论与原文依据</button>' : ''}<h4>方法</h4>${section(a.methods,'暂无通过校验的方法解读。')}<h4>主要发现</h4>${section(a.findings,'暂无通过校验的实验结果。')}<h4>适用限制</h4>${section(a.limitations,'暂无通过校验的适用限制。')}${evidenceGapsHTML(a,paper,input,claimLabels)}${remaining.length || !promoted.size ? `<h4>研究建议 <span class="inference-label">推断 · 待验证</span></h4>${remaining.map(r=>`<p>${escape(r.text)}</p><p class="reading-scope">${escape(referenceText(r.why))}</p>`).join('')||'<p class="muted">暂无建议。</p>'}` : ''}</div><div class="reading-evidence"><h4 tabindex="-1">结论与原文依据</h4>${a.claims.length ? '<button class="reading-jump" data-reading-jump="back">返回阅读概览</button>' : ''}${a.claims.length?a.claims.map((c,i)=>`<section data-claim-id="${escape(c.claim_id)}"><h4>结论${i+1}</h4><p>${annotatedClaim(c)}</p><details><summary>实验条件</summary><p>${escape(Object.entries(c.conditions||{}).map(([k,v])=>readingConditionLabels[k]+'：'+(v??'尚未核实')).join('；'))}</p></details>${(c.supports||[]).map(ref=>{const e=evidence.get(ref.evidence_id),pages=(e?.provenance||[]).map(p=>p.page_no??p.page);return `<blockquote data-evidence-id="${escape(ref.evidence_id)}">${evidenceQuoteHTML(ref.quote)}<footer>${escape(e?.label==='ocr_text'?'OCR 转写 · 请核对原图':e?.section||'章节未知')} · 论文 ${escape(paperVersionLabel(e?.paper_version))}${evidencePages(paper,e,pages)}<details><summary>查看原文定位</summary><p>文档：${escape(e?.document_id)}<br>段落：${escape(e?.block_id||'定位缺失')}<br>证据：${escape(ref.evidence_id)}</p></details></footer></blockquote>`}).join('')}</section>`).join(''):'<p class="muted">尚无通过引文校验的结论。</p>'}</div></div>`;}
 function journalBlocksHTML(blocks) {
     return blocks.map(block => `<blockquote>${evidenceQuoteHTML(block.text)}
         <footer>${escape(block.section || '章节未知')} · ${escape(block.block_id)}</footer></blockquote>`).join('');
@@ -1102,7 +1116,7 @@ function readingQualityHTML(analysis) {
     const reviewUnavailable = analysis.warnings.includes('semantic_review_unavailable')
         ? '<p>引文已校验，结论与原文的一致性仍待复核。</p>' : '';
     const note = incomplete ? '<p class="reading-scope">本次分析提前结束，可查看已保留的内容。</p>' : '';
-    return note + (rejection || reviewUnavailable ? `<details><summary>查看核对记录</summary>${rejection}${reviewUnavailable}</details>` : '');
+    return note + reviewUnavailable + (rejection ? `<details><summary>查看核对记录</summary>${rejection}</details>` : '');
 }
 function recoveryHTML(event) {
     if (!event.discovery || !['partial','failed'].includes(event.status)) return '';
@@ -1260,36 +1274,40 @@ function recommendationEvidenceHTML(recommendation, paper) {
         const key = [quote.scope, quote.page_no, quote.text].join('|');
         if (!quote.text || seen.has(key)) continue;
         seen.add(key);
-        const page = Number.isInteger(quote.page_no) && quote.page_no > 0 ? quote.page_no : null;
         const label = ({title:'论文标题',abstract:'论文摘要',fulltext:'论文正文'})[quote.scope] || '初选材料';
-        const link = quote.scope === 'fulltext' && page ? evidencePDF(paper, {
-            paper_id: recommendation.paper_id, paper_version: quote.paper_version
-        }, [page]) : '';
-        evidence.push(`<blockquote>${evidenceQuoteHTML(quote.text)}<footer>${escape(label)}${page ? ' · 第 '+page+' 页' : ''}${link}</footer></blockquote>`);
+        const source = quote.scope === 'fulltext' ? {paper_id:recommendation.paper_id,paper_version:quote.paper_version} : null;
+        evidence.push(`<blockquote>${evidenceQuoteHTML(quote.text)}<footer>${escape(label)}${evidencePages(paper,source,[quote.page_no])}</footer></blockquote>`);
     }
     return evidence.length ? `<details><summary>推荐依据原文</summary>${evidence.join('')}</details>` : '';
 }
 function recommendationBasis(recommendation) {
     return ({title:'论文标题',abstract:'论文摘要',fulltext:'论文正文选段'})[recommendation.basis] || '本次检索材料';
 }
+function initialReason(recommendation) {
+    return recommendation.applicability_review?.applicability_reason || (recommendation.reason || '')
+        .replace(/^基于原摘要；/, '').replace(/(?:；未读全文。|未读全文，不推断方法有效性。)$/, '');
+}
+function initialSuggestion(recommendation, analysis) {
+    if (hasReadingResults(analysis) || analysis?.rejected_suggestions?.length) return '';
+    return recommendation.applicability_review?.transfer_suggestion;
+}
 function paperReasonHTML(recommendation, analysis) {
     const review = recommendation.applicability_review;
-    const reason = (recommendation.reason || '').replace(/^基于原摘要；/, '')
-        .replace(/(?:；未读全文。|未读全文，不推断方法有效性。)$/, '');
     const basis = recommendationBasis(recommendation);
     const excerpt = recommendation.basis === 'fulltext' && (recommendation.matched_evidence || [])
         .find(quote=>quote.scope === 'fulltext' && quote.text)?.text;
-    const explanation = review?.applicability_reason || reason;
+    const explanation = initialReason(recommendation);
     const sections = [['影响的决策', review?.decision]];
     if (excerpt) {
         const line = excerpt.replace(/\s+/g,' ').trim();
         sections.push(['正文线索', line.length>160 ? line.slice(0,160)+'…' : line]);
     }
-    sections.push(['证据范围 · '+basis, review?.condition_differences || '']);
-    const pending = !analysis?.claims?.length && review?.transfer_suggestion;
+    sections.push(['条件差异', review?.condition_differences]);
+    const pending = initialSuggestion(recommendation,analysis);
     return (explanation ? `<p class="paper-reason">${escape(explanation)}</p>` : '')+
-        sections.filter(([label,value])=>value || label.startsWith('证据范围')).map(([label,value])=>
-        `<p class="paper-reason"><strong>${escape(label)}</strong>${value ? ' · '+escape(value) : ''}</p>`).join('')+
+        sections.filter(([,value])=>value).map(([label,value])=>
+        `<p class="paper-reason"><strong>${escape(label)}</strong> · ${escape(value)}</p>`).join('')+
+        `<p class="reading-scope">初选依据 · ${escape(basis)}</p>`+
         (pending ? `<details><summary>待验证方向</summary><p class="paper-reason">${escape(pending)}</p></details>` : '');
 }
 function linkedPaperQuestions(recommendation, analysis, input) {
@@ -1309,26 +1327,26 @@ function paperClaimEvidenceHTML(claim, evidence, paper) {
     return (claim.supports || []).map(ref=>{
         const source = evidence.get(ref.evidence_id);
         if (!source || !ref.quote?.trim()) return '';
-        const pages = [...new Set((source.provenance || []).map(p=>p.page_no ?? p.page).filter(Number.isInteger))];
+        const pages = (source.provenance || []).map(p=>p.page_no ?? p.page);
         const section = source.label === 'ocr_text' ? 'OCR 转写 · 请核对原图' : (source.section || '论文正文');
-        return `<blockquote>${evidenceQuoteHTML(ref.quote)}<footer>${escape(section)}${pages.length ? ' · 第 '+escape(pages.join('、'))+' 页' : ''}${pages.map(page=>evidencePDF(paper,source,[page])).join('')}</footer></blockquote>`;
+        return `<blockquote>${evidenceQuoteHTML(ref.quote)}<footer>${escape(section)}${evidencePages(paper,source,pages)}</footer></blockquote>`;
     }).join('');
 }
 function paperQuestionContextHTML(questions, paper, analysis, journalSources) {
     if (!questions.length) return '';
     const claims = new Map((analysis?.claims || []).map(c=>[c.claim_id,c]));
     const evidence = new Map((analysis?.evidence || []).map(e=>[e.evidence_id,e]));
-    const original = claim => `<p>${escape(claim.text)}</p>${paperClaimEvidenceHTML(claim,evidence,paper)}`;
+    const original = claim => `<p>${annotatedClaim(claim)}</p>${paperClaimEvidenceHTML(claim,evidence,paper)}`;
     return `<section class="paper-question-context"><ul class="paper-question-list">${questions.map(q=>{
         const draft = q.method || q.next ? `<dl class="paper-question-followup">
             ${q.method ? `<div><dt>所需方法</dt><dd>${escape(q.method)}</dd></div>` : ''}
             ${q.next ? `<div><dt>下一步决策 · 日报分析</dt><dd>${escape(q.next)}</dd></div>` : ''}</dl>` : '';
         const diary = q.sourceRefs.map(id=>journalSources[id]).filter(ref=>ref?.quote);
-        const limits = (analysis?.limitations || []).filter(id=>q.claimIds.has(id) && claims.has(id)).map(id=>claims.get(id).text);
+        const limits = (analysis?.limitations || []).filter(id=>q.claimIds.has(id) && claims.has(id)).map(id=>claims.get(id));
         const advice = q.suggestions.map(s=>`<dl class="paper-question-followup">
             <div><dt>对这个问题有什么用</dt><dd>${escape(s.why)}</dd></div>
             <div><dt>下一轮怎么做 · 建议</dt><dd>${escape(s.text)}</dd></div>
-            ${limits.length ? `<div><dt>适用边界</dt><dd>${limits.map(limit=>`<p>${escape(limit)}</p>`).join('')}</dd></div>` : ''}
+            ${limits.length ? `<div><dt>适用边界</dt><dd>${limits.map(limit=>`<p>${annotatedClaim(limit)}</p>`).join('')}</dd></div>` : ''}
             </dl><details><summary>查看论文依据</summary>${s.claim_ids.map(id=>original(claims.get(id))).join('')}</details>`).join('');
         return `<li class="paper-question"><p>${escape(q.question)}</p>${advice}
             ${diary.length ? `<details><summary>查看日报依据</summary>${diary.map(ref=>`<blockquote>${journalQuoteHTML(ref)}
@@ -1346,27 +1364,34 @@ function questionDecisionHTML(question, row, eventId, isSnapshot, showTitle) {
         return claim ? paperClaimEvidenceHTML(claim,evidence,paper) : '';
     };
     const suggestion = question.suggestions.find(item=>item.claim_ids.every(original));
-    const limitationId = (analysis?.limitations || []).find(id=>question.claimIds.has(id) && original(id));
-    const quote = [...new Set([...(suggestion?.claim_ids || []), ...(limitationId ? [limitationId] : [])])]
-        .map(original).join('');
+    // Only promote statements linked to this question, never a different result from the same paper.
+    const linked = id => question.claimIds.has(id) && original(id);
+    const findingId = analysis?.findings?.find(linked);
+    const highlighted = claims.get(findingId || analysis?.methods?.find(linked));
+    const limitationId = analysis?.limitations?.find(linked);
+    const quote = [...new Set([highlighted?.claim_id, ...(suggestion?.claim_ids || []), limitationId])]
+        .filter(Boolean).map(original).join('');
     const quotes = (recommendation.matched_evidence || []).filter(item=>item.question_id === question.id
         || (!item.question_id && recommendation.question_ids?.length === 1));
     const recommendationEvidence = recommendationEvidenceHTML({...recommendation,matched_evidence:quotes},paper);
     const deepFit = suggestion?.why;
-    const tentative = recommendation.question_ids?.length === 1 && review?.transfer_suggestion;
+    const tentative = recommendation.question_ids?.length === 1 && initialSuggestion(recommendation,analysis);
     const limitation = limitationId ? claims.get(limitationId).text : '';
     const rows = [
-        [deepFit ? '与本问题的关系' : '初选理由', deepFit || review?.applicability_reason || recommendation.reason],
+        [claimQualifier(highlighted) || (findingId ? '论文发现' : '论文方法'), highlighted?.text],
+        [deepFit ? '与本问题的关系' : '初选理由', deepFit || (!highlighted && initialReason(recommendation))],
         [suggestion ? '可试的实验做法' : tentative ? '初选建议' : '实验做法',
             suggestion?.text || tentative || '尚无可核对的实验建议。'],
-        [limitation ? '适用限制' : review?.condition_differences ? '初选条件差异' : '适用限制',
-            limitation || review?.condition_differences]
+        [claimQualifier(claims.get(limitationId)) || '适用限制', limitation],
+        ['初选条件差异', review?.condition_differences !== limitation && review?.condition_differences]
     ];
     const scope = (quote ? '含深读原文依据' : '初选范围 · '+recommendationBasis(recommendation))
+        + (quote && analysis?.warnings?.includes('semantic_review_unavailable') ? ' · 结论与原文是否一致待复核' : '')
+        + (!quote && hasReadingResults(analysis) ? ' · 未定位到本题的深读依据' : '')
         + (suggestion || tentative ? ' · 实验做法待验证' : '');
     const action = !showTitle ? '' : isSnapshot
         ? `<button type="button" data-show-overview-paper="${index}">查看该篇论文</button>`
-        : `<a class="paper-link" href="${escape(readingURL(eventId,recommendation.paper_id))}" data-open-deepread="${escape(eventId)}" data-deepread-paper="${escape(recommendation.paper_id)}">打开论文深读</a>`;
+        : `<a class="paper-link" href="${escape(readingURL(eventId,recommendation.paper_id,question.id))}" data-open-deepread="${escape(eventId)}" data-deepread-paper="${escape(recommendation.paper_id)}">${hasReadingResults(analysis) ? '打开论文深读' : '查看论文详情'}</a>`;
     return `<li class="question-overview-paper" data-paper-id="${escape(recommendation.paper_id)}">
         ${showTitle ? `<h4>${escape(paper?.title || '论文标题暂无记录')}</h4>` : ''}
         <p class="reading-scope">${escape(scope)}</p>
@@ -1381,7 +1406,14 @@ function questionDecisionHTML(question, row, eventId, isSnapshot, showTitle) {
 }
 function questionOverviewHTML(recommendations, papers, analyses, input, eventId='', isSnapshot=false) {
     if (!input.research_questions?.length || !recommendations.length) return '';
-    const groups = new Map(input.research_questions.map(q=>[q.id,{question:splitResearchQuestion(q.description).question,rows:[]}]));
+    const questions = [...input.research_questions];
+    // The deep link selects a question for display only. The paper and feedback keep their original identity.
+    if (!eventId) {
+        const preferred = new URLSearchParams(location.hash.split('?')[1]).get('question');
+        const index = questions.findIndex(q=>q.id===preferred);
+        if (index>0) questions.unshift(...questions.splice(index,1));
+    }
+    const groups = new Map(questions.map(q=>[q.id,{question:splitResearchQuestion(q.description).question,rows:[]}]));
     const byId = new Map(papers.map(p=>[p.paper_id,p]));
     const readings = new Map(analyses.map(a=>[a.paper_id,a]));
     let unmapped = 0;
@@ -1441,7 +1473,7 @@ function paperCardHTML(recommendation, paper, analysis, input, versionUnresolved
     const questions = linkedPaperQuestions(recommendation,analysis,input);
     const readingStatus = analysis ? readingStatusLabel(analysis) :
         versionUnresolved ? '全文版本待核实' : '尚未分析';
-    const readingStatusClass = hasReadingResults(analysis) ? 'completed' : analysis?.status || 'pending';
+    const readingStatusClass = analysis?.status==='completed' && !hasReadingResults(analysis) ? 'pending' : analysis?.status || 'pending';
     return `<section class="paper-card" data-paper-id="${escape(recommendation.paper_id)}">
         <div class="paper-card-top"><h3>${escape(paper?.title || '论文标题暂无记录')}</h3><span class="evidence-badge status-${escape(readingStatusClass)}">${escape(readingStatus)}</span></div>
         ${channel || date || authors.length || doi ? `<dl class="paper-facts">
@@ -1450,7 +1482,7 @@ function paperCardHTML(recommendation, paper, analysis, input, versionUnresolved
             ${doi ? `<div><dt>DOI</dt><dd><a href="https://doi.org/${escape(encodeURI(doi).replaceAll('#','%23').replaceAll('?','%3F'))}" target="_blank" rel="noreferrer">${escape(doi)}</a></dd></div>` : ''}
             ${authors.length ? `<div class="paper-authors"><dt>作者</dt><dd>${authorText}${authorMore}</dd></div>` : ''}
         </dl>` : ''}
-        <div class="paper-context">${eventId?`<a class="deepread-link" href="${escape(readingURL(eventId,recommendation.paper_id))}" data-open-deepread="${escape(eventId)}" data-deepread-paper="${escape(recommendation.paper_id)}">进入论文深读</a>`:''}
+        <div class="paper-context">${eventId?`<a class="deepread-link" href="${escape(readingURL(eventId,recommendation.paper_id))}" data-open-deepread="${escape(eventId)}" data-deepread-paper="${escape(recommendation.paper_id)}">${hasReadingResults(analysis) ? '进入论文深读' : '查看论文详情'}</a>`:''}
             ${link==='#' ? '' : `<a class="paper-link" href="${escape(link)}" target="_blank" rel="noreferrer">查看论文页面 ↗</a>`}
             ${openCopyLink==='#' ? '' : `<a class="paper-link" href="${escape(openCopyLink)}" target="_blank" rel="noreferrer">打开 PDF（${escape(copyLabel)}）↗</a>`}</div>
         <div class="paper-decision">
@@ -1566,17 +1598,20 @@ function synthesisHTML(event) {
             (synthesis?.status === 'no_result' ? '本次没有通过原文核对的跨论文结论。' : '');
         return reason ? `<section class="paper-card"><h3>跨论文综合</h3><p>${escape(reason)}</p></section>` : '';
     }
+    const questions = new Map((event.input?.research_questions || []).map(q=>[q.id,splitResearchQuestion(q.description).question]));
     const categories = {transferable_method:'可借用的方法', comparison:'论文之间的差异',
-        open_question:'仍待核实', experiment_proposal:'建议补测'};
+        open_question:'仍待核实', experiment_proposal:'建议补测 · 待验证'};
     return `<section class="paper-card"><h3>这些论文能帮助决定什么</h3>
         ${synthesis.status==='partial' ? `<p class="reading-scope">有 ${insights.length} 条综合结果可查论文依据。</p>` : ''}${insights.map(item=>
-        `<h4>${escape(categories[item.category] || '待核对')}</h4><p>${escape(item.text)}</p>
-        <p class="muted">${escape(item.conditions_and_limits)}</p><details><summary>查看论文依据</summary>
+        `<h4>${escape(categories[item.category] || '待核对')}</h4>
+        ${questions.has(item.question_id) ? `<p class="reading-scope">${escape(questions.get(item.question_id))}</p>` : ''}
+        <p>${escape(item.text)}</p>
+        <p class="muted"><strong>适用条件</strong> · ${escape(item.conditions_and_limits)}</p><details><summary>查看论文依据</summary>
         ${item.references.map(ref=>{
             const paper = event.discovery?.candidates.find(row=>row.paper_id===ref.paper_id);
             return ref.evidence.map(source=>`<blockquote>${evidenceQuoteHTML(source.quote)}
                 <footer>${escape(paper?.title || ref.paper_id)} · ${escape(paperVersionLabel(ref.paper_version))}
-                ${source.pages?.length ? ' · 第 '+escape(source.pages.join('、'))+' 页' : ''}</footer></blockquote>`).join('');
+                ${evidencePages(paper,ref,source.pages||[])}</footer></blockquote>`).join('');
         }).join('')}</details>`).join('')}</section>`;
 }
 function scopeLabel(event) {
@@ -1689,7 +1724,11 @@ const readingDrafts=new Map();
 function routePage(){const name=location.hash.slice(1).split('?')[0];return Object.hasOwn(titles,name)?name:'today';}
 function readingSelection(){const params=new URLSearchParams(location.hash.split('?')[1]||'');return {event:params.get('event')||'',paper:params.get('paper')||''};}
 function readingKey(){const selected=readingSelection();return JSON.stringify([me.user?.user_id,selected.event,selected.paper]);}
-function readingURL(event,paper){return '#reading?'+new URLSearchParams({event,paper});}
+function readingURL(event,paper,question){
+    const params = new URLSearchParams({event,paper});
+    if (question) params.set('question',question);
+    return '#reading?'+params;
+}
 function readingDraftKey(){return 'neuroei-reading-draft:'+readingKey();}
 function getReadingDraft(key=readingDraftKey()){
     try{return JSON.parse(localStorage.getItem(key)||'null')||readingDrafts.get(key)||{};}catch{return readingDrafts.get(key)||{};}
@@ -1728,7 +1767,7 @@ function restoreSourceView(){
 }
 function openDeepReading(link){
     history.replaceState({...history.state,neuroeiView:captureSourceView(link)},'',location.href);
-    history.pushState({readingFrom:location.hash||'#today'},'',readingURL(link.dataset.openDeepread,link.dataset.deepreadPaper));
+    history.pushState({readingFrom:location.hash||'#today'},'',link.hash);
     readingNotice='';navigate();window.scrollTo(0,0);
 }
 async function fetchReadingData(renderAfter=true){
@@ -1842,7 +1881,7 @@ function readingClick(event){
     const section=event.target.closest('[data-reading-section]');
     if(section){const target=$(section.dataset.readingSection);if(target){target.tabIndex=-1;target.focus({preventScroll:true});target.scrollIntoView({block:'start'});}return true;}
     const claim=event.target.closest('[data-claim-jump]');
-    if(claim){const target=[...document.querySelectorAll('.reading-evidence [data-claim-id]')].find(el=>el.dataset.claimId===claim.dataset.claimJump);if(target){target.tabIndex=-1;target.focus({preventScroll:true});target.scrollIntoView({block:'start'});}return true;}
+    if(claim){const target=[...claim.closest('.reading-layout').querySelectorAll('.reading-evidence [data-claim-id]')].find(el=>el.dataset.claimId===claim.dataset.claimJump);if(target){target.tabIndex=-1;target.focus({preventScroll:true});target.scrollIntoView({block:'start'});}return true;}
     return false;
 }
 

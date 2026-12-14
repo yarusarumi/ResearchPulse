@@ -189,7 +189,7 @@ async function checkQuestionOverview(page) {
         fulltext_links:['https://arxiv.org/pdf/2611.01234v1']};
     const abstractOnly = {paper_id:'arxiv:2611.01235', paper_version:'v1', title:'Scoring delayed commands', authors:[],
         abstract:'A counterfactual selection <test> with a delayed instruction.'};
-    const recommendation = {paper_id:paper.paper_id, question_ids:['state'], basis:'fulltext', reason:'按配对场景测试',
+    const recommendation = {paper_id:paper.paper_id, question_ids:['state','camera'], basis:'fulltext', reason:'按配对场景测试',
         applicability_review:{applicability:'direct'}},
         scoreRecommendation = {paper_id:abstractOnly.paper_id, question_ids:['scoring'], basis:'abstract',
             reason:'基于原摘要；可单独记录选格正确率；未读全文。',
@@ -198,19 +198,24 @@ async function checkQuestionOverview(page) {
             matched_evidence:[{scope:'abstract',text:'We score the first selection.'}]};
     const input = {research_questions:[
         {id:'state', description:'怎样排除当前画面泄露放置位置？'},
+        {id:'camera', description:'遮挡后能否推断相机姿态？'},
         {id:'scoring', description:'怎样分别评价选格与动作完成？'},
         {id:'unmatched', description:'多长的等待时间最合适？'}
     ]};
-    const analysis = {paper_id:paper.paper_id, status:'partial', methods:['c1'], findings:[], limitations:['c2'],
-        relevance_to_questions:{state:['c1','c2']}, reading_scope:{fulltext_acquisition:'available'}, warnings:[],
+    const analysis = {paper_id:paper.paper_id, status:'partial', methods:['c1'], findings:['c3'], limitations:['c2'],
+        relevance_to_questions:{state:['c1','c2'],camera:['c3']}, reading_scope:{fulltext_acquisition:'available'},
+        warnings:['semantic_review_unavailable'],
         rejected_claims:[{claim_id:'excluded'}],
         claims:[
-            {claim_id:'c1', text:'论文匹配了动作前的观测。', supports:[{evidence_id:'e1',quote:'We match the pre-action observation.'}]},
-            {claim_id:'c2', text:'实验只覆盖两种放置位置。', supports:[{evidence_id:'e2',quote:'Only two placements were evaluated.'}]}
+            {claim_id:'c1', kind:'paper_conclusion', text:'论文匹配了动作前的观测。', supports:[{evidence_id:'e1',quote:'We match the pre-action observation.'}]},
+            {claim_id:'c2', kind:'paper_conclusion', text:'实验只覆盖两种放置位置。', supports:[{evidence_id:'e2',quote:'Only two placements were evaluated.'}]},
+            {claim_id:'c3', kind:'author_interpretation', text:'作者推测背景仍可提示相机姿态。', supports:[
+                {evidence_id:'e3',quote:'We suspect the background still reveals the camera pose.'}]}
         ],
         evidence:[
             {evidence_id:'e1', paper_id:paper.paper_id, paper_version:'v1', provenance:[{page_no:3}]},
-            {evidence_id:'e2', paper_id:paper.paper_id, paper_version:'v1', provenance:[{page_no:4}]}
+            {evidence_id:'e2', paper_id:paper.paper_id, paper_version:'v1', provenance:[{page_no:4}]},
+            {evidence_id:'e3', paper_id:paper.paper_id, paper_version:'v1', provenance:[{page_no:5},{page_no:6}]}
         ],
         research_suggestions:[{claim_ids:['c1'],text:'匹配关门后的画面，再交换方块放置位置。',why:'可控制当前画面的可见线索。'}]
     };
@@ -219,11 +224,11 @@ async function checkQuestionOverview(page) {
     const event = {event_id:'overview-event', project_id:project.project_id, mode:'progress', date:today,
         created_at:stamp.toISOString(), status:'partial', input, errors:[],
         discovery:{recommendations:[recommendation,scoreRecommendation], candidates:[paper,abstractOnly]},
-        synthesis:{status:'partial',insights:[{category:'experiment_proposal',text:'先做配对观察对照。',
+        synthesis:{status:'partial',insights:[{question_id:'state',category:'experiment_proposal',text:'先做配对观察对照。',
             conditions_and_limits:'仅适用于当前观察范围。',references:[{paper_id:paper.paper_id,paper_version:'v1',
                 evidence:[{quote:'We match the pre-action observation.',pages:[3]}]}]}]},
         analyses:[analysis,{...analysis,paper_id:abstractOnly.paper_id,status:'unavailable',claims:[],evidence:[],
-            methods:[],limitations:[],research_suggestions:[],rejected_claims:[],reading_scope:{fulltext_acquisition:'unsupported'}}]};
+            methods:[],findings:[],limitations:[],warnings:[],research_suggestions:[],rejected_claims:[],reading_scope:{fulltext_acquisition:'unsupported'}}]};
     await page.route(workspacePath, route => route.fulfill({json:{projects:[project], feishu_folders_enabled:true}}));
     const saved = [event];
     await page.route(eventsPath, route => route.fulfill({json:{events:saved}}));
@@ -249,6 +254,7 @@ async function checkQuestionOverview(page) {
         await abstractCard.getByText('补充对照 · 条件有差异',{exact:true}).waitFor();
         await abstractCard.getByText(/原文只验证了首次选格/).first().waitFor();
         await captureLayouts(page, 'complementary-evidence', abstractCard);
+        assert.equal(await abstractCard.getByRole('link',{name:'查看论文详情'}).count(),1);
         await abstractCard.getByText('论文原摘要',{exact:true}).click();
         await abstractCard.getByText(abstractOnly.abstract,{exact:true}).waitFor();
         assert.equal(await abstractCard.getByRole('link',{name:/打开 PDF/}).count(),0);
@@ -277,22 +283,50 @@ async function checkQuestionOverview(page) {
         await state.getByText('匹配关门后的画面，再交换方块放置位置。',{exact:true}).waitFor();
         await state.getByText('实验只覆盖两种放置位置。',{exact:true}).waitFor();
         assert.equal(await state.getByText(abstractOnly.title,{exact:true}).count(),0);
+        await state.getByText('论文匹配了动作前的观测。',{exact:true}).waitFor();
+        assert.equal(await state.getByText(/相机姿态/).count(),0);
+        const camera = overview.locator('[data-decision-question="camera"]');
+        await camera.locator('summary').first().click();
+        await camera.getByText('作者解释',{exact:true}).waitFor();
+        await camera.getByText('作者推测背景仍可提示相机姿态。',{exact:true}).waitFor();
+        assert.equal(await camera.getByText(/交换方块放置位置/).count(),0);
+        await camera.getByText('查看深读原文依据',{exact:true}).click();
+        assert.equal(await camera.getByRole('link',{name:'打开原文第 5 页'}).getAttribute('href'),paper.fulltext_links[0]+'#page=5');
+        assert.equal(await camera.getByRole('link',{name:'打开原文第 6 页'}).getAttribute('href'),paper.fulltext_links[0]+'#page=6');
         await state.getByText('查看深读原文依据',{exact:true}).click();
         const original = state.getByRole('link',{name:'打开原文第 3 页'});
         assert.equal(await original.getAttribute('href'),'https://arxiv.org/pdf/2611.01234v1#page=3');
         await scoring.getByText(/怎样分别评价选格与动作完成/).click();
         await scoring.getByText('初选范围 · 论文摘要',{exact:true}).waitFor();
         await scoring.getByText('尚无可核对的实验建议。',{exact:true}).waitFor();
+        assert.equal(await scoring.getByRole('link',{name:'查看论文详情'}).count(),1);
         assert.equal(await scoring.getByText('查看深读原文依据',{exact:true}).count(),0);
         assert.equal(await dialog.evaluate(el=>el.scrollWidth <= el.clientWidth),true);
-        await state.getByRole('link',{name:'打开论文深读'}).click();
+        const synthesis = dialog.locator('.paper-card').filter({hasText:'这些论文能帮助决定什么'});
+        await synthesis.getByText('怎样排除当前画面泄露放置位置？',{exact:true}).waitFor();
+        await synthesis.getByText('查看论文依据',{exact:true}).click();
+        assert.equal(await synthesis.getByRole('link',{name:'打开原文第 3 页'}).getAttribute('href'),paper.fulltext_links[0]+'#page=3');
+        await captureLayouts(page,'research-decision',synthesis);
+        await camera.getByRole('link',{name:'打开论文深读'}).click();
         await page.getByRole('heading',{name:'与本项目有关的结论与建议'}).waitFor();
+        const firstQuestion = page.locator('.reading-identity [data-decision-question]').first();
+        assert.equal(await firstQuestion.getAttribute('data-decision-question'),'camera');
+        await firstQuestion.getByText('作者推测背景仍可提示相机姿态。',{exact:true}).waitFor();
+        await page.getByRole('button',{name:'← 返回来源页面'}).click();
+        await state.getByRole('link',{name:'打开论文深读'}).click();
+        await firstQuestion.getByText('论文匹配了动作前的观测。',{exact:true}).waitFor();
         const reading = page.locator('.deep-reading-body');
         assert.equal(await page.locator('.reading-toolbar').getByRole('link',{name:/打开 PDF/}).getAttribute('href'),paper.fulltext_links[0]);
         await page.locator('.reading-identity').getByText('论文原摘要',{exact:true}).click();
         await page.locator('.reading-identity').getByText(paper.abstract,{exact:true}).waitFor();
-        const result = reading.getByText('已取得全文 · 有 2 条结论可查原文',{exact:true});
+        const result = reading.getByText('已取得全文 · 有 3 条结论可查原文',{exact:true});
         await result.waitFor();
+        await reading.getByText('引文已校验，结论与原文的一致性仍待复核。',{exact:true}).waitFor();
+        const interpretation = reading.locator('[data-reading-claim="c3"]');
+        await interpretation.getByText('作者解释',{exact:true}).waitFor();
+        await interpretation.getByRole('button',{name:'查看对应原文'}).click();
+        await reading.locator('[data-claim-id="c3"]:focus').waitFor();
+        assert.equal(await reading.getByRole('link',{name:'打开原文第 5 页'}).getAttribute('href'),paper.fulltext_links[0]+'#page=5');
         await reading.locator('[data-reading-jump="evidence"]').click();
         await reading.locator('.reading-evidence h4:focus').waitFor();
         await reading.locator('[data-reading-jump="back"]').click();
