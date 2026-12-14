@@ -38,14 +38,17 @@ def recent_source_blocks(blocks, *, days=10):
 
 def import_project(store: Store, client, project_id: str, snapshot: dict) -> ProjectProfile:
     blocks = [SourceBlock.model_validate(b) for b in snapshot["blocks"]]
+    if not blocks or len({b.block_id for b in blocks}) != len(blocks):
+        raise ValueError("Project import requires non-empty source blocks with distinct block IDs")
     # Keep extraction policy in the profile identity; source snapshots and prior profiles remain immutable.
     source_version = hashlib.sha256(json.dumps([b.model_dump() for b in blocks], sort_keys=True,
                                               ensure_ascii=False).encode()).hexdigest()[:16]
     version = source_version + "-p2v3"
     key = f"{project_id}:{version}"
-    existing = [p for p in store.list("profile") if p["project_id"] == project_id and p["version"] == version]
-    if existing:
-        return ProjectProfile.model_validate(existing[0])
+    if store.select("profile", ["version"], key=key):
+        existing = _stored_profile(store, project_id, key)
+        store.put("latest_profile", project_id, {"key": key})
+        return existing
     chunks, current, chars = [], [], 0
     for block in blocks:
         if current and chars + len(block.text) > 48000:
@@ -98,9 +101,16 @@ def import_project(store: Store, client, project_id: str, snapshot: dict) -> Pro
     return profile
 
 
+def _stored_profile(store, project, key):
+    profile = ProjectProfile.model_validate(store.get("profile", key))
+    if profile.project_id != project or key != f"{project}:{profile.version}":
+        raise ValueError("Stored profile project or version mismatch")
+    return profile
+
+
 def load_profile(store: Store, project: str, *, approved=True) -> ProjectProfile:
     pointer = store.get("active_profile" if approved else "latest_profile", project)
-    profile = ProjectProfile.model_validate(store.get("profile", pointer["key"]))
+    profile = _stored_profile(store, project, pointer["key"])
     if approved:
         approval = store.get("approval", pointer["key"])
         profile.approved_by, profile.approved_at = approval["reviewer"], approval["at"]
@@ -108,7 +118,7 @@ def load_profile(store: Store, project: str, *, approved=True) -> ProjectProfile
 
 
 def approve(store: Store, project: str, version: str, reviewer: str):
-    profile = ProjectProfile.model_validate(store.get("profile", f"{project}:{version}"))
+    profile = _stored_profile(store, project, f"{project}:{version}")
     if not reviewer.strip() or not any(f.kind == "question" for f in profile.facts):
         raise ValueError("A named reviewer and at least one sourced project question are required")
     # Approval is a separate immutable event; never mutate the extracted project facts.

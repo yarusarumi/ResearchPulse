@@ -43,7 +43,7 @@ def validate_settings(raw):
         raise ValueError('Controller settings are incomplete')
     if raw['controller_id'] != 'neuroei-server':
         raise ValueError('controller_id must identify the neuroei-server deployment')
-    if not _token(raw['project']):
+    if not _token(raw['project']) or raw['project'].startswith('-'):
         raise ValueError('project must be a safe non-empty token')
     commit = raw['source_commit']
     if not isinstance(commit, str) or not _COMMIT.fullmatch(commit):
@@ -53,7 +53,7 @@ def validate_settings(raw):
         raise ValueError('controller_release must be a safe release token')
     if not controller_release.endswith(commit[:7]):
         raise ValueError('controller_release must end with the first 7 source_commit characters')
-    if not _token(raw['reader_release'], 128):
+    if not _token(raw['reader_release'], 128) or raw['reader_release'].startswith('-'):
         raise ValueError('reader_release must be a safe release token')
     limit = raw['read_limit']
     if type(limit) is not int or not 1 <= limit <= 5:
@@ -68,8 +68,8 @@ def validate_settings(raw):
 
 def load_settings(path=SETTINGS):
     try:
-        raw = json.loads(Path(path).read_text(encoding='utf-8'))
-    except (OSError, json.JSONDecodeError) as exc:
+        raw = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError('Controller settings file is missing or not JSON') from exc
     return validate_settings(raw)
 
@@ -168,16 +168,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         settings = load_settings(args.settings)
-        if args.activate and args.mode != 'serve':
-            raise ValueError('--activate is only valid for serve')
-        if args.weekly and args.mode != 'once':
-            raise ValueError('--weekly is only valid for once')
+        command = build_command(settings, args.mode, weekly=args.weekly, activate=args.activate)
         if args.mode == 'plan':
             print(json.dumps(render_plan(settings), ensure_ascii=False, indent=2))
             return 0
         check_deployment(settings)
-        command = build_command(settings, args.mode,
-                                weekly=args.weekly, activate=args.activate)
         return _run(command, settings)
     except (ValueError, FileNotFoundError, RuntimeError, OSError) as exc:
         print('controller: ' + str(exc), file=sys.stderr)

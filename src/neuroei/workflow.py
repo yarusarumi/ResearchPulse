@@ -3,6 +3,7 @@ import os
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -16,7 +17,7 @@ from .llm import FlashClient
 from .models import EvidenceRecord, PaperRecord, SourceResult, now
 from .project_updates import input_update_summary
 from .projects import load_profile
-from .remote_ranking import rank_remote
+from .remote_ranking import _validated_result, rank_remote
 from .remote_reader import read_remote
 from .reports import daily_report, reading_report
 from .research import recommend, rerank_candidates
@@ -36,6 +37,10 @@ def collect_pool(config, store, project, until, progress=print):
     since=(date.fromisoformat(until)-timedelta(days=6)).isoformat()
     results=[]
 
+    def record(item):
+        results.append(item)
+        progress({'phase':'source','source':item.source,'status':item.status,'count':len(item.papers)})
+
     def collect_one(source, query):
         adapter=Sources(config.sources.max_results)
         adapter.coordination_dir=store.root
@@ -54,11 +59,9 @@ def collect_pool(config, store, project, until, progress=print):
             if source=='arxiv':
                 if results:
                     time.sleep(3)
-                results.append(collect_one(source,query))
+                record(collect_one(source,query))
         for future in as_completed(futures):
-            item=future.result()
-            results.append(item)
-            progress({'phase':'source','source':item.source,'status':item.status,'count':len(item.papers)})
+            record(future.result())
     papers=deduplicate([p for r in results for p in r.papers])
     pool_id=uuid.uuid4().hex
     body={'pool_id':pool_id,'project_id':project,'created_at':now(),'since':since,'until':until,
@@ -66,6 +69,15 @@ def collect_pool(config, store, project, until, progress=print):
           'papers':[p.model_dump() for p in papers]}
     store.put('pool',pool_id,body,immutable=True)
     return body
+
+
+def load_pool(store, project, pool_id):
+    pool = store.get('pool', pool_id)
+    if pool.get('project_id') != project:
+        raise ValueError('Candidate pool belongs to another project')
+    if pool.get('pool_id') != pool_id:
+        raise ValueError('Candidate pool identity mismatch')
+    return pool
 
 
 def latest_papers(pool):
@@ -152,7 +164,7 @@ def _allocation_version(record):
     return version
 
 
-def write_report(store, profile, report_date, run_id, kind, content, **extra):
+def write_report(store, profile, report_date, run_id, kind, content, *, make_latest=True, **extra):
     folder=store.root/'reports'
     folder.mkdir(exist_ok=True)
     target=folder/(kind+'-'+report_date+'-'+run_id+'.md')
@@ -165,24 +177,27 @@ def write_report(store, profile, report_date, run_id, kind, content, **extra):
           'date':report_date,'kind':kind,'path':str(target),'content':content,'status':'draft',
           'human_review_required':True,**extra}
     store.put('report',report_id,body,immutable=True)
-    store.put('report_latest',f'{profile.project_id}:{report_date}:{kind}',{'report_id':report_id})
+    if make_latest:
+        store.put('report_latest',f'{profile.project_id}:{report_date}:{kind}',{'report_id':report_id})
     return body
 
 
 def run_daily(config, project, report_date, *, pool_id=None, reader_release=None, read_limit=3,
               new_version=False, resume=None, progress=print, ranking_strategy='baseline', interest_mapping=None):
-    with project_lock(config.data_dir, project):
-        return _run_daily(config, project, report_date, pool_id=pool_id, reader_release=reader_release,
+    with project_lock(config.data_dir, project), closing(Store(config.data_dir)) as store:
+        return _run_daily(config, project, report_date, store=store, pool_id=pool_id, reader_release=reader_release,
                           read_limit=read_limit, new_version=new_version, resume=resume, progress=progress,
                           ranking_strategy=ranking_strategy, interest_mapping=interest_mapping)
 
 
-def _run_daily(config, project, report_date, *, pool_id=None, reader_release=None, read_limit=3,
+def _run_daily(config, project, report_date, *, store, pool_id=None, reader_release=None, read_limit=3,
                new_version=False, resume=None, progress=print, ranking_strategy='baseline', interest_mapping=None):
     if not 1<=read_limit<=5:
         raise ValueError('Daily deep-read limit must be 1–5')
-    date.fromisoformat(report_date)
-    store=Store(config.data_dir)
+    if date.fromisoformat(report_date).isoformat() != report_date:
+        raise ValueError('Daily report date must use YYYY-MM-DD')
+    if resume and new_version:
+        raise ValueError('Cannot resume an existing run and request a new version together')
     profile=load_profile(store,project)
     reader_backend = config.reader_backend
     slot=f'{project}:{report_date}:{profile.version}'
@@ -199,7 +214,7 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
     previous=[x for x in store.list('workflow') if x['slot']==slot]
     if resume:
         record=store.get('workflow',resume)
-        if record['slot']!=slot:
+        if record['slot']!=slot or record['run_id']!=resume:
             raise ValueError('Resume project/date/profile mismatch')
         if pool_id and record.get('pool_id') and record['pool_id'] != pool_id:
             raise ValueError('Resume must use the original paper pool')
@@ -237,6 +252,8 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
         raise ValueError('Existing experiment uses another interest mapping identity')
     client=FlashClient(config.llm,store,record['run_id'])
     client.calls=record['desktop_llm_requests']
+    # A resumed report can skip the entire reading loop. Its remote charges still count.
+    client.hold(record['remote_llm_requests'])
 
     def save():
         record['desktop_llm_requests']=client.calls
@@ -245,6 +262,8 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
                   'desktop_calls':client.calls,'remote_calls':record['remote_llm_requests']})
 
     try:
+        if (record['status']=='awaiting_remote_rank' or record.get('ranking_observation')) and not record.get('ranking_job_id'):
+            raise ValueError('Missing original ranking job; inspection required')
         for field in ('error_type', 'error_detail', 'ended_at'):
             record.pop(field, None)
         record.update(status='running',phase='collect')
@@ -256,10 +275,8 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
             record['project_input_update']=input_update_summary(store,profile,record['project_inputs'])
             save()
         pool_id = record.get('pool_id') or pool_id
-        pool=store.get('pool',pool_id) if pool_id else collect_pool(config,store,project,report_date,progress)
-        if pool['project_id']!=project:
-            raise ValueError('Candidate pool belongs to another project')
-        if pool['until'] > report_date:
+        pool=load_pool(store,project,pool_id) if pool_id else collect_pool(config,store,project,report_date,progress)
+        if date.fromisoformat(pool['until']) > date.fromisoformat(report_date):
             raise ValueError('Stored pool is from a future reporting window')
         if 'pool_id' not in record:
             record['pool_id']=pool['pool_id']
@@ -292,7 +309,15 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
                     store.put('ranking_features', features['job_id'], features, immutable=True)
                     record['ranking_features_id'] = features['job_id']
                     save()
-                features = store.get('ranking_features', record['ranking_features_id'])
+                else:
+                    # Reapply the worker's identity checks before paying to rerank saved candidates.
+                    features = _validated_result(
+                        store.get('ranking_features', record['ranking_features_id']),
+                        job_id=record['ranking_job_id'], profile_version=profile.version,
+                        paper_versions=[[p.paper_id, p.version] for p in papers],
+                        mapping_version=mapping.mapping_version, release=reader_release, paper_ids=set(lookup))
+                    if features['status'] != 'completed':
+                        raise ValueError('Saved ranking features are incomplete')
                 ids = features['candidate_ids']
                 ranking = rerank_candidates(client, profile, [lookup[pid] for pid in ids], limit=5)
             else:
@@ -360,6 +385,7 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
                         item.update(remote_job_id='job-'+uuid.uuid4().hex,remote_budget=min(4,remaining),
                                     remote_accounted_calls=min(4,remaining))
                         record['remote_llm_requests']+=item['remote_accounted_calls']
+                        client.hold(item['remote_accounted_calls'])
                         # Persist job and conservative budget reservation before remote work starts.
                         save()
                     reader = read_remote
@@ -371,6 +397,7 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
                                        resume_only=not newly_assigned)
                     accounted=item['remote_budget'] if remote.get('billing_unknown') else remote['llm_requests']
                     record['remote_llm_requests']+=accounted-item['remote_accounted_calls']
+                    client.release(item['remote_accounted_calls']-accounted)
                     item['remote_accounted_calls']=accounted
                     item['remote_result']={k:v for k,v in remote.items() if k!='analysis'}
                     analysis=remote.get('analysis') if remote['status']=='completed' else None
@@ -384,7 +411,6 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
                         item['status']='pending'
                     if analysis:
                         item['reader']='paperqa-docling-cpu'
-                client.config=client.config.model_copy(update={'max_calls_per_run':max(1,config.llm.max_calls_per_run-record['remote_llm_requests'])})
                 if analysis is None and item['status']=='pending' and client.calls+record['remote_llm_requests']+2<=config.llm.max_calls_per_run:
                     try:
                         if paper.paper_id.startswith('arxiv:'):
@@ -447,6 +473,7 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
             try:
                 record['synthesis']=synthesize(client,profile,entries,{'since':pool['since'],'until':pool['until']})
             except Exception as exc:  # noqa: BLE001 - preserve explicit synthesis failure without upstream bodies
+                record['synthesis_error']=type(exc).__name__
                 record['synthesis']={'insights':[],'claim_lookup':{},'evidence_gaps':['科研综合未完成：'+type(exc).__name__]}
             save()
         content=daily_report(project=profile,report_date=report_date,run_id=record['run_id'],
@@ -471,32 +498,37 @@ def _run_daily(config, project, report_date, *, pool_id=None, reader_release=Non
         content+='\nSupplementary获取与解析状态见各篇阅读记录；机构订阅尚未接通，未读取的材料不作为证据。\n'
         report=write_report(store,profile,report_date,record['run_id'],
             'workflow-experimental-daily' if experimental else 'workflow-daily',content,
+            make_latest='report_id' not in record,
             pool_id=record['pool_id'],analysis_ids=[e['analysis']['run_id'] for e in entries],
             synthesis=record['synthesis'],workflow_id=record['run_id'], experimental=experimental,
             ranking_strategy=record['ranking_strategy'],
             **({'project_input_update':update} if update else {}))
         record.update(report_id=report['report_id'],report_path=report['path'],
-            status='partial' if any(p['status']!='completed' for p in record['papers']) or
+            status='partial' if record.get('synthesis_error') or any(p['status']!='completed' for p in record['papers']) or
             any(s['status'] in ('failed','partial') for s in pool['sources']) else 'completed',phase='finished',ended_at=now())
     except Exception as exc:  # noqa: BLE001 - persist a sanitized resumable workflow checkpoint
         record.update(status='failed',error_type=type(exc).__name__,ended_at=now())
         if type(exc) is ValueError:
             record['error_detail']=str(exc)[:300]
     finally:
-        save()
-        client.close()
+        try:
+            save()
+        finally:
+            client.close()
     return record
 
 
 def run_weekly(config,project,until,*,since=None,new_version=False):
-    with project_lock(config.data_dir, project):
-        return _run_weekly(config,project,until,since=since,new_version=new_version)
+    with project_lock(config.data_dir, project), closing(Store(config.data_dir)) as store:
+        return _run_weekly(config,project,until,store=store,since=since,new_version=new_version)
 
 
-def _run_weekly(config,project,until,*,since=None,new_version=False):
-    store=Store(config.data_dir)
+def _run_weekly(config,project,until,*,store,since=None,new_version=False):
+    end = date.fromisoformat(until)
+    since = since or (end - timedelta(days=6)).isoformat()
+    if end.isoformat() != until or date.fromisoformat(since).isoformat() != since or since > until:
+        raise ValueError('Invalid weekly date range')
     profile=load_profile(store,project)
-    since=since or (date.fromisoformat(until)-timedelta(days=6)).isoformat()
     reports=[r for r in store.list('report') if r.get('kind')=='workflow-daily' and r['project_id']==project
              and r['profile_version']==profile.version and since<=r['date']<=until]
     latest={}
@@ -509,11 +541,15 @@ def _run_weekly(config,project,until,*,since=None,new_version=False):
         raise ValueError('No evidence-bearing workflow daily reports in the requested period')
     inputs=[r['report_id'] for r in selected]
     old=[r for r in store.list('report') if r.get('kind')=='workflow-weekly' and r.get('input_report_ids')==inputs
+         and r.get('project_id')==project and r.get('profile_version')==profile.version
          and r.get('period')=={'since':since,'until':until}]
     if old and not new_version:
+        current = store.select('report_latest', ['report_id'], key=f'{project}:{until}:workflow-weekly')
+        if current:
+            return next((r for r in old if r['report_id'] == current[0]['report_id']), old[-1])
         return old[-1]
     poolpapers={(p['paper_id'],p['version']):PaperRecord.model_validate(p) for report in selected
-                for p in store.get('pool',report['pool_id'])['papers']}
+                for p in load_pool(store,project,report['pool_id'])['papers']}
     ids=list(dict.fromkeys(aid for report in selected for aid in report['analysis_ids']))
     entries=[{'analysis':store.get('analysis',aid)} for aid in ids]
     for entry in entries:

@@ -112,7 +112,7 @@ def run(args, config):
             from .direction_weekly import run_direction_weekly
             result = run_direction_weekly(config, args.user, args.id, args.until, since=args.since,
                                            allow_model=not args.reuse_only)
-            emit({k: result.get(k) for k in ('report_id', 'path', 'period', 'covered_dates',
+            emit({k: result.get(k) for k in ('report_id', 'status', 'path', 'period', 'covered_dates',
                                              'missing_dates', 'llm_requests', 'reused', 'scientific_acceptance')})
             if result.get('status') in ('failed', 'cancelled'):
                 raise ValueError('Direction weekly synthesis stopped; inspect its saved attempt')
@@ -216,10 +216,9 @@ def run(args, config):
               **audit_analysis(analysis, profile, PaperRecord.model_validate(candidates[0]))})
         return
     if args.command == "fetch-evidence":
-        store = Store(config.data_dir, read_only=True)
-        pool = store.get("pool", args.pool)
-        if pool.get("project_id") != args.project:
-            raise ValueError("Candidate pool belongs to another project")
+        from .workflow import load_pool
+        with closing(Store(config.data_dir, read_only=True)) as store:
+            pool = load_pool(store, args.project, args.pool)
         candidates = [p for p in pool.get("papers", [])
                       if (p.get("paper_id"), p.get("version")) == (args.paper, args.version)]
         if len(candidates) != 1:
@@ -353,11 +352,10 @@ def run(args, config):
                   "sources": [{"source": r.source, "status": r.status, "count": len(r.papers),
                                "error": r.error, "truncated": r.truncated} for r in results]})
         elif args.command in ("recommend", "daily"):
+            from .workflow import latest_papers, load_pool
             profile = load_profile(store, args.project, approved=not args.preview)
             record["profile_version"] = profile.version
-            pool = store.get("pool", args.pool)
-            if pool["project_id"] != args.project:
-                raise ValueError("Candidate pool belongs to another project")
+            pool = load_pool(store, args.project, args.pool)
             if args.command == "daily":
                 day = date.fromisoformat(args.date)
                 if day.isoformat() != args.date:
@@ -365,13 +363,7 @@ def run(args, config):
                 if date.fromisoformat(pool["until"]) > day:
                     raise ValueError("Candidate pool is from a future reporting window")
             # Latest version per ID is preferred for recommendation, old versions remain in the pool.
-            papers = [PaperRecord.model_validate(p) for p in pool["papers"]]
-            latest = {}
-            for paper in papers:
-                score = int(paper.version[1:]) if paper.version.startswith("v") and paper.version[1:].isdigit() else 0
-                if paper.paper_id not in latest or score > latest[paper.paper_id][0]:
-                    latest[paper.paper_id] = (score, paper)
-            papers = [item[1] for item in latest.values()]
+            papers = latest_papers(pool)
             ranking = recommend(client, profile, papers, config.runtime.daily_deep_read_limit)
             result = {"run_id": run_id, "project_id": args.project, "profile_version": profile.version,
                       "pool_id": args.pool, "strategy": "exploratory-bm25-flash", "preview": args.preview,

@@ -250,3 +250,300 @@ def test_project_skips_broken_cache_and_pins_a_valid_review_across_resume(worksp
     result = workflow.run_daily(*args, resume=first['run_id'])
     assert result['status'] == 'failed' and 'identity' in result['error_detail']
     assert calls == ['direction-q0']
+
+
+
+@pytest.fixture
+def experiment(workspace):
+    store, _, pid, _ = workspace
+    version = store.get('active_profile', pid)['key'].split(':')[-1]
+    mapping = {'project_id': pid, 'profile_version': version, 'mapping_version': 'map-v1', 'provenance': 'reviewed',
+                   'topics': [{'topic_id': 'neuroei-test', 'label': 'tracking', 'aliases': ['robot'], 'weight': 1,
+                                'fact_ids': ['direction-q0']}]}
+    store.put('interest_mapping', 'map', mapping)
+    return {'pool_id': 'snapshot', 'reader_release': 'cpu', 'ranking_strategy': 'paperflow-experimental',
+                'interest_mapping': 'map'}
+
+
+@pytest.mark.parametrize('backend', ['ssh', 'server-local'])
+def test_experimental_ranking_reuses_job_and_reconciles_remote_calls(workspace, experiment, monkeypatch, backend):
+    from neuroei import local_ranking, local_reader
+
+    store, _, pid, calls = workspace
+    monkeypatch.setenv('NEUROEI_READER_BACKEND', backend)
+    jobs = []
+
+    def rank(*args, release, job_id, resume_only):
+        profile, papers, mapping = args[-3:]
+        assert (len(args) == 4) == (backend == 'server-local')
+        saved, = store.list('workflow')
+        assert saved['ranking_job_id'] == job_id
+        jobs.append((job_id, resume_only))
+        if not resume_only:
+            return {'status': 'awaiting_result', 'job_id': job_id}
+        return {'status': 'completed', 'job_id': job_id, 'profile_version': profile.version,
+                    'paper_versions': [[p.paper_id, p.version] for p in papers], 'mapping_version': mapping.mapping_version,
+                    'code_revision': release, 'candidate_ids': [papers[0].paper_id], 'llm_requests': 0}
+
+    def read(_, profile, paper, **options):
+        assert options['budget'] >= 2 and not options['resume_only'] and options['release'] == 'cpu'
+        analysis = {'run_id': options['job_id'], 'code_revision': 'cpu', 'limitations': [],
+                        'paper_id': paper.paper_id, 'paper_version': paper.version,
+                        'profile_version': profile.version, 'accepted_claims': [], 'rejected_claims': [], 'evidence': [],
+                        'verification_method': workflow.CACHED_ANALYSIS_METHOD, 'unanswered': []}
+        return {'status': 'completed', 'analysis': analysis, 'llm_requests': 2}
+
+    if backend == 'server-local':
+        monkeypatch.setattr(local_ranking, 'rank_local', rank)
+        monkeypatch.setattr(local_reader, 'read_local', read)
+    else:
+        monkeypatch.setattr(workflow, 'rank_remote', rank)
+        monkeypatch.setattr(workflow, 'read_remote', read)
+    args = (Config(), pid, DAY)
+    first = workflow.run_daily(*args, **experiment)
+    assert first['status'] == 'awaiting_remote_rank' and not calls
+    second = workflow.run_daily(*args, **experiment, resume=first['run_id'])
+    assert jobs == [(first['ranking_job_id'], False), (first['ranking_job_id'], True)]
+    assert second['status'] == 'completed' and second['remote_llm_requests'] == 2
+    assert calls == ['direction-q0'] and second['papers'][0]['analysis_id'] == second['papers'][0]['remote_job_id']
+    assert store.get('report', second['report_id'])['kind'] == 'workflow-experimental-daily'
+    with pytest.raises(ValueError, match='No evidence'):
+        workflow.run_weekly(*args)
+
+
+@pytest.mark.parametrize('fault', ['missing-handle', 'changed-paper', 'failed-job'])
+def test_broken_ranking_checkpoint_never_launches_another_rank_or_model(workspace, experiment, monkeypatch, fault):
+    store, _, pid, calls = workspace
+    args = (Config(), pid, DAY)
+    jobs = []
+
+    def rank(*args, **options):
+        jobs.append(options['job_id'])
+        return {'status': 'failed' if options['resume_only'] else 'awaiting_result', 'job_id': options['job_id']}
+
+    monkeypatch.setattr(workflow, 'rank_remote', rank)
+    monkeypatch.setattr(workflow, 'read_remote', lambda *a, **kw: pytest.fail('Reader dispatched after invalid rank'))
+    first = workflow.run_daily(*args, **experiment)
+    job_id = first['ranking_job_id']
+    if fault == 'missing-handle':
+        first.pop('ranking_job_id')
+    elif fault == 'changed-paper':
+        first['ranking_features_id'] = job_id
+        store.put('ranking_features', job_id, {'status': 'completed', 'job_id': job_id, 'llm_requests': 0,
+            'mapping_version': 'map-v1', 'code_revision': 'cpu', 'profile_version': first['profile_version'],
+            'paper_versions': [['arxiv:2610.12345', 'v2']], 'candidate_ids': ['arxiv:2610.12345']})
+    store.put('workflow', first['run_id'], first)
+    result = workflow.run_daily(*args, **experiment, resume=first['run_id'])
+    assert jobs == ([job_id, job_id] if fault == 'failed-job' else [job_id])
+    assert result['status'] == 'failed' and not calls and not store.list('report')
+
+
+def test_remote_budget_is_preserved_after_interruption_before_synthesis(workspace, monkeypatch):
+    store, _, pid, calls = workspace
+    config = Config(llm={'max_calls_per_run': 5})
+    dispatches = []
+
+    def remote(*args, **options):
+        dispatches.append(options['job_id'])
+        return {'status': 'failed', 'billing_unknown': True, 'llm_requests': options['budget']}
+
+    def interrupt(event):
+        if event['phase'] == 'report' and event['status'] == 'running':
+            raise InterruptedError
+
+    monkeypatch.setattr(workflow, 'read_remote', remote)
+    args = (config, pid, DAY)
+    result = workflow.run_daily(*args, pool_id='snapshot', reader_release='cpu', progress=interrupt)
+    assert result['status'] == 'failed' and result['remote_llm_requests'] == 4
+    available = []
+
+    def synthesize(client, *_):
+        available.append(client.remaining())
+        return {'insights': [], 'claim_lookup': {}, 'evidence_gaps': []}
+
+    monkeypatch.setattr(workflow, 'synthesize', synthesize)
+    resumed = workflow.run_daily(*args, resume=result['run_id'])
+    assert resumed['status'] == 'partial'
+    assert available == [0] and calls == ['direction-q0'] and len(dispatches) == 1
+    assert store.get('workflow', result['run_id'])['desktop_llm_requests'] == 1
+
+
+@pytest.mark.parametrize('fault', ['pool-id', 'project', 'profile', 'date'])
+def test_project_rejects_changed_inputs_before_ranking(workspace, monkeypatch, fault):
+    store, _, pid, calls = workspace
+    pool = store.get('pool', 'snapshot')
+    day = DAY
+    if fault == 'pool-id':
+        pool['pool_id'] = 'other'
+    elif fault == 'project':
+        pool['project_id'] = 'elsewhere'
+    elif fault == 'profile':
+        key = store.get('active_profile', pid)['key']
+        store.put('profile', key, {**store.get('profile', key), 'project_id': 'unrelated'})
+    else:
+        day = '20261108'
+        pool['until'] = '2026-11-29'
+    store.put('pool', 'snapshot', pool)
+    monkeypatch.setattr(workflow, 'fetch_arxiv_html', lambda *_: None)
+    try:
+        result = workflow.run_daily(Config(), pid, day, pool_id='snapshot')
+    except ValueError as exc:
+        assert 'date' in str(exc).lower() or 'profile' in str(exc).lower()
+    else:
+        assert result['status'] == 'failed'
+    assert not calls and not store.list('report')
+
+
+def test_weekly_reuse_prefers_latest_matching_version_and_rejects_invalid_dates(workspace, monkeypatch):
+    from types import SimpleNamespace
+
+    store, _, pid, _ = workspace
+    monkeypatch.setattr(workflow, 'fetch_arxiv_html', lambda *_: None)
+    args = (Config(), pid, DAY)
+    workflow.run_daily(*args, pool_id='snapshot')
+    ids = iter(['z', 'a'])
+    monkeypatch.setattr(workflow, 'uuid', SimpleNamespace(uuid4=lambda: SimpleNamespace(hex=next(ids))))
+    first = workflow.run_weekly(*args)
+    # Simulate a crash after the report was stored but before its pointer was committed.
+    store.delete('report_latest', f'{pid}:{DAY}:workflow-weekly')
+    assert workflow.run_weekly(*args) == first
+    second = workflow.run_weekly(*args, new_version=True)
+    assert second['report_id'] != first['report_id']
+    assert workflow.run_weekly(*args) == second
+    for since, until in [('2026-11-09', DAY), ('2026-02-30', DAY), ('2026-11-01', '2026-11-32')]:
+        with pytest.raises(ValueError):
+            workflow.run_weekly(Config(), pid, until, since=since)
+    assert len(store.list('report')) == 3
+
+
+
+def test_collection_tracks_each_source_and_preserves_partial_pools(workspace, monkeypatch):
+    from types import SimpleNamespace
+
+    from neuroei.models import SourceResult
+
+    store, _, pid, _ = workspace
+    paper = store.get('pool', 'snapshot')['papers'][-1]
+    closed, delayed, events = [], [], []
+
+    class Sources:
+        def __init__(self, limit):
+            self.limit = limit
+
+        def collect(self, source, query, since, until):
+            assert self.coordination_dir == store.root and self.limit == Config().sources.max_results
+            return SourceResult(source=source, query=query, since=since, until=until,
+                                status='ok' if source == 'arxiv' else 'empty',
+                                papers=[paper] if source == 'arxiv' else [])
+
+        def close(self):
+            closed.append(self)
+
+    def journal(name, since, until):
+        return SourceResult(source='journal:'+name, status='failed', error='HTTP429', query='rss',
+                            since=since, until=until)
+
+    monkeypatch.setattr(workflow, 'Sources', Sources)
+    monkeypatch.setattr(workflow, 'collect_journal', journal)
+    monkeypatch.setattr(workflow, 'FEEDS', ['Science'])
+    monkeypatch.setattr(workflow, 'time', SimpleNamespace(sleep=delayed.append))
+    pool = workflow.collect_pool(Config(), store, pid, DAY, events.append)
+    assert pool == store.get('pool', pool['pool_id'])
+    assert pool['since'] == '2026-11-02' and len(pool['papers']) == 1
+    assert len(closed) == 4 and delayed == [3]
+    assert {s['source']: s['status'] for s in pool['sources']} == {
+        'arxiv': 'ok', 'journal:Science': 'failed', 'biorxiv': 'empty', 'pubmed': 'empty'}
+    assert sorted(e['source'] for e in events) == sorted(s['source'] for s in pool['sources'])
+
+
+@pytest.mark.parametrize('failure', [None, 'supplement', 'synthesis'])
+def test_supplement_errors_keep_the_body_and_synthesis_failure_is_partial(workspace, monkeypatch, failure):
+    from neuroei import pmc_reader, supplement_materials
+    from neuroei.llm import FlashClient
+
+    store, _, pid, calls = workspace
+    pool = store.get('pool', 'snapshot')
+    paper = {**pool['papers'][-1], 'paper_id': 'pmid:123', 'sources': ['pubmed'], 'version': '1'}
+    store.put('pool', 'pmc', {**pool, 'pool_id': 'pmc', 'papers': [paper], 'sources': [
+        {**pool['sources'][0], 'papers': [paper], 'source': 'pubmed'}]})
+    body = {'paper_id': paper['paper_id'], 'paper_version': '1', 'evidence_id': 'body', 'file': 'PMC123.xml',
+                'block_id': 'b1', 'text': 'Robot tracking on unseen environments.', 'parser_version': 'test', 'section': 'Methods'}
+    appendix = {**body, 'evidence_id': 'extra', 'file': 'appendix.pdf', 'block_id': 'b2', 'page': 1}
+    payload = {'evidence': [body], 'section_context': {}, 'provenance': {'service': 'europepmc', 'pmcid': 'PMC123'},
+                   'supplementary_materials': ['appendix.pdf'], 'limitations': []}
+    monkeypatch.setattr(pmc_reader, 'fetch_pmc_xml', lambda _: payload)
+
+    def supplements(original, directory):
+        assert original == payload and directory == store.root/'supplements'
+        if failure == 'supplement':
+            raise OSError('sensitive body')
+        return {'status': 'parsed_text', 'evidence': [appendix], 'section_context': {}, 'limitations': [],
+                    'files': [{'name': 'appendix.pdf', 'status': 'parsed_text'}]}
+
+    def generate(client, prompt, schema, role):
+        client.calls += 1
+        if role == '发现与推荐':
+            return schema.model_validate({'recommendations': [{'paper_id': paper['paper_id'],
+                'question_ids': ['direction-q0'], 'relevance': 3, 'reason': '评估跨任务轨迹跟踪。'}]})
+        assert 'PMC123.xml' in prompt and ('appendix.pdf' in prompt) == (failure != 'supplement')
+        calls.append(role)
+        return schema.model_validate({'items': []} if role == '有原文定位的科研分析' else {'verdicts': []})
+
+    def broken_synthesis(*_):
+        raise RuntimeError('sensitive body')
+
+    original_synthesis = workflow.synthesize
+    if failure == 'synthesis':
+        monkeypatch.setattr(workflow, 'synthesize', broken_synthesis)
+    monkeypatch.setattr(FlashClient, 'structured', generate)
+    monkeypatch.setattr(supplement_materials, 'acquire_supplement_text', supplements)
+    result = workflow.run_daily(Config(), pid, DAY, pool_id='pmc')
+    assert calls == ['有原文定位的科研分析', '比较条件与原文证据核验']
+    item, = result['papers']
+    assert item['status'] == 'completed' and item['model_calls'] == 2
+    assert item['supplement_files_parsed'] == int(failure != 'supplement')
+    analysis = store.get('analysis', item['analysis_id'])
+    assert analysis['selected_blocks'] == 1 + int(failure != 'supplement')
+    report = store.get('report', result['report_id'])
+    assert 'sensitive body' not in str((report, analysis))
+    if failure == 'synthesis':
+        assert result['status'] == 'partial' and '科研综合未完成' in report['content']
+    else:
+        assert item['supplementary_status'] == ('parsed_text' if failure is None else 'unavailable')
+    monkeypatch.setattr(workflow, 'synthesize', original_synthesis)
+    assert workflow.run_weekly(Config(), pid, DAY)['input_report_ids'] == [result['report_id']]
+
+
+
+def test_resuming_older_report_never_replaces_newer_daily_pointer(workspace, monkeypatch):
+    store, _, pid, _ = workspace
+    monkeypatch.setattr(workflow, 'fetch_arxiv_html', lambda *_: None)
+    args = (Config(), pid, DAY)
+    first = workflow.run_daily(*args, pool_id='snapshot')
+    newer = workflow.run_daily(*args, pool_id='snapshot', new_version=True)
+    old = workflow.run_daily(*args, resume=first['run_id'])
+    assert old['report_id'] == first['report_id']
+    current = store.get('report_latest', f'{pid}:{DAY}:workflow-daily')
+    assert current['report_id'] == newer['report_id']
+    assert workflow.run_weekly(*args)['input_report_ids'] == [newer['report_id']]
+
+
+
+def test_resume_requires_unchanged_run_limit_and_backend(workspace, monkeypatch):
+    store, _, pid, calls = workspace
+    monkeypatch.setenv('NEUROEI_READER_BACKEND', 'ssh')
+    args = (Config(), pid, DAY)
+    with pytest.raises(ValueError, match='explicit mapping'):
+        workflow.run_daily(*args, ranking_strategy='paperflow-experimental')
+    first = workflow.run_daily(*args, pool_id='other')
+    key = first['run_id']
+    store.put('workflow', 'alias', first)
+    for kwargs, reason in [({}, 'unfinished'), ({'resume': 'alias'}, 'mismatch'),
+                           ({'resume': key, 'new_version': True}, 'new version'),
+                           ({'resume': key, 'read_limit': 1}, 'limit')]:
+        with pytest.raises(ValueError, match=reason):
+            workflow.run_daily(*args, **kwargs)
+    monkeypatch.setenv('NEUROEI_READER_BACKEND', 'server-local')
+    with pytest.raises(ValueError, match='backend'):
+        workflow.run_daily(*args, resume=key)
+    assert not calls and store.get('workflow', key) == first

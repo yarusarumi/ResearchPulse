@@ -238,3 +238,313 @@ def test_workflow_only_starts_weekly_after_a_usable_daily_result(saved, monkeypa
     output = capsys.readouterr().out
     assert 'internal' not in output and '"weekly_report_id": "week"' in output
     assert calls == ['daily', 'daily', 'daily', 'weekly']
+
+
+
+@pytest.mark.parametrize('flags, pointer, mismatch', [
+    ([], 'active_profile', {'project_id': 'elsewhere'}),
+    (['--preview'], 'latest_profile', {'version': 'stale'}),
+])
+def test_stale_profile_pointer_cannot_show_another_project_or_version(saved, flags, pointer, mismatch, capsys):
+    key = saved.get(pointer, 'lab')['key']
+    saved.put('profile', key, {**saved.get('profile', key), **mismatch})
+    with pytest.raises(ValueError, match='profile'):
+        command('project', 'show', '--project', 'lab', *flags)
+    assert not capsys.readouterr().out
+
+
+def test_project_import_reuses_cached_preview_only_and_keeps_approval(saved, tmp_path, capsys, monkeypatch):
+    from model_samples import replay_client
+
+    requests = []
+
+    def extract(system, payload):
+        assert system.startswith('项目理解')
+        block, = payload['blocks']
+        requests.append(block['text'])
+        return {'facts': [{'id': 'q', 'text': block['text'], 'kind': 'question',
+                          'source_blocks': [block['block_id']]}], 'unresolved': []}
+
+    monkeypatch.setattr(cli, 'FlashClient', lambda *_: replay_client(saved, extract, calls=1))
+    source = tmp_path/'note.md'
+
+    def load(text):
+        source.write_text(text, encoding='utf-8-sig')
+        command('project', 'import-md', '--project', 'lab', '--file', str(source))
+        output = json.loads(capsys.readouterr().out)
+        assert output['questions'] == 1
+        return output['version']
+
+    first = load('如何测量速度？')
+    command('project', 'approve', '--project', 'lab', '--version', first, '--reviewer', 'reader')
+    assert json.loads(capsys.readouterr().out)['approved'] == first
+    second = load('如何比较精度？')
+    command('project', 'changes', '--project', 'lab')
+    diff = json.loads(capsys.readouterr().out)
+    assert diff['from_version'] == first and diff['to_version'] == second and diff['requires_approval']
+    assert load('如何测量速度？') == first and len(requests) == 2
+    command('project', 'show', '--project', 'lab', '--preview')
+    assert json.loads(capsys.readouterr().out)['version'] == first
+    assert saved.get('active_profile', 'lab')['key'] == 'lab:'+first
+
+
+def test_empty_or_ambiguous_import_is_rejected_before_model_dispatch(saved, tmp_path, monkeypatch):
+    block = {'block_id': 'b1', 'document_id': 'paper', 'revision': 'v1', 'text': '问题'}
+    config = Config(feishu={'allowed_document_ids': ['paper']})
+    path = tmp_path/'export.json'
+    monkeypatch.setattr(cli, 'FlashClient', lambda *_: SimpleNamespace(calls=0, close=lambda: None,
+                        structured=lambda *args: pytest.fail('No source identity for an extraction')))
+    for blocks in ([], [block, block]):
+        path.write_text(json.dumps({'blocks': blocks}), encoding='utf8')
+        args = cli.parser().parse_args(['project', 'import', '--project', 'lab', '--file', str(path)])
+        with pytest.raises(ValueError, match='block'):
+            cli.run(args, config)
+    assert not saved.list('profile_chunk')
+
+
+def test_account_prompt_reset_revokes_session_and_supports_explicit_project_access(saved, monkeypatch, capsys):
+    import getpass
+
+    from neuroei import accounts
+
+    passwords = iter(['first', 'different', 'sample-password', 'sample-password'])
+    monkeypatch.setattr(getpass, 'getpass', lambda _: next(passwords))
+    create = ('user', 'create', '--username', 'reader', '--name', 'Reader')
+    with pytest.raises(ValueError, match='一致'):
+        command(*create)
+    command(*create)
+    member = json.loads(capsys.readouterr().out)
+    account = accounts.authenticate(saved, 'reader', 'sample-password')
+    assert member['user_id'] == account['user_id']
+    accounts.create_session(saved, account)
+    command('user', 'password', '--username', 'reader', '--password', 'changed-password')
+    assert 'password' not in capsys.readouterr().out and not saved.list('session')
+    assert accounts.authenticate(saved, 'reader', 'changed-password')['user_id'] == account['user_id']
+    for extra, expected in [([], {'lab'}), (['--revoke'], set())]:
+        command('user', 'access', '--username', 'reader', '--project', 'lab', *extra)
+        assert accounts.projects_for(saved, account) == expected
+        assert json.loads(capsys.readouterr().out)['granted'] == bool(expected)
+
+
+def test_direction_and_media_round_trip_preserves_owner_and_reader_scope(saved, tmp_path, monkeypatch, capsys):
+    from neuroei import media
+
+    monkeypatch.setattr(cli, 'FlashClient', lambda *_: pytest.fail('No paid model required'))
+    path = tmp_path/'input.json'
+    path.write_text(json.dumps({'user_id': 'reader', 'title': '跟踪', 'enabled': False}), encoding='utf-8-sig')
+    command('direction', 'save', '--file', str(path))
+    did = json.loads(capsys.readouterr().out)['direction_id']
+    command('direction', 'list', '--user', 'reader')
+    assert json.loads(capsys.readouterr().out)['directions'][0]['direction_id'] == did
+    scope = ('--user', 'reader', '--direction', did)
+    url = 'https://mp.weixin.qq.com/s/demo'
+    post = {'user_id': 'reader', 'direction_id': did, 'platform': 'wechat', 'kind': 'article', 'title': '视频跟踪',
+                'url': url, 'content_scope': 'article_text', 'text': '公开示例'}
+    path.write_text(json.dumps(post), encoding='utf-8-sig')
+    command('media', 'import', '--file', str(path))
+    original = json.loads(capsys.readouterr().out)
+    command('media', 'list', *scope)
+    assert json.loads(capsys.readouterr().out)['items'][0]['item_id'] == original['item_id']
+    command('media', 'report', *scope)
+    assert '公开示例' in capsys.readouterr().out
+    command('media', 'links', *scope)
+    assert '没有可对照的候选池' in capsys.readouterr().out
+    monkeypatch.setattr(media, 'collect_media_article', lambda store, params: params)
+    monkeypatch.setattr(media, 'collect_media_channel', lambda store, params: params)
+    for action, flag, key, value in [('collect-wechat', '--url', 'url', url),
+                                     ('collect-youtube', '--channel', 'channel_id', 'channel')]:
+        command('media', action, *scope, flag, value)
+        assert json.loads(capsys.readouterr().out) == {'user_id': 'reader', 'direction_id': did, key: value}
+
+
+@pytest.mark.parametrize('period', ['daily', 'weekly'])
+def test_direction_commands_surface_stopped_state_without_raw_model_payload(saved, monkeypatch, capsys, period):
+    from neuroei import direction_weekly, direction_workflow
+
+    def halted(config, user, direction, *dates, **kwargs):
+        assert user == 'reader' and direction == 'direction'
+        if period == 'weekly':
+            assert not kwargs['allow_model'] and dates == ('2026-11-08',)
+        else:
+            assert kwargs['pool_id'] == 'pool' and kwargs['read_limit'] == 0
+        return {'status': 'cancelled', 'synthesis': 'private-response'}
+
+    monkeypatch.setattr(direction_workflow, 'run_direction_daily', halted)
+    monkeypatch.setattr(direction_weekly, 'run_direction_weekly', halted)
+    extra = ['--pool', 'pool', '--read-limit', '0'] if period == 'daily' else ['--until', '2026-11-08', '--reuse-only']
+    with pytest.raises(ValueError, match='stopped'):
+        command('direction', period, '--user', 'reader', '--id', 'direction', *extra)
+    result = json.loads(capsys.readouterr().out)
+    assert result['status'] == 'cancelled' and 'synthesis' not in result
+
+
+def test_audit_checks_project_version_and_uses_no_client(saved, monkeypatch, capsys, paper):
+    monkeypatch.setattr(cli, 'FlashClient', lambda *_: pytest.fail('audit must not use a model'))
+    saved.put('analysis', 'example', {'verification_method': workflow.CACHED_ANALYSIS_METHOD,
+              'profile_version': 'approved', 'paper_version': paper['version'], 'paper_id': paper['paper_id'],
+              'accepted_claims': [], 'evidence': []})
+    flags = ('audit-analysis', '--project', 'lab', '--analysis', 'example')
+    with pytest.raises(ValueError, match='absent'):
+        command(*flags)
+    saved.put('pool', 'pool', {**saved.get('pool', 'pool'), 'papers': [paper]})
+    command(*flags)
+    output = json.loads(capsys.readouterr().out)
+    assert output['analysis_id'] == 'example' and output['semantic_acceptance'] is False
+    key = 'lab:approved'
+    saved.put('profile', key, {**saved.get('profile', key), 'version': 'newer'})
+    command(*flags)
+    assert json.loads(capsys.readouterr().out)['issues'][0]['code'] == 'analysis_profile_version_mismatch'
+    saved.put('profile', key, {**saved.get('profile', key), 'project_id': 'other'})
+    with pytest.raises(ValueError, match='profile'):
+        command(*flags)
+
+
+def test_entrypoint_reports_sanitized_failure(saved, monkeypatch, capsys):
+    import sys
+
+    monkeypatch.setattr(cli, 'load_config', lambda *_: Config())
+    monkeypatch.setattr(sys, 'argv', ['cli', 'serve', '--port', '8123'])
+
+    def failed(_config, port):
+        assert port == 8123
+        raise OSError('private-body')
+
+    monkeypatch.setattr('neuroei.portal.serve', failed)
+    with pytest.raises(SystemExit) as stopped:
+        cli.main()
+    result = json.loads(capsys.readouterr().out)
+    assert stopped.value.code == 1 and result['error_type'] == 'OSError'
+    assert 'private-body' not in str(result)
+
+
+
+def test_commands_require_exact_pool_identity_before_download_or_ranking(saved, paper, tmp_path, monkeypatch):
+    saved.put('pool', 'pool', {**saved.get('pool', 'pool'), 'pool_id': 'another', 'papers': [paper]})
+    monkeypatch.setattr(cli, 'FlashClient', lambda *_: SimpleNamespace(calls=0, close=lambda: None))
+    monkeypatch.setattr(cli, 'recommend', lambda *args: pytest.fail('Mismatched pool sent to ranking'))
+    monkeypatch.setattr(html_reader, 'fetch_arxiv_html', lambda *_: pytest.fail('Unexpected download'))
+    flags = ('--pool', 'pool', '--project', 'lab')
+    for command_args in [('recommend',), ('fetch-evidence', '--paper', paper['paper_id'], '--version', 'v2',
+                                           '--output', str(tmp_path/'unused.json'))]:
+        with pytest.raises(ValueError, match='pool'):
+            command(*command_args, *flags)
+
+
+def test_evidence_and_supplement_exports_keep_text_out_of_terminal(saved, paper, tmp_path, capsys, monkeypatch):
+    from neuroei import pmc_reader, supplement_materials
+
+    paper.update(paper_id='pmid:11', version='1', sources=['pubmed'])
+    saved.put('pool', 'pool', {**saved.get('pool', 'pool'), 'papers': [paper]})
+    payload = {'paper': paper, 'evidence': [{'text': 'example-body'}], 'url': 'https://example.invalid/1',
+                   'section_context': {'private': 'example-context'}}
+    path = tmp_path/'source.json'
+    monkeypatch.setattr(pmc_reader, 'fetch_pmc_xml', lambda _: payload)
+    command('fetch-evidence', '--pool', 'pool', '--project', 'lab', '--output', str(path),
+            '--paper', 'pmid:11', '--version', '1')
+    assert json.loads(path.read_text('utf8')) == payload
+    assert 'example-body' not in capsys.readouterr().out
+
+    def fetch(data, target, *, max_files, max_pages):
+        assert data == payload and target == tmp_path and (max_files, max_pages) == (2, 3)
+        return {'status': 'parsed_text', 'section_context': data['section_context'], 'evidence': data['evidence']}
+
+    monkeypatch.setattr(supplement_materials, 'acquire_supplement_text', fetch)
+    command('fetch-supplements', '--output-dir', str(tmp_path), '--evidence', str(path),
+            '--max-files', '2', '--max-pages', '3')
+    assert json.loads(capsys.readouterr().out) == {'status': 'parsed_text', 'model_calls': 0, 'evidence_blocks': 1}
+
+
+def test_smoke_checks_identity_and_records_validation_error(saved, capsys, monkeypatch):
+    replies = iter(['wrong', 'public-smoke-001'])
+
+    def respond(client, prompt, *, system, **options):
+        assert 'public-smoke-001' in prompt and system.startswith('兼容性样例') and options['json_mode']
+        client.calls += 1
+        return json.dumps({'ok': True, 'evidence_id': next(replies)})
+
+    monkeypatch.setattr(cli.FlashClient, 'complete', respond)
+    with pytest.raises(ValueError, match='incorrect'):
+        command('model-smoke')
+    command('model-smoke')
+    result = json.loads(capsys.readouterr().out)
+    assert result['structured_response']['evidence_id'] == 'public-smoke-001'
+    assert sorted((row['status'], row['llm_requests']) for row in saved.list('run')) == [('completed', 1), ('failed', 1)]
+
+
+def test_explicit_feedback_does_not_change_the_profile_or_contact_a_model(saved, monkeypatch, capsys):
+    monkeypatch.setattr(cli.FlashClient, 'complete', lambda *a, **kw: pytest.fail('Feedback is not a model input'))
+    flags = ('--project', 'lab', '--user', 'reader')
+    command('feedback', *flags, '--paper', 'p1', '--action', 'relevant', '--at', '2026-11-08T12:00:00+08:00')
+    assert not json.loads(capsys.readouterr().out)['learning_enabled']
+    command('feedback-view', *flags, '--before', '2026-11-08T04:01:00Z')
+    assert json.loads(capsys.readouterr().out)['positive_paper_ids'] == ['p1']
+    assert saved.get('active_profile', 'lab')['key'] == 'lab:approved'
+    with pytest.raises(ValueError, match='prohibits'):
+        command('publish')
+
+
+def test_authorized_sync_dispatch_and_updates_reject_unknown_nodes(saved, monkeypatch, capsys):
+    from model_samples import replay_client
+
+    config = Config(feishu={'allowed_document_ids': ['doc'], 'allowed_wiki_tokens': ['node']})
+    paths = []
+
+    def snapshot(adapter, document_id, headers):
+        assert headers == {'Authorization': 'offline'} and document_id == 'doc'
+        return {'blocks': [{'document_id': 'doc', 'block_id': 'b1', 'text': '问题', 'revision': '1'}], 'unread_items': []}
+
+    def node(adapter, path, headers, **kwargs):
+        paths.append(path)
+        assert kwargs['params']['token'] == 'node'
+        return {'node': {'node_token': 'node', 'obj_type': 'docx', 'obj_token': 'doc'}}
+
+    def extract(system, payload):
+        assert system.startswith('项目理解') and payload['blocks'][0]['block_id'] == 'b1'
+        return {'facts': [{'id': 'q', 'kind': 'question', 'source_blocks': ['b1'], 'text': '问题'}], 'unresolved': []}
+
+    monkeypatch.setattr(cli, 'FlashClient', lambda *_: replay_client(saved, extract, calls=1))
+    monkeypatch.setattr(cli.Feishu, '_authenticate', lambda _: {'Authorization': 'offline'})
+    monkeypatch.setattr(cli.Feishu, '_read_document', snapshot)
+    monkeypatch.setattr(cli.Feishu, '_get', node)
+    for source in ('doc', 'node'):
+        cli.run(cli.parser().parse_args(['project', 'sync', '--project', 'lab', '--document', source]), config)
+        assert json.loads(capsys.readouterr().out)['approval'] == 'pending'
+    assert paths == ['/wiki/v2/spaces/get_node']
+    saved.put('feishu_snapshot', 'sample', {'wiki_node_token': 'other'})
+    with pytest.raises(ValueError, match='allowlist'):
+        cli.run(cli.parser().parse_args(['project', 'update-inputs', '--project', 'lab',
+                                         '--snapshot-key', 'sample']), config)
+    assert sum(r['llm_requests'] for r in saved.list('run')) == 1
+
+
+
+def test_first_run_inspection_and_frozen_evaluation_do_not_create_workspace(tmp_path, monkeypatch, capsys):
+    from neuroei import evaluation
+
+    root = tmp_path/'unused'
+    monkeypatch.setenv('NEUROEI_DATA_DIR', str(root))
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'offline-example')
+    command('runs')
+    assert json.loads(capsys.readouterr().out) == []
+    command('doctor')
+    info = json.loads(capsys.readouterr().out)
+    assert info['credentials_present']['DEEPSEEK_API_KEY'] and 'offline-example' not in str(info)
+    flags = []
+    for label in ('review', 'mapping', 'benchmark', 'manifest'):
+        path = tmp_path/(label + '.json')
+        path.write_text(json.dumps(label), encoding='utf-8-sig')
+        flags.extend(['--'+label, str(path)])
+    monkeypatch.setattr(evaluation, 'evaluate_benchmark', lambda *items, k: [*items, k])
+    command('evaluate-benchmark', *flags, '--profile-version', 'p1', '--k', '3')
+    assert json.loads(capsys.readouterr().out) == ['benchmark', 'review', 'manifest', 'mapping', 'p1', 3]
+    assert not root.exists()
+
+
+def test_weekly_cli_returns_only_metadata_and_reuses_explicit_window(saved, monkeypatch, capsys):
+    def weekly(config, project, day, *, since, new_version):
+        assert project == 'lab' and (since, day) == ('2026-11-01', '2026-11-05') and new_version
+        return {'report_id': 'example', 'content': 'private data', 'synthesis': 'example'}
+
+    monkeypatch.setattr(workflow, 'run_weekly', weekly)
+    command('weekly', '--project', 'lab', '--since', '2026-11-01', '--until', '2026-11-05', '--new-version')
+    assert json.loads(capsys.readouterr().out) == {'report_id': 'example'}
