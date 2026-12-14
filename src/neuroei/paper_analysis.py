@@ -627,6 +627,8 @@ def check_reading(reading, records, question_ids):
     by_id = {c["claim_id"]: c for c in accepted}
     for suggestion in reading.research_suggestions:
         reasons = []
+        if not suggestion.text.strip() or not suggestion.why.strip():
+            reasons.append("empty_suggestion")
         if not set(suggestion.claim_ids).issubset(valid):
             reasons.append("invalid_supporting_claim")
         quotes = " ".join(s["quote"] for cid in suggestion.claim_ids if cid in by_id
@@ -640,6 +642,9 @@ def check_reading(reading, records, question_ids):
         prose = re.sub(r"[A-Za-z]_\{t\s*[-−+]\s*1\}", "", prose)
         if numeric_values(prose) - numeric_values(quotes):
             reasons.append("suggestion_numbers_not_in_supporting_quotes")
+        sources = explicit_units(quotes)
+        if {v for v, _ in explicit_units(prose) - sources} & {v for v, _ in sources}:
+            reasons.append("suggestion_unit_conflicts_with_bound_quotes")
         if reasons:
             sections["rejected_suggestions"].append({"suggestion": suggestion.model_dump(mode="json"),
                                                      "reasons": reasons})
@@ -670,8 +675,8 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
     visual_policy = pdf_visual_policy(client) if is_pdf else None
     directory = Path(cache_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    config = {"reader": "paper-analysis-v7.7", "gate_version": "literal-units-and-seed-scope-v8",
-                "reading": "paperqa-atomic-claims-field-grounding-v5",
+    config = {"reader": "paper-analysis-v7.8", "gate_version": "literal-units-and-seed-scope-v9",
+              "reading": "paperqa-experiment-controls-v6",
               "citation_gate": "native-scope-unique-exact-numeric-v6",
               "provider_schema": "atomic-provider-claims-v1",
               "reading_materials": reading_materials_policy(client),
@@ -708,6 +713,9 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
     saved = directory / (key + ".json")
     if saved.exists():
         result = json.loads(saved.read_text(encoding="utf-8"))
+        if any(result.get(k) != src[k] for src, keys in (
+                (paper, ("paper_id", "paper_version")), (request, ("request_id", "user_id"))) for k in keys):
+            raise ValueError("Cached reading belongs to a different request or paper version")
         result["cache"] = {"reused": True, "analyzed_at": result["analyzed_at"], "reused_at": now()}
         return result
     # A crash leaves a marker for inspection. Never silently repeat a possibly billed call.

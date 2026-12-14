@@ -106,3 +106,34 @@ def test_legitimate_formula_kept_but_ocr_and_table_flags_cannot_create_facts_or_
         records = [{**source, **change}]
         assert not check_reading(reading, records, ['q1'])[0]
         assert not evidence_gaps({'evidence': records})
+
+
+@pytest.mark.parametrize(('how', 'reason'), [
+    ('按论文的 20 秒窗口记录延迟。', 'suggestion_unit_conflicts_with_bound_quotes'),
+    ('  ', 'empty_suggestion'),
+])
+def test_invalid_advice_is_separated_from_valid_claims(how, reason):
+    quote = 'Our measurement used a 20 ms window.'
+    reading = provider(quote).as_reading(['q1'])
+    reading.research_suggestions[0].text = how
+    accepted, rejected, sections = check_reading(reading, [{'evidence_id': 'e1', 'text': quote}], ['q1'])
+    assert len(accepted) == 1 and not rejected
+    assert not sections['research_suggestions']
+    assert reason in sections['rejected_suggestions'][0]['reasons']
+
+
+@pytest.mark.parametrize(('text', 'conflict'), [
+    ('默认使用 5 个种子，Arcade 使用 2 个种子，Maze 采用 3 个种子。', False),
+    ('通常使用 2 个种子，Arcade 使用 5 个种子。', True),
+    ('Maze uses 2 seeds.', True),
+    ('Arcade 使用 5 个训练种子。', True),
+    ('每个任务采用多少种子尚不明确。', False),
+])
+def test_seed_counts_stay_bound_to_the_named_benchmark(text, conflict):
+    quote = 'We used five seeds per benchmark, except for two seeds for Arcade and three seeds for Maze.'
+    reading = provider(quote).as_reading(['q1'])
+    reading.claims[0].text = text
+    accepted, rejected, _ = check_reading(reading, [{'evidence_id': 'e1', 'text': quote}], ['q1'])
+    assert bool(accepted) != conflict
+    if conflict:
+        assert 'seed_count_scope_conflict' in rejected[0]['reasons']

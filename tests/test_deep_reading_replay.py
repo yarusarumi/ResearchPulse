@@ -125,10 +125,12 @@ def test_reading_enforces_actual_contexts_even_with_overlapping_ids_and_reuses_c
             assert request['research_questions'][0]['description'] in prompt
             assert 'For theory or surveys' in prompt and 'at most one actionable suggestion' in prompt
             assert 'direct answer' in prompt and 'matched control' in prompt and 'observation unit' in prompt
+            assert 'check interaction' in prompt and 'leave the test inconclusive' in prompt
             assert 'SOURCE e10\nWe tested' in prompt and 'Unseen' not in prompt
             return {'claims': [claim(), claim('c2', 'e1'), claim('c3'), claim('c3'),
                                claim('c4', question_ids=['unknown'])], 'research_suggestions': []}
         assert 'Check this new reading' in prompt
+        assert 'cannot isolate the proposed effect' in prompt
         assert '"c3"' not in prompt and '"c4"' not in prompt
         return review('c1', 'c2', 'c3', 'c4')
 
@@ -326,3 +328,80 @@ def test_publisher_timeout_reuses_pdf_only_for_the_same_scope_and_verified_title
             reader.resolve_version(article, {**req, 'project_id': 'other'})
         renamed = {**resolved, 'title': 'Different paper'}
         assert recommendation_reader.official_fulltext(store, renamed, req, cached_only=True) is None
+
+
+@pytest.mark.parametrize('key', ['paper_id', 'paper_version', 'user_id', 'request_id'])
+def test_swapped_cache_result_is_isolated_without_retrying_the_model(paperqa, tmp_path, key):
+    data = reader_input()
+    options = {'paper': data['paper'], 'request': data['request'], 'cache_dir': tmp_path}
+    result = paper_analysis.analyze(**options)
+    saved, = tmp_path.glob('*.json')
+    saved.write_text(json.dumps({**result, key: 'different'}), encoding='utf8')
+    other = dict(options, request={**data['request'], 'request_id': 'second'})
+    bad, good = paper_analysis.analyze_many([options, other])
+    assert bad['status'] == 'failed' and bad['warnings'] == ['input_or_cache_failure:ValueError']
+    assert good['status'] == 'unavailable' and good['request_id'] == 'second'
+    assert len(list(tmp_path.glob('*.started'))) == 2
+
+
+def test_crashed_read_requires_explicit_attempt_and_keeps_prior_record(paperqa, tmp_path):
+    data = reader_input()
+    options = {'paper': data['paper'], 'request': data['request'], 'cache_dir': tmp_path}
+    paper_analysis.analyze(**options)
+    saved, = tmp_path.glob('*.json')
+    saved.rename(tmp_path / 'interrupted.tmp')
+    with pytest.raises(RuntimeError, match='already started'):
+        paper_analysis.analyze(**options)
+    new = paper_analysis.analyze(**options, cache_attempt='user-retry')
+    assert not new['cache']['reused'] and new['status'] == 'unavailable'
+    assert paper_analysis.analyze(**options, cache_attempt='user-retry')['cache']['reused']
+    assert len(list(tmp_path.glob('*.started'))) == 2
+
+
+@pytest.mark.parametrize('mode', ['unknown_version', 'parse_only', 'over_budget', 'no_budget', 'truncated'])
+def test_reading_limitations_retain_diagnostics_and_never_invent_an_answer(paperqa, tmp_path, monkeypatch, mode):
+    data = reader_input()
+    path = tmp_path / 'input.pdf'
+    path.write_bytes(b'%PDF-1.7\nfixture\n%%EOF')
+    if mode == 'unknown_version':
+        data['paper']['paper_version'] = ''
+    with closing(Store(tmp_path)) as store, closing(replay(store, lambda *_: pytest.fail('unexpected call'), 1)) as client:
+        if mode == 'no_budget':
+            client.calls = 1
+        if mode == 'truncated':
+            async def read(*args, **kwargs):
+                raise ValueError('Truncated/incomplete model output')
+
+            monkeypatch.setattr(paperqa_reading, 'read', read)
+        result = paper_analysis.analyze(data['paper'], data['request'], path=path, cache_dir=tmp_path,
+            client=None if mode == 'parse_only' else client, max_characters=1 if mode == 'over_budget' else 120000)
+    warning = {'unknown_version': 'paper_version_unknown', 'parse_only': 'model_reading_not_run',
+               'over_budget': 'input_budget_exceeded', 'no_budget': 'model_budget_exhausted',
+               'truncated': 'model_output_truncated'}[mode]
+    assert any(warning in w for w in result['warnings']), result['warnings']
+    assert not result['claims'] and not result['research_suggestions']
+    assert bool(result['evidence']) == (mode != 'unknown_version')
+
+
+@pytest.mark.parametrize('scan', ['partial', 'failed'])
+def test_scan_review_exposes_only_verified_page_count_and_reports_missing_text(paperqa, tmp_path, monkeypatch, scan):
+    from neuroei import visual_review
+
+    data = reader_input()
+    path = tmp_path / 'scan.pdf'
+    path.write_bytes(b'%PDF-1.7\nfixture\n%%EOF')
+    monkeypatch.setattr(visual_review, 'pdf_visual_policy', lambda _: 'test')
+    monkeypatch.setattr(paper_analysis, 'parse_docling', lambda *a, **kw: {
+        'scan_pages': 3, 'document_id': 'scan', 'warnings': [], 'parser': {}, 'evidence': []})
+    monkeypatch.setattr(paper_analysis, 'scan_pdf_records', lambda *_: [])
+    def review(path, regions, questions, client):
+        assert [r['page_no'] for r in regions] == [1, 2, 3]
+        return [{'status': 'needs_human_verification' if scan == 'partial' else 'failed'}]
+
+    monkeypatch.setattr(visual_review, 'review_pdf_regions', review)
+    result = paper_analysis.analyze(data['paper'], data['request'], path=path, cache_dir=tmp_path)
+    assert not result['evidence'] and not result['claims']
+    if scan == 'partial':
+        assert result['reading_scope']['scan_visual_coverage'] == {'pages': 3, 'reviewed': 1}
+    else:
+        assert 'scan_no_readable_text' in result['warnings']
