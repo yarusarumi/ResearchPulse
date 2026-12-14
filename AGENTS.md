@@ -10,7 +10,8 @@
 
 - 每次改功能前先查看下表和现有用例。明确要保护的用户行为、出错时的后果以及合适的验证层次。修复缺陷时优先用原用例复现，缺少覆盖再增加最小回归。
 - 同一行为在一个地方维护核心断言。输入不同而预期规则相同的用例用参数化。只有涉及真实接口、进程、浏览器或持久化边界时才增加跨层验证。合并重复用例前核对其独有的失败条件。
-- 复用 `tests/recommendation_samples.py` 和 `tests/feishu_samples.py` 的模拟数据。数据目录使用 pytest 的临时路径。外部模型、飞书、文献服务和 SMTP 使用本地替身，不触发真实付费调用或邮件投递。回放私有资料只在本机只读进行，不提交数据或截图。
+- 每个功能维护一套可重复回放的输入、外部响应与预期行为，优先扩展下表对应的用例。复用 `tests/recommendation_samples.py`、`tests/feishu_samples.py` 和 `tests/model_samples.py`。数据目录使用 pytest 的临时路径。只提交合成数据和必要的公开元数据，禁止提交私人日报、令牌、真实会话、邮箱、模型请求日志或本机数据库。
+- 回放时重新生成请求，在模型 HTTP 发送前或 Codex 启动前核对问题、证据、身份、预算等关键字段，再返回固定响应，执行真实解析、校验和保存。缓存不匹配直接失败，禁止自动访问实际模型、飞书、文献服务和 SMTP。请求、版本或证据变化时同时检查旧缓存能否继续使用，不要用一次成功输出覆盖旧的失败用例。
 - 修改后运行关联用例。交付前检查整套回归，并列明未运行的部分。新增功能域或验证入口变化时同步更新此表。保留实际失败场景，避免靠重复断言或用例数量衡量覆盖。
 
 ## 用例分工
@@ -23,7 +24,13 @@
 | 模型调用、额度切换、取消与结构化输出 | `test_ai_backend.py`、`test_codex_model_client.py` |
 | 飞书授权、来源读取和图片缓存 | `test_feishu_user_auth.py`、`test_feishu_image_progress.py` |
 | 项目背景生成、批次续跑和精确引用 | `test_project_brief.py`、`test_project_understanding_resume.py` |
+| 项目编辑、导入修订、方向停启和排程、删除保护及历史 | `test_workspace_replay.py` |
+| Markdown、手工媒体、公众号正文、视频字幕及版本关联 | `test_import_replay.py` |
+| 方向生成、检索词缓存、日报日期、手动选段和图片转写 | `test_workflow_replay.py` |
 | 来源设置、检索补查、论文身份与全文版本 | `test_literature_preferences.py`、`test_discovery_adaptive.py`、`test_discovery_codex.py`、`test_openalex_pdf.py` |
+| 内置期刊与会议索引、arXiv、PubMed 精确补查 | `test_source_replay.py` |
+| 摘要审查、模型异常、长文选段、PDF 页码、跨论文综合 | `test_model_replay.py` |
+| HTML 表格、PMC、补充材料、证据溯源与数字核验 | `test_readers_replay.py` |
 | 推荐快照、补读、综合、引文显示与反馈版本 | `test_recommendation_events.py` |
 | 每日调度、邮件格式、失败补发和并发去重 | `test_project_daily_automation.py` |
 | 工作台接口与浏览器、历史检索、原文加载和窄屏操作 | `test_desktop_codex_portal.py` 及同名 `.cjs` |
@@ -32,7 +39,9 @@
 
 ## 运行
 
-在项目根目录使用带开发依赖的 Python。日常运行 `python -m pytest -q`，查看用例运行 `python -m pytest --collect-only -q`。浏览器检查需要 Windows、Edge、Node.js 和可被 Node 解析的 Playwright。完整回归在 PowerShell 中执行以下命令。
+在项目根目录使用带开发依赖的 Python。每次功能改动后运行 `python -m pytest --fast -q`。快速模式会收集新增用例，排除标有 `process` 的真实进程与浏览器检查，屏蔽外部连接、真实 SMTP 和子进程，只允许本轮临时 HTTP 服务器。它降低测试口令计算成本，关闭临时 SQLite 库的同步刷盘，缩短测试服务器的退出等待。正常运行不改变这些设置。
+
+用 `python -m pytest --collect-only -q -m process` 核对快速模式之外的测试。新增功能先为核心行为提供快速回放，只有确实依赖独立进程的部分才标注 `@pytest.mark.process`。交付前在 Windows 上使用 Edge、Node.js 和可被 Node 解析的 Playwright 运行完整回归。
 
 ```powershell
 $env:NEUROEI_BROWSER_TESTS = '1'
@@ -41,3 +50,7 @@ python -m pytest -q --durations=6
 ```
 
 浏览器测试使用隔离的临时研究台。可选设置 `NEUROEI_QA_SCREENSHOTS` 指向本机的截图目录。模拟回归不验证第三方服务当日是否可用，也不评价推荐论文的科研价值。检索质量另见 `benchmarks/recommendation/`。
+
+## 来源样本维护
+
+期刊候选表在 `src/neuroei/journal_catalog.json`，保存正式刊名及已核对的 ISSN。离线样本 `tests/fixtures/crossref_journals.json` 每行依次保存用户输入、Crossref 论文登记刊名、查询 ISSN、样本 DOI。首批于 2026-12-14 按刊号逐项核对。新增时用公开的 Crossref `/works` 记录确认刊名、ISSN 和 DOI 属于同一篇论文，独立更新样本，保留别名和容易混淆的相邻来源。无须缓存全文和作者资料。预印本需要同时核对类型和登记平台，bioRxiv、medRxiv 共用 DOI 前缀。

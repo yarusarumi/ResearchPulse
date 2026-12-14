@@ -1,0 +1,168 @@
+"""Exercise model request construction and response validation with no live credentials."""
+import json
+from contextlib import closing
+
+import httpx
+import pytest
+from model_samples import replay_client
+from recommendation_samples import empty, request, sample_analysis
+
+from neuroei import codex_model_client, discovery_fulltext_review, recommendation_reader
+from neuroei.config import LLMConfig
+from neuroei.discovery_contract import Candidate, RecommendationRequest
+from neuroei.discovery_review import apply_abstract_review
+from neuroei.discovery_review_provider import FlashAbstractReviewer, replay_abstract_review
+from neuroei.llm import ModelFailure
+from neuroei.paper_analysis import check_reading, parse_provider_reading
+from neuroei.paperqa_reading import reading_materials, source_chunks
+from neuroei.recommendation_events import run_event
+from neuroei.recommendation_synthesis import synthesize_recommendations
+from neuroei.store import Store
+
+
+def synthetic_papers():
+    return [Candidate(paper_id='arxiv:' + number, arxiv_id=number, paper_version='v1', versions=['v1'],
+                      title=title, abstract=f'We evaluate predictive control in {title}.',
+                      fulltext_links=[f'https://arxiv.org/pdf/{number}v1'], original_links=[], sources=[],
+                      authors=[], doi=None, venue=None, published_at=None, date_basis=None)
+            for number, title in [('2610.90001', 'simulated mazes'), ('2610.90002', 'physical mazes')]]
+
+
+@pytest.mark.parametrize('fault,reason', [
+    ('timeout', 'model_timeout'), (402, 'model_balance_insufficient'), (429, 'model_service_unavailable'),
+    ('broken_json', None),
+])
+def test_review_failure_cannot_be_replayed_as_an_empty_recommendation(tmp_path, fault, reason):
+    def fail(system, payload):
+        assert payload['papers'] and payload['questions']
+        if fault == 'timeout':
+            raise httpx.ReadTimeout('fixture')
+        if fault == 'broken_json':
+            return httpx.Response(200, text='{')
+        return httpx.Response(fault)
+
+    with closing(Store(tmp_path)) as store, closing(replay_client(store, fail, calls=1)) as client:
+        reviewer = FlashAbstractReviewer(client, max_calls=1)
+        with pytest.raises(ModelFailure) as error:
+            reviewer(RecommendationRequest.model_validate(request()), synthetic_papers())
+        assert error.value.reason == reason
+        assert client.calls == 1 and reviewer.decision is None and reviewer.audit[0]['status'] == 'failed'
+
+
+def test_abstract_replay_binds_each_paper_and_refuses_stale_inputs(tmp_path):
+    req = RecommendationRequest.model_validate(request())
+    papers = synthetic_papers()
+    first, second = papers
+
+    def review(system, payload):
+        assert 'ReviewBatch' in system and payload['questions'] == request()['research_questions']
+        assert [p['abstract'] for p in payload['papers']] == [p.abstract for p in papers]
+        # A quote from the first paper cannot justify a recommendation for the second.
+        return {'papers': [{'paper_id': p.paper_id, 'applicability': 'direct', 'question_ids': ['q1'],
+                            'applicability_reason': '使用预测控制', 'method_quote': 'predictive control',
+                            'assumptions_quote': 'simulated mazes', 'condition_differences': '仅模拟环境',
+                            'transfer_suggestion': '测试未见迷宫'} for p in papers]}
+
+    with closing(Store(tmp_path)) as store, closing(replay_client(store, review, calls=1)) as client:
+        reviewer = FlashAbstractReviewer(client, max_calls=1)
+        result = reviewer(req, papers)
+        assert [e['paper_id'] for e in result['paper_errors']] == [second.paper_id]
+        rows, _ = apply_abstract_review(req, papers, [{'paper_id': p.paper_id} for p in papers], result)
+        assert [r['paper_id'] for r in rows] == [first.paper_id]
+        assert replay_abstract_review(req, papers, reviewer.audit[0]) == result
+        changed = first.model_copy(update={'abstract': 'Revised abstract'})
+        with pytest.raises(ValueError, match='input mismatch'):
+            replay_abstract_review(req, [changed, second], reviewer.audit[0])
+        assert client.calls == 1
+
+
+def test_pdf_evidence_through_saved_synthesis(tmp_path, monkeypatch):
+    req = RecommendationRequest.model_validate({**request(), 'max_recommendations': 2})
+    question = req.research_questions[0]
+    papers = synthetic_papers()
+    pages = {p.title: f'The controller was tested in {p.title}.' for p in papers}
+    monkeypatch.setattr(recommendation_reader, 'official_fulltext', lambda store, paper, req: paper['title'])
+    monkeypatch.setattr(discovery_fulltext_review, '_selected_pages', lambda title, stop: {3: pages[title]})
+
+    def respond(system, payload):
+        if 'FulltextReview' in system:
+            assert payload['questions'] == [{'id': 'q1', 'description': question.description}]
+            quote = pages[payload['title']]
+            assert payload['pages'] == [{'page_no': 3, 'text': quote}]
+            return {'supports': [{'question_id': 'q1', 'page_no': n, 'quote': quote} for n in (3, 7)]}
+        assert 'Synthesis' in system and payload['questions'] == {'q1': question.description}
+        for key, paper in zip(('s1', 's2'), papers, strict=True):
+            claim = payload['claims'][key]
+            assert claim['paper_id'] == paper.paper_id
+            evidence, = claim['evidence']
+            assert evidence['pages'] == [3] and evidence['quote'] == pages[paper.title]
+        return {'insights': [{'question_id': 'q1', 'category': 'comparison', 'claim_refs': ['s1', 's2'],
+                              'text': text, 'conditions_and_limits': '实验环境不同'}
+                             for text in ('模拟和实体迷宫都测试了控制器。', '控制成功率提升了 42%。')]}
+
+    with closing(Store(tmp_path)) as store, closing(replay_client(store, respond, calls=3)) as client:
+        reviewer = discovery_fulltext_review.FulltextCandidateReviewer(store, client)
+        raw = req.model_dump(mode='json')
+        recommendations = [{'paper_id': p.paper_id, 'question_ids': ['q1'], 'basis': 'abstract',
+                            'ranking_basis': {}, 'reason': 'fixture', 'source_refs': {'q1': question.source_refs}}
+                           for p in papers]
+        discovery = {**empty(raw), 'candidates': [p.model_dump() for p in papers],
+                     'recommendations': recommendations}
+
+        def analyze(paper, _):
+            refs, status = reviewer(req, Candidate.model_validate(paper), ['q1'])
+            assert status == 'evidence_found'
+            ref, = refs['q1']
+            # Replay PaperQA output at the native claim parser, including a non-submitted block.
+            record = {'evidence_id': 'e1', 'text': ref['text'], 'provenance': [{'page_no': ref['page_no']}],
+                      'paper_id': paper['paper_id'], 'paper_version': ref['paper_version'],
+                      'document_id': ref['url'], 'block_id': 'paragraph'}
+            claims = [{'claim_id': cid, 'text': '控制器在迷宫中接受测试。', 'kind': 'paper_conclusion',
+                       'sections': ['findings'], 'question_ids': ['q1'], 'experimental': True,
+                       'conditions': {}, 'supports': [{'evidence_id': eid}]}
+                      for cid, eid in [('c1', 'e1'), ('c2', 'missing')]]
+            reading, invalid = parse_provider_reading(json.dumps({'claims': claims, 'research_suggestions': []}),
+                                                      selected_records=[record])
+            assert [row['index'] for row in invalid] == [1]
+            accepted, rejected, sections = check_reading(reading.as_reading(['q1']), [record], {'q1'})
+            assert not rejected and sections['findings'] == ['c1']
+            return {**sample_analysis(), **sections, 'paper_id': paper['paper_id'], 'status': 'completed',
+                    'paper_version': ref['paper_version'], 'claims': accepted, 'evidence': [record],
+                    'reading_scope': {'documents': [ref['url']]}, 'warnings': []}
+
+        event = run_event(store, raw, user_id=req.user_id, projects=[req.project_id],
+                          discover=lambda _: discovery, analyze=analyze,
+                          synthesize=lambda r, a: synthesize_recommendations(r, a, client))
+        assert client.calls == 3
+        saved = store.get('recommendation_event', event['event_id'])['synthesis']
+        assert saved['status'] == 'partial'
+        insight, = saved['insights']
+        assert insight['text'] == '模拟和实体迷宫都测试了控制器。'
+        assert [r['paper_id'] for r in insight['references']] == [p.paper_id for p in papers]
+
+
+def test_codex_long_paper_adds_only_requested_material_that_fits(tmp_path, monkeypatch):
+    questions = request()['research_questions']
+    blocks = [{'evidence_id': 'intro', 'section': 'Introduction', 'text': 'Controller overview.'},
+              {'evidence_id': 'table', 'section': 'Evaluation', 'label': 'table',
+               'text': 'Held-out test results.', 'provenance': [{'page_no': 5}]},
+              {'evidence_id': 'appendix', 'section': 'Appendix', 'text': 'Long appendix. ' * 100}]
+    initial = {'records': blocks[:1], 'chunks': source_chunks(blocks[:1])}
+
+    def run(prompt, schema, images):
+        assert schema['title'] == 'SectionRouting' and not images
+        _, user = json.loads(prompt.split('\n\n', 1)[1])
+        payload = json.loads(user['content'])
+        assert payload['questions'] == {'q1': questions[0]['description']}
+        table, = [e for e in payload['catalog'] if e['kind'] == 'table']
+        assert table['pages'] == [5, 5] and table['id'] == 'f1'
+        return '{"routes":[{"question_id":"q1","locator_ids":["unknown","f1","s3"]}]}', {}
+
+    monkeypatch.setattr(codex_model_client, 'codex_login_ready', lambda _: True)
+    with closing(Store(tmp_path)) as store:
+        client = codex_model_client.CodexModelClient(LLMConfig(request_attempts=1, schema_repair_attempts=0),
+                                                     store, 'routing', runner=tmp_path / 'offline.exe')
+        monkeypatch.setattr(client, '_run', run)
+        selected = reading_materials(blocks, initial, client=client, questions=questions, max_characters=80)
+        assert selected['records'] == blocks[:2] and client.calls == 1
+        assert selected['material_strategy']['routing']['locators'] == {'q1': ['f1', 's3']}

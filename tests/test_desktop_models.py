@@ -12,7 +12,6 @@ from neuroei.config import LLMConfig
 from neuroei.llm import ModelFailure
 from neuroei.store import Store
 
-
 pytestmark = pytest.mark.skipif(os.name != 'nt', reason='Requires real Windows DPAPI')
 
 
@@ -27,6 +26,7 @@ def profile(tmp_path, monkeypatch):
     return profile
 
 
+@pytest.mark.process
 def test_deepseek_only_uses_dpapi_key_after_new_process(profile, tmp_path, monkeypatch):
     key = 'example-local-only-key'
     assert desktop_models.load(profile)['backend'] == 'sol-high'

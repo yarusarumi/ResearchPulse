@@ -8,16 +8,18 @@ from pathlib import Path
 
 import httpx
 import pytest
+from feishu_samples import identity, member, oauth_env, tokens  # noqa: F401
 
 from neuroei import feishu_folders, feishu_user_auth
 from neuroei.portal import make_server
 from neuroei.store import Store
-from feishu_samples import identity, member, oauth_env, tokens  # noqa: F401
 
 
+@pytest.mark.process
+@pytest.mark.usefixtures('oauth_env')
 @pytest.mark.skipif(os.environ.get('NEUROEI_BROWSER_TESTS') != '1', reason='Opt-in Playwright release gate')
 @pytest.mark.parametrize('desktop', [False, True], ids=['hosted', 'loopback'])
-def test_feishu_onboarding(oauth_env, monkeypatch, tmp_path, desktop):
+def test_feishu_onboarding(monkeypatch, tmp_path, desktop):
     url = 'https://example.feishu.cn/drive/folder/journal'
     entries = [
         {'token': 'recent', 'type': 'docx', 'readable': True, 'path': ['近期日报'], 'parents': []},
@@ -68,7 +70,7 @@ def test_feishu_onboarding(oauth_env, monkeypatch, tmp_path, desktop):
             result = subprocess.run(
                 ['node', str(Path(__file__).with_name('feishu_onboarding.cjs')), root,
                  'loopback' if desktop else 'hosted'],
-                capture_output=True, encoding='utf-8', errors='replace', timeout=90,
+                capture_output=True, encoding='utf-8', errors='replace', timeout=90, check=False,
             )
             assert result.returncode == 0, result.stdout + result.stderr
             assert [row['feishu'] for row in store.list('research_project')] == [

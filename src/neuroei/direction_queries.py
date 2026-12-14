@@ -9,6 +9,7 @@ from pydantic import Field, StringConstraints, field_validator
 from .config import StrictModel
 from .directions import optional
 from .models import now
+from .sources import _ensure_local_phrase_query
 
 SEARCH_POLICY_VERSION = 'direction-search-v4'  # v4: strict bioRxiv terms/dates and English shortlist queries
 Query = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)]
@@ -33,6 +34,7 @@ class EnglishQueries(StrictModel):
                 raise ValueError('English public search terms required')
             if len(value.split()) > 6 or re.search(r'[^a-zA-Z0-9 \-()/]', value):
                 raise ValueError('Use short plain search phrases')
+            _ensure_local_phrase_query(value)
         return list(dict.fromkeys(values))
 
 
@@ -44,6 +46,13 @@ def resolve_direction_queries(client, store, direction):
     digest = hashlib.sha256(json.dumps(basis, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:20]
     key = direction['direction_id'] + ':' + digest
     cached = optional(store, 'direction_query_plan', key)
+    if cached and cached['origin'] == 'translated_public_topic':
+        try:
+            EnglishQueries(queries=cached['queries'])
+        except ValueError:
+            # Keep the old immutable record and replace only invalid translations.
+            key += ':plain'
+            cached = optional(store, 'direction_query_plan', key)
     if cached:
         return {**cached, 'reused': True}
     if all(text.isascii() and re.search(r'[a-zA-Z]{2}', text) for text in provided):

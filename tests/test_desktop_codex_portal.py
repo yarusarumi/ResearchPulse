@@ -136,11 +136,12 @@ def test_scoped_literature_settings_use_auth_and_saved_scope(codex_portal):
         assert project_state['sources'] == [source]
 
 
+@pytest.mark.process
 @pytest.mark.skipif(os.environ.get('NEUROEI_BROWSER_TESTS') != '1', reason='opt-in desktop browser test')
 def test_codex_login_and_model_picker_in_edge(codex_portal):
     _, browser_url, calls, saves, _ = codex_portal
     script = Path(__file__).with_suffix('.cjs')
-    result = subprocess.run(['node', str(script), browser_url], capture_output=True, text=True,
+    result = subprocess.run(['node', str(script), browser_url], capture_output=True, text=True, check=False,
                             encoding='utf-8', errors='replace', timeout=70)
     assert result.returncode == 0, result.stdout + result.stderr
     assert len(calls) == 2

@@ -2,9 +2,12 @@
 import subprocess
 import sys
 
+import pytest
+
 from neuroei import desktop_codex
 
 
+@pytest.mark.process
 def test_catalog_reads_active_account_and_all_visible_model_pages(tmp_path, monkeypatch):
     runner = tmp_path / 'codex.exe'
     runner.touch()
