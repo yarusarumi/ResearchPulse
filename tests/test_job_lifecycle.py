@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 
+import httpx
 import pytest
 from feishu_samples import member
 from recommendation_samples import empty, request, sample_analysis, sample_candidate
@@ -148,6 +149,129 @@ def test_unresolvable_recommended_paper_cannot_be_counted_as_completed(project):
     result = recover_analysis(store, event['event_id'], user_id=owner['user_id'], projects=[pid], analyze=finished)
     assert len(result['analyses']) == 1 and result['analyses'][0]['status'] == 'completed'
     assert result['status'] == 'partial' and result['reason'] == 'analysis_incomplete'
+
+
+def test_failed_reader_setup_does_not_consume_a_retry_or_rewrite_earlier_attempt(project):
+    store, owner, pid = project
+    event = two_papers(store, owner, pid)
+    task = {'action': 'reading_recovery', 'event_id': event['event_id']}
+    jobs.enqueue(store, owner, task)
+
+    def unavailable(job):
+        raise OSError('service starting')
+
+    def run(factory):
+        execute = worker.execution(store, sources=None, ranker_factory=None, reader_factory=factory)
+        return jobs.process_one(store, execute=execute)
+
+    failed = run(unavailable)
+    assert failed['reason'] == 'worker_failed'
+    retry = jobs.enqueue(store, owner, task)
+    assert retry['status'] == 'queued' and retry['job_id'] != failed['job_id']
+    assert jobs.enqueue(store, owner, task)['job_id'] == retry['job_id']
+
+    class Reader:
+        __call__ = staticmethod(finished)
+
+        def close(self):
+            pass
+
+    assert run(lambda job: Reader())['status'] == 'completed'
+    assert store.get('recommendation_job', failed['job_id']) == failed
+
+
+@pytest.mark.parametrize('failure', [RuntimeError, KeyboardInterrupt])
+def test_failed_discovery_retry_preserves_the_original_source_plan(project, monkeypatch, failure):
+    store, owner, pid = project
+    req = delivery(store, owner, pid)
+    runs = [{'source': name, 'status': 'failed', 'count': 0, 'query': 'robot control', 'truncated': False,
+             'fetched_at': STAMP, 'coverage_complete': False} for name in ('arxiv', 'pubmed_exact')]
+    audit = {'source_overrides': {'web-fallback': False}, 'custom_venues': ['fixture']}
+    first = run_event(store, req, user_id=owner['user_id'], projects=[pid],
+                      discover=lambda r: {**empty(r), 'status': 'failed', 'source_runs': runs, 'audit': audit})
+    task = {'action': 'discovery_recovery', 'event_id': first['event_id']}
+    calls = []
+
+    def rediscover(request, sources, **options):
+        current = next(j for j in store.list('recommendation_job') if j['status'] == 'processing')
+        progress = jobs.jobs_with_progress(store, [current], worker_ready=True)[0]['progress']
+        calls.append((options['source_names'], options['source_overrides'], sources.venues, progress['stage']))
+        if len(calls) == 1:
+            raise failure
+        return empty(request)
+
+    monkeypatch.setattr(worker, 'discover_direction', rediscover)
+    sources = SimpleNamespace(configure_custom_venues=lambda names: setattr(sources, 'venues', names))
+    run = worker.execution(store, sources=sources, ranker_factory=lambda *a: None,
+                           reader_factory=lambda job: SimpleNamespace(close=lambda: None),
+                           web_factory=lambda *a: pytest.fail('disabled web provider'))
+    prior = jobs.enqueue(store, owner, task)
+    if failure is KeyboardInterrupt:
+        with pytest.raises(KeyboardInterrupt):
+            jobs.process_one(store, execute=run)
+        jobs.reconcile_interrupted(store)
+    else:
+        assert jobs.process_one(store, execute=run)['status'] == 'failed'
+    saved = store.get('recommendation_event', first['event_id'])
+    assert saved['discovery'] == first['discovery']
+    assert jobs.enqueue(store, owner, task)['job_id'] != prior['job_id']
+    assert jobs.process_one(store, execute=run)['status'] == 'completed'
+    assert calls == [(('arxiv',), audit['source_overrides'], ['fixture'], 'searching')]*2
+    assert store.get('recommendation_discovery_revision', first['event_id']+':0') == first
+
+
+def test_cancellation_during_version_lookup_preserves_the_version_and_skips_reading(project):
+    store, owner, pid = project
+    event = two_papers(store, owner, pid, unresolved=True)
+    calls = []
+
+    def resolve(paper, req):
+        return {**paper, 'paper_version': 'v2', 'versions': ['v2']}
+
+    def read(paper, req):
+        calls.append(paper['paper_id'])
+        return finished(paper, req)
+
+    read.resolve_version = resolve
+    key = event['event_id']
+    stopped = recover_analysis(store, key, user_id=owner['user_id'], projects=[pid], analyze=read,
+        should_stop=lambda: bool(store.get('recommendation_event', key).get('version_checks')))
+    assert stopped['reason'] == 'canceled' and calls == [sample_candidate()['paper_id']]
+    assert stopped['version_checks'][0]['status'] == 'resolved'
+    resumed = recover_analysis(store, key, user_id=owner['user_id'], projects=[pid], analyze=read)
+    assert resumed['status'] == 'completed' and calls[-1] == 'doi:second'
+    assert len(resumed['version_checks']) == 1
+
+
+@pytest.mark.parametrize('outcome,reason', [
+    ('wrong-paper', 'version_evidence_invalid'), ('unresolved', 'version_evidence_unavailable'),
+    ('http', 'official_source_unavailable'), ('timeout', 'version_source_error'),
+])
+def test_recovery_rejects_unverified_versions_without_losing_valid_readings(project, outcome, reason):
+    store, owner, pid = project
+    event = two_papers(store, owner, pid, unresolved=True)
+
+    def resolve(paper, req):
+        if outcome == 'wrong-paper':
+            return {**paper, 'title': 'Another study', 'paper_version': 'v2', 'versions': ['v2']}
+        if outcome == 'http':
+            httpx.Response(503, request=httpx.Request('GET', 'https://publisher.invalid')).raise_for_status()
+        if outcome == 'timeout':
+            raise TimeoutError
+        return paper
+
+    def read(paper, req):
+        if paper['paper_id'] == 'doi:second':
+            pytest.fail('unverified version reached reader')
+        return finished(paper, req)
+
+    read.resolve_version = resolve
+    result = recover_analysis(store, event['event_id'], user_id=owner['user_id'], projects=[pid], analyze=read)
+    assert result['status'] == 'partial' and result['version_checks'][0]['reason'] == reason
+    if outcome == 'http':
+        assert result['version_checks'][0]['http_status'] == 503
+    assert result['discovery'] == event['discovery'] and len(result['analyses']) == 1
+    assert result['errors'] == [{'paper_id': 'doi:second', 'reason': 'paper_version_unresolved'}]
 
 
 def test_historical_report_does_not_hide_papers_recommended_in_a_later_window(project):

@@ -168,14 +168,17 @@ def _update_synthesis(event, synthesize):
         event['synthesis'] = {'status': 'failed', 'reason': 'synthesis_failed', 'insights': []}
 
 
-def _complete_event(store, event, *, discover, analyze=None, should_stop=None, synthesize=None, on_progress=None):
+def _complete_event(store, event, *, discover, analyze=None, should_stop=None, synthesize=None, on_progress=None,
+                    rediscover=False):
     request, key, user_id = event['input'], event['event_id'], event['user_id']
     try:
-        saved_discovery = event.get('discovery')
+        saved_discovery = None if rediscover else event.get('discovery')
         result = DiscoveryResult.model_validate(saved_discovery if saved_discovery is not None else
                                                 discover(request)).model_dump(mode="json")
         if (result["request_id"], result["user_id"]) != (request["request_id"], user_id):
             raise ValueError("Discovery request mismatch")
+        if rediscover:
+            event.update(reason='processing', errors=[])
         event["discovery"] = result
         store.put("recommendation_event", key, event)
         if should_stop and should_stop():
@@ -208,6 +211,8 @@ def _complete_event(store, event, *, discover, analyze=None, should_stop=None, s
                     raise ValueError('Recommendation question evidence mismatch')
             if analyze:
                 resolve_paper_version(store, event, paper, analyze)
+                if should_stop and should_stop():
+                    break
                 if paper['paper_version'] not in paper['versions']:
                     event['errors'].append({'paper_id': paper['paper_id'], 'reason': 'paper_version_unresolved'})
                 else:
@@ -275,6 +280,17 @@ def has_resolvable_versions(event, *, open_access=False):
                for p in event['discovery']['candidates'])
 
 
+def _start_recovery(store, event, revision, attempt, **changes):
+    # Claim and checkpoint together: an interrupted write must not consume a retry.
+    key = event['event_id']
+    with store.transaction() as db:
+        if not db.execute('INSERT OR IGNORE INTO objects VALUES (?,?,?)',
+                          (revision, f'{key}:{attempt}', json.dumps(event))).rowcount:
+            raise ValueError('Recovery already claimed; inspect its checkpoint')
+        event.update(status='processing', **changes)
+        db.execute("UPDATE objects SET body=? WHERE kind='recommendation_event' AND id=?", (json.dumps(event), key))
+
+
 def recover_discovery(store, key, *, user_id, projects, directions=(), discover, analyze=None, should_stop=None):
     """Retry explicit unsuccessful discovery while retaining every previous attempt."""
     event = store.get('recommendation_event', key)
@@ -286,15 +302,11 @@ def recover_discovery(store, key, *, user_id, projects, directions=(), discover,
             or (old and ((old['recommendations'] and not only_unresolved_recommendations(event))
                          or old['status'] == 'completed'))):
         raise ValueError('Only unsuccessful discovery without paper results can be retried')
-    with store.transaction() as db:
-        claimed = db.execute('INSERT OR IGNORE INTO objects VALUES (?,?,?)',
-            ('recommendation_discovery_revision', f'{key}:{attempts}', json.dumps(event))).rowcount
-    if not claimed:
-        raise ValueError('Discovery recovery already claimed; inspect its checkpoint')
-    event.update(status='processing', reason='recovering_discovery', discovery=None, errors=[],
-                 discovery_recovery_attempts=attempts+1)
-    store.put('recommendation_event', key, event)
-    recovered = _complete_event(store, event, discover=discover, analyze=analyze, should_stop=should_stop)
+    # Keep the source plan until a validated replacement is ready, even on a hard restart.
+    _start_recovery(store, event, 'recommendation_discovery_revision', attempts,
+                    reason='recovering_discovery', discovery_recovery_attempts=attempts+1)
+    recovered = _complete_event(store, event, discover=discover, analyze=analyze, should_stop=should_stop,
+                                rediscover=True)
     recovered['discovery_recovered_at'] = datetime.now(UTC).isoformat()
     store.put('recommendation_event', key, recovered)
     return recovered
@@ -332,14 +344,8 @@ def recover_analysis(store, key, *, user_id, projects, directions=(), analyze, m
         pending = [p for p in pending if p['paper_version'] in p['versions']]
     if not pending:
         raise ValueError('论文版本尚未核实，暂不能补读；请先核对原始论文资料。')
-    # INSERT establishes a cross-process claim before the first explicit callback.
-    with store.transaction() as db:
-        inserted = db.execute('INSERT OR IGNORE INTO objects VALUES (?,?,?)',
-                              ('recommendation_revision', f'{key}:{attempts}', json.dumps(event))).rowcount
-    if not inserted:
-        raise ValueError('Recovery already claimed; inspect its checkpoint')
-    event.update(analyses=kept, recovery_attempts=attempts+1, status='processing', reason='recovering')
-    store.put('recommendation_event', key, event)
+    _start_recovery(store, event, 'recommendation_revision', attempts,
+                    reason='recovering', analyses=kept, recovery_attempts=attempts+1)
     if report:
         report(0, len(pending))
     for done, paper in enumerate(pending, 1):
@@ -347,6 +353,8 @@ def recover_analysis(store, key, *, user_id, projects, directions=(), analyze, m
             break
         event['errors'] = [e for e in event['errors'] if e['paper_id'] != paper['paper_id']]
         resolve_paper_version(store, event, paper, analyze)
+        if should_stop and should_stop():
+            break
         if paper['paper_version'] not in paper['versions']:
             event['errors'].append({'paper_id': paper['paper_id'], 'reason': 'paper_version_unresolved'})
         else:

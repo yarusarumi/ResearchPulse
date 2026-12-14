@@ -637,10 +637,11 @@ def recover_readings(store, event_id, user_id, *, reader_factory, discover=None,
             recovered = recover_discovery(store, event_id, user_id=user_id, projects=projects,
                                           directions=directions, discover=discover, analyze=reader, should_stop=should_stop)
         for job in store.list('recommendation_job'):
-            if job.get('event_id') == event_id and job['user_id'] == user_id:
+            if (job.get('event_id') == event_id and job['user_id'] == user_id
+                    and job['action'] not in ('reading_recovery', 'discovery_recovery') and job['status'] != 'canceled'):
                 store.audit(job['job_id'], {'event': 'discovery_recovered' if discover else 'reading_recovered', 'previous_status': job['status'],
                                              'previous_reason': job['reason']})
-                job.update(status=recovered['status'], reason=recovered['reason'], ended_at=now())
+                job.update(status=recovered['status'], reason=recovered['reason'], ended_at=job.get('ended_at') or now())
                 persist_job(store, job)
         return recovered
     finally:

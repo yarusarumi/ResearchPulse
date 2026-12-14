@@ -1,5 +1,6 @@
 """Model-free CPU ranking features on the trusted server; only compact JSON returns locally."""
 import base64
+import itertools
 import json
 import os
 import re
@@ -66,13 +67,16 @@ def _validated_result(body, *, job_id, profile_version, paper_versions, mapping_
 
 def rank_remote(profile, papers, mapping, *, release, job_id, resume_only=False):
     mapping = validate_mapping(profile, mapping)
-    if not re.fullmatch(r'[a-zA-Z0-9_-]+', release) or not re.fullmatch(r'rankjob-[a-f0-9]{32}', job_id):
+    if (not isinstance(release, str) or not re.fullmatch(r'[a-zA-Z0-9_-]+', release)
+            or not isinstance(job_id, str) or not re.fullmatch(r'rankjob-[a-f0-9]{32}', job_id)):
         raise ValueError('Explicit safe ranking job/release required')
     if type(resume_only) is not bool:
         raise ValueError('Explicit ranking resume mode required')
+    paper_ids = {p.paper_id for p in papers}
+    if len(paper_ids) != len(papers):
+        raise ValueError('Ranking requires unique paper IDs')
     payload = _job_payload(profile, papers, mapping, release=release, job_id=job_id)
     paper_versions = [[p.paper_id, p.version] for p in papers]
-    paper_ids = {p.paper_id for p in papers}
     data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     directory = ROOT + '/data/workflow-rank-jobs'
     job_path = directory + '/' + job_id + '.json'
@@ -170,7 +174,7 @@ def rank_remote(profile, papers, mapping, *, release, job_id, resume_only=False)
                     arguments = command.rstrip(b'\0').split(b'\0')
                     live = (any(arg.rsplit(b'/', 1)[-1] == b'workflow_ranker.py' for arg in arguments)
                             and any(a == b'--job' and b == job_path.encode('utf-8')
-                                    for a, b in zip(arguments, arguments[1:], strict=False)))
+                                    for a, b in itertools.pairwise(arguments)))
                 # The worker may have committed its result between the first read and the process check.
                 try:
                     return result(sftp)
@@ -204,8 +208,12 @@ def rank_remote(profile, papers, mapping, *, release, job_id, resume_only=False)
         if rc and body['status'] == 'completed':
             raise ValueError('Ranking terminal status and process exit disagree')
         return body
-    except Exception as exc:
-        return {'status': 'awaiting_result' if dispatched and not terminal_observed else 'failed', 'job_id': job_id,
+    except (ValueError, KeyError, OSError, EOFError, paramiko.SSHException, paramiko.SFTPError) as exc:
+        # A lost connection while observing an existing worker says nothing about its outcome.
+        transport_lost = isinstance(exc, (OSError, EOFError, paramiko.SSHException, paramiko.SFTPError)) and not (
+            isinstance(exc, (FileNotFoundError, PermissionError, paramiko.AuthenticationException)))
+        pending = (dispatched and not terminal_observed) or ((resume_only or dispatched) and transport_lost)
+        return {'status': 'awaiting_result' if pending else 'failed', 'job_id': job_id,
                 'llm_requests': 0, 'error_type': type(exc).__name__}
     finally:
         ssh.close()

@@ -368,6 +368,11 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
             # A queued attempt canceled before it reached an event must not consume the user's retry.
             while row := db.execute("SELECT body FROM objects WHERE kind='recommendation_job' AND id=?", (key,)).fetchone():
                 prior = json.loads(row[0])
+                # A recovery changes its key once it claims the event. A terminal job
+                # at this same key stopped before the claim (e.g. reader startup).
+                if action != 'progress' and prior['status'] in ('failed', 'partial', 'canceled'):
+                    key = sha256((key+':restart-unclaimed-recovery').encode()).hexdigest()[:32]
+                    continue
                 if prior['status'] != 'canceled' or prior.get('event_id') or prior.get('started_at'):
                     break
                 key = sha256((key+':restart-canceled-review').encode()).hexdigest()[:32]
@@ -518,7 +523,7 @@ def jobs_with_progress(store, jobs, *, worker_ready, clock=None):
             progress.update(checkpoint)
             updated_at = progress.pop('updated_at', None)
             if event:
-                discovery = event.get('discovery')
+                discovery = None if event.get('reason') == 'recovering_discovery' else event.get('discovery')
                 total = len(discovery['recommendations']) if discovery else 0
                 done = min(total, len(event['analyses']) + len(event['errors']))
                 if event['status'] != 'processing' or (discovery and done == total):
