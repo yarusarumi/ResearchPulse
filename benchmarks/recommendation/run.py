@@ -1,8 +1,8 @@
 """Run the current production abstract review against fixed public papers."""
 import argparse
+import json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
-import json
 from pathlib import Path
 from time import monotonic
 
@@ -17,7 +17,12 @@ from neuroei.readers import bge_cpu
 from neuroei.recommendation_worker import RequestRanker, discovery_review_config
 from neuroei.store import Store
 
-CASES = Path(__file__).with_name("cases-v1.json")
+if __package__:
+    from .fetch import suite
+else:
+    from fetch import suite
+
+
 K = 3
 
 
@@ -55,6 +60,8 @@ class FixedSource:
 
 def grade(recommendations, labels):
     ids = [row["paper_id"] for row in recommendations]
+    if len(ids) > K or len(ids) != len(set(ids)) or not set(ids) <= labels.keys():
+        raise ValueError("Expected at most three distinct eligible paper IDs")
     false_direct = [
         row["paper_id"] for row in recommendations
         if (row.get("applicability_review") or {}).get("applicability") == "direct"
@@ -67,7 +74,9 @@ def grade(recommendations, labels):
     ndcg = metrics["ndcg_at_3"]
     # False direct claims hurt beyond their lower graded relevance.
     score = 100 * ndcg * (1 - len(false_direct) / K)
-    return {"ndcg_at_3": round(ndcg, 4), "direct_at_3": sum(labels[pid] >= 2 for pid in ids),
+    return {"ndcg_at_3": round(ndcg, 4), "direct_at_3": sum(
+                labels[row["paper_id"]] >= 2 and (row.get("applicability_review") or {}).get("applicability") == "direct"
+                for row in recommendations),
             "false_direct": false_direct, "score": round(score, 2)}
 
 
@@ -146,9 +155,20 @@ def run_case(case, as_of, papers, encoder, output, replay):
         store.close()
 
 
+def validate_snapshot(data, snapshot):
+    if snapshot["cases_version"] != data["version"] or set(snapshot["papers"]) != set(data["papers"]):
+        raise ValueError("Case/snapshot version or pool mismatch")
+    for pid, version in data["papers"].items():
+        row = snapshot["papers"][pid]
+        if (row["version"] != version or row["paper_id"] != "arxiv:"+pid
+                or not row["url"].endswith("/abs/"+pid+version)):
+            raise ValueError(f"Snapshot paper identity mismatch: {pid}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, required=True)
+    parser.add_argument("--suite", choices=["v1", "v2"], default="v1")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--model", type=Path)
     inputs.add_argument("--replay-scores", type=Path)
@@ -156,14 +176,11 @@ def main():
     parser.add_argument("--case", action="append", help="Only run selected cases")
     parser.add_argument("--workers", type=int, default=2)
     args = parser.parse_args()
-    data = read(CASES)
+    data = suite(args.suite)
     snapshot = read(args.snapshot)
-    if snapshot["cases_version"] != data["version"]:
-        raise ValueError("Case/snapshot version mismatch")
-    if {pid: p["version"] for pid, p in snapshot["papers"].items()} != data["papers"]:
-        raise ValueError("arXiv snapshot does not match all frozen paper versions")
+    validate_snapshot(data, snapshot)
     cases = [case for case in data["cases"] if not args.case or case["id"] in args.case]
-    if not cases:
+    if not cases or (args.case and set(args.case) != {case["id"] for case in cases}):
         parser.error("No matching cases")
     args.output.mkdir(parents=True, exist_ok=True)
     encoder = None
@@ -183,7 +200,7 @@ def main():
                 entry = task.result()
                 all_results.append(entry)
                 print(case_id, entry["score"], entry["direct_at_3"], entry["false_direct"], entry["seconds"], flush=True)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - preserve failures and finish unrelated questions
                 errors[case_id] = str(exc)
                 print(case_id, "ERROR", errors[case_id], flush=True)
     summary = {"cases_version": data["version"], "backend": ai_backend.selected(),
@@ -192,7 +209,7 @@ def main():
     grouped = {"all": all_results, **{split: [row for row in all_results if row["split"] == split]
                                     for split in ("development", "holdout")}}
     for split, rows in grouped.items():
-        if rows:
+        if rows and not errors:
             summary[split] = round(sum(row["score"] for row in rows) / len(rows), 2)
     summary["questions"] = [{key: row[key] for key in ("id", "score", "ndcg_at_3", "direct_at_3", "false_direct",
                                                        "seconds", "model_calls")}

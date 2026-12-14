@@ -11,6 +11,7 @@ import time
 from collections import Counter
 from contextlib import closing
 from datetime import UTC, datetime
+from decimal import Decimal
 from importlib.metadata import version
 from pathlib import Path
 from typing import Literal
@@ -35,6 +36,26 @@ def numeric_values(text):
     # Digits in identifiers (world2vec, TD-MPC2, DreamerV3) are not experimental quantities.
     prose = re.sub(r"(?<![A-Za-z0-9_])[A-Za-z][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*(?![A-Za-z0-9_])", "", text)
     return numeric_literals(prose)
+
+
+# Reject a direct unit contradiction, without guessing units in unlabelled table cells.
+_QUANTITY_UNITS = re.compile(
+    r"(?<![A-Za-z0-9_.])([+-]?\d+(?:\.\d+)?)\s*-?\s*"
+    r"(个百分点|百分[点點]|[%％]|毫秒|秒|比特|字节|"
+    r"(?:percentage\s+points?|percent|milliseconds?|ms|seconds?|s|bits?|bytes?|[KMGT]i?B)(?![A-Za-z]))")
+_UNIT_ALIASES = {"个百分点": "pp", "百分点": "pp", "百分點": "pp", "％": "%", "percent": "%",
+                 "毫秒": "ms", "millisecond": "ms", "秒": "s", "second": "s", "比特": "bit", "字节": "byte"}
+
+
+def explicit_units(text):
+    pairs = set()
+    for value, unit in _QUANTITY_UNITS.findall(text.replace("−", "-")):
+        if unit.startswith("percentage"):
+            unit = "pp"
+        elif unit in ("milliseconds", "seconds", "bits", "bytes"):
+            unit = unit[:-1]
+        pairs.add((Decimal(value), _UNIT_ALIASES.get(unit, unit)))
+    return pairs
 
 
 # Narrow check for explicitly reported seed exceptions. Free-text result semantics
@@ -232,11 +253,16 @@ def reading_schema(question_ids, evidence_ids=None):
     return schema
 
 
+def _unique_evidence(records):
+    counts = Counter(r["evidence_id"] for r in records)
+    return {r["evidence_id"]: r for r in records if counts[r["evidence_id"]] == 1}
+
+
 def check_condition_supports(provider, contexts, records):
     """Validate each explicitly linked condition before merging into public supports."""
     from .paperqa_reading import resolve_context_citations
 
-    evidence = {r["evidence_id"]: r for r in records}
+    evidence = _unique_evidence(records)
     kept, rejected = [], []
     for claim in provider.claims:
         errors = []
@@ -528,7 +554,7 @@ async def retrieve_paperqa(records, questions, *, embedding_model_path=None):
 
 def check_reading(reading, records, question_ids):
     """Literal binding checks only; leave comparisons and statistical semantics for review."""
-    evidence = {r["evidence_id"]: r for r in records}
+    evidence = _unique_evidence(records)
     accepted, rejected = [], []
     duplicated = {c.claim_id for c in reading.claims if sum(x.claim_id == c.claim_id for x in reading.claims) > 1}
     for claim in reading.claims:
@@ -557,6 +583,10 @@ def check_reading(reading, records, question_ids):
                 errors.append("literal_missing_from_bound_quotes")
         if numeric_values(claim.text) - source_numbers:
             errors.append("claim_number_not_in_bound_quotes")
+        source_units = explicit_units("\n".join(quotes))
+        reported = explicit_units("\n".join([claim.text, *filter(None, claim.conditions.values())]))
+        if {value for value, _ in reported - source_units} & {value for value, _ in source_units}:
+            errors.append("claim_unit_conflicts_with_bound_quotes")
         required = {"dataset", "task", "training", "evaluation", "comparator", "metric", "statistical_unit"}
         if claim.experimental and not required.issubset(claim.conditions):
             errors.append("experimental_condition_fields_missing")
@@ -621,7 +651,7 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
     visual_policy = pdf_visual_policy(client) if is_pdf else None
     directory = Path(cache_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    config = {"reader": "paper-analysis-v7.6", "gate_version": "literal-and-seed-scope-v5",
+    config = {"reader": "paper-analysis-v7.6", "gate_version": "literal-units-and-seed-scope-v6",
                 "reading": "paperqa-atomic-claims-field-grounding-v3",
               "citation_gate": "native-scope-unique-exact-numeric-v6",
               "provider_schema": "atomic-provider-claims-v1",

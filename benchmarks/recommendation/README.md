@@ -44,3 +44,38 @@ python benchmarks/recommendation/compare.py --snapshot snapshot.json --baseline 
 | v5 融合排序，仓库与更新后的便携版逐题一致 | 94.00 | 84.99 | 26 | 0 |
 
 仓库改动前后的输出逐题相同。旧便携版的 Q02 从 85.80 升到 100，Q03 从 40.81 升到 86.59，其他题得分不变。Q03 的误报退出了前三。此回放固定了摘要判断，无法衡量检索召回、重新调用模型后的准确率和深读质量。多问题选择与错误证据隔离另见 `tests/test_recommendation_quality.py`。
+
+## v2 扩展题库与离线基线
+
+v2 复用 v1 全部条目，追加 24 题、30 篇版本固定的公开预印本。合计 34 题，22 道开发题、12 道留出题，91 篇论文，共 253 对相关性标注。四道题的候选都不足以直接回答。新增问题由 Codex 依据预印本研究条件编写，逐题记录一个相近但条件不符的候选及理由。没有使用私人科研记录，标签待研究者复核。留出题与开发题可能共享论文。
+
+从仓库根目录把 `PYTHONPATH` 设为 `src`。以下两条命令离线运行，使用新文件名存档。
+
+```powershell
+python benchmarks/recommendation/offline.py --output title-baseline.json
+python benchmarks/reading/evaluate.py --output reading-calibration.json
+```
+
+题名基线用固定检索词和 BM25，只读取题名及发表日期。2026-12-14 的 30 道有直接答案的题目平均 nDCG@3 为 0.7553，11 道有答案的留出题为 0.8403。在设置了困难负例的 24 题中，有 7 题的指定负例进入前三。这个数衡量词面误召回，不能当作模型误判率。四道无直接答案的题只保留候选次序，模型是否正确拒答需另测。
+
+需要更新外部摘要快照时，用 `fetch.py --suite v2 snapshot-v2.json` 按版本抓取，不下载 PDF。需要另跑模型时在原有 `run.py` 和 `compare.py` 命令中加入 `--suite v2`。未指定时保留 v1。两个推理入口 `--model` 和 `--replay-scores` 都会调用摘要审查模型。整套对比要求每题恰好出现一次，标签调整记入结果的 `*_relabelled`。旧缓存 Q02 的 2406.10454 曾标为 2，重算时采用 v1 文件中的 1。
+
+## 单篇深读评测
+
+`benchmarks/reading/cases-v1.json` 固定 8 篇论文的版本、原文页码、问题和每题两项必查证据。校准命令只测试引文与数字、单位的绑定。首轮 8 条受支持样例全部通过，8 条故意篡改数字或单位的样例全部拦截。不能据此推断分析内容的语义正确率。
+
+正式评审先让研究台按每题问题生成独立深读。输入文件 `analyses.json` 以 R01 至 R08 为键，值为 `paper_analysis.analyze` 保存的单篇结果。评审者对照原文独立填写模板，保留输入指纹，禁止更换评审对象。
+
+```powershell
+python benchmarks/reading/evaluate.py --analyses analyses.json --output review.json
+python benchmarks/reading/evaluate.py --analyses analyses.json --review review.json --output scores.json
+```
+
+| 指标 | 评审口径 |
+| --- | --- |
+| 事实准确性 | 逐条核对原文，将 `correct` 设为布尔值。结论、条件和适用范围都正确才计入。分母为该篇实际主张数。 |
+| 证据完整性 | `points` 填写该条证据实际覆盖的 `method`、`scope` 或空列表。只计正确且引文绑定到本论文版本的主张，取覆盖点并集。 |
+| 研究启发性 | `insight` 取 0、1、2。依次对应空泛复述，指出具体差距，提出与当前问题相关且可证伪的新假设。 |
+| 实验可行性 | `feasibility` 取 0、1、2。依次对应无法执行，有操作但缺少对照或指标，具备可执行的干预、对照、观测单位和判断标准。 |
+
+建议必须关联正确且有证据的主张，否则两项建议分均为零。各项按篇归一后分别求平均，同时报告有效篇数。没有主张或建议时对应分数为空，证据缺失仍扣分。未完成人工评审时不生成正式质量分。

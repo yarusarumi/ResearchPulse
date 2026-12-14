@@ -1,0 +1,543 @@
+{
+  "version": "recommendation-v2",
+  "as_of": "2026-12-14T12:00:00+08:00",
+  "extra_versions": {
+    "2307.03172": "v3",
+    "2108.12409": "v2",
+    "2104.08691": "v2",
+    "2101.00190": "v1",
+    "2305.14314": "v1",
+    "2402.09353": "v6",
+    "2404.06654": "v3",
+    "2308.14508": "v2",
+    "2106.09685": "v2",
+    "2309.15217": "v2",
+    "2210.17323": "v2",
+    "2306.14048": "v3",
+    "2212.10496": "v1",
+    "2306.00978": "v6",
+    "2309.01431": "v2",
+    "2310.11511": "v1",
+    "2201.08239": "v3",
+    "2401.15884": "v3",
+    "2303.03378": "v1",
+    "2205.01917": "v2",
+    "2212.06817": "v2",
+    "2208.01618": "v1",
+    "2307.09288": "v2",
+    "2005.14165": "v4",
+    "2305.20050": "v1",
+    "2303.08774": "v6",
+    "2204.01691": "v2",
+    "2305.18290": "v3",
+    "2306.05685": "v4",
+    "2302.13971": "v1"
+  },
+  "cases": [
+    {
+      "id": "Q11",
+      "split": "development",
+      "question": "为同一个冻结基座维护多套任务参数时，如何通过低秩权重更新减少训练参数且不增加推理层数？关注与全量微调的对照。",
+      "queries": [
+        "low rank adaptation frozen weights",
+        "inference latency fine tuning"
+      ],
+      "labels": {
+        "2210.17323": 0,
+        "2302.13971": 0,
+        "2101.00190": 1,
+        "2104.08691": 1,
+        "2305.14314": 2,
+        "2106.09685": 3,
+        "2402.09353": 3
+      },
+      "hard_negative": {
+        "2101.00190": "前缀也可冻结主干，但训练的是连续前缀，不能证明低秩权重更新的效果。"
+      }
+    },
+    {
+      "id": "Q12",
+      "split": "development",
+      "question": "单卡微调大模型时，如何量化冻结的底座并经它反传到可训练适配器？需要训练显存或大模型微调的实测，单纯推理压缩不够。",
+      "queries": [
+        "quantized finetuning memory adapters",
+        "low rank four bit training"
+      ],
+      "labels": {
+        "2306.14048": 0,
+        "2311.04934": 0,
+        "2106.09685": 1,
+        "2402.09353": 1,
+        "2306.00978": 1,
+        "2210.17323": 1,
+        "2305.14314": 3
+      },
+      "hard_negative": {
+        "2306.00978": "权重量化用于部署，没有验证经冻结底座反传的微调方案。"
+      }
+    },
+    {
+      "id": "Q13",
+      "split": "holdout",
+      "question": "低秩适配落后于全量训练时，如何把权重幅值和方向分开更新，并在视觉语言或常识任务检验？",
+      "queries": [
+        "magnitude direction weight decomposition",
+        "low rank multimodal adaptation"
+      ],
+      "labels": {
+        "2101.00190": 0,
+        "2104.08691": 0,
+        "2205.01917": 0,
+        "2106.09685": 1,
+        "2305.14314": 1,
+        "2402.09353": 3
+      },
+      "hard_negative": {
+        "2106.09685": "给出低秩更新基线，但没有幅值与方向分解的对照。"
+      }
+    },
+    {
+      "id": "Q14",
+      "split": "development",
+      "question": "冻结语言模型做文本生成，连续前缀和软提示如何在少样本、跨域或不同模型大小下比较？",
+      "queries": [
+        "continuous prompt prefix frozen generation",
+        "soft prompt tuning scale transfer"
+      ],
+      "labels": {
+        "2208.01618": 0,
+        "2205.01917": 0,
+        "2302.13971": 0,
+        "2106.09685": 1,
+        "2005.14165": 1,
+        "2101.00190": 3,
+        "2104.08691": 3
+      },
+      "hard_negative": {
+        "2005.14165": "上下文少样本示例没有优化连续提示。"
+      }
+    },
+    {
+      "id": "Q15",
+      "split": "development",
+      "question": "长文问答的性能下降是因为证据位于上下文中间吗？需要改变证据位置的多文档问答或键值检索对照。",
+      "queries": [
+        "middle position key value retrieval",
+        "long context document question answering"
+      ],
+      "labels": {
+        "2306.14048": 0,
+        "2312.00752": 0,
+        "2311.04934": 0,
+        "2404.06654": 1,
+        "2308.14508": 1,
+        "2108.12409": 1,
+        "2307.03172": 3
+      },
+      "hard_negative": {
+        "2108.12409": "能外推至更长输入不代表能利用中间位置的证据。"
+      }
+    },
+    {
+      "id": "Q16",
+      "split": "holdout",
+      "question": "长上下文模型能找出一个隐藏词，是否也能处理多条线索或多跳依赖？如何测量有效长度而非声明窗口？",
+      "queries": [
+        "effective context length multiple needles",
+        "long context multi hop retrieval benchmark"
+      ],
+      "labels": {
+        "2401.13660": 0,
+        "2205.14135": 0,
+        "2312.00752": 0,
+        "2307.03172": 1,
+        "2108.12409": 1,
+        "2308.14508": 2,
+        "2404.06654": 3
+      },
+      "hard_negative": {
+        "2307.03172": "有位置干预，但不能替代多条线索与复杂度递增的测量。"
+      }
+    },
+    {
+      "id": "Q17",
+      "split": "development",
+      "question": "需要一个同时有中文、英文并覆盖长文摘要、问答或代码的多任务长上下文基准，便于分析不同任务的长度退化。",
+      "queries": [
+        "bilingual long context benchmark",
+        "Chinese English long document summarization code"
+      ],
+      "labels": {
+        "2104.08663": 0,
+        "2309.01431": 0,
+        "2108.12409": 0,
+        "2404.06654": 1,
+        "2307.03172": 1,
+        "2210.07316": 1,
+        "2308.14508": 3
+      },
+      "hard_negative": {
+        "2210.07316": "多语种文本嵌入基准并不能直接评估长文生成。"
+      }
+    },
+    {
+      "id": "Q18",
+      "split": "development",
+      "question": "生成时缓存容量有限，能否按历史注意力保留关键 token 并淘汰其他 KV？需要模型生成的吞吐或质量验证。",
+      "queries": [
+        "heavy hitter KV cache eviction",
+        "generative inference memory budget"
+      ],
+      "labels": {
+        "2306.00978": 0,
+        "2210.17323": 0,
+        "2211.17192": 0,
+        "2311.04934": 1,
+        "2205.14135": 1,
+        "2307.08621": 1,
+        "2306.14048": 3
+      },
+      "hard_negative": {
+        "2311.04934": "跨请求复用相同提示的缓存不能回答单请求的逐项淘汰。"
+      }
+    },
+    {
+      "id": "Q19",
+      "split": "holdout",
+      "question": "训练后在低比特下压缩大模型权重，如何用少量校准数据降低重建误差？希望比较激活感知和二阶近似方法。",
+      "queries": [
+        "post training quantization generative transformers",
+        "activation aware weight only compression"
+      ],
+      "labels": {
+        "2306.14048": 0,
+        "2106.09685": 0,
+        "1503.02531": 0,
+        "2205.14135": 0,
+        "2305.14314": 1,
+        "2306.00978": 3,
+        "2210.17323": 3
+      },
+      "hard_negative": {
+        "2305.14314": "低比特底座配合适配器训练，不能替代训练后的纯权重量化对照。"
+      }
+    },
+    {
+      "id": "Q20",
+      "split": "development",
+      "question": "没有标准答案时，怎样分别评估检索上下文的有效性、回答忠实度和问题相关性？",
+      "queries": [
+        "reference free RAG evaluation",
+        "faithfulness answer context relevance"
+      ],
+      "labels": {
+        "2104.08663": 0,
+        "2005.11401": 0,
+        "2210.07316": 0,
+        "2309.01431": 1,
+        "2306.05685": 1,
+        "2310.11511": 1,
+        "2309.15217": 3
+      },
+      "hard_negative": {
+        "2306.05685": "通用对话偏好评审没有拆开检索上下文与生成错误。"
+      }
+    },
+    {
+      "id": "Q21",
+      "split": "development",
+      "question": "检索结果含噪声、缺答案或错误事实时，怎样用受控任务评估模型拒答、信息整合与抗干扰能力？",
+      "queries": [
+        "retrieval augmented generation negative rejection noise robustness",
+        "counterfactual information integration benchmark"
+      ],
+      "labels": {
+        "2104.08663": 0,
+        "2005.11401": 0,
+        "2212.10496": 0,
+        "2309.15217": 1,
+        "2401.15884": 1,
+        "2310.11511": 1,
+        "2309.01431": 3
+      },
+      "hard_negative": {
+        "2401.15884": "检索纠错方法可以作为参照，不能代替多种输入扰动的诊断基准。"
+      }
+    },
+    {
+      "id": "Q22",
+      "split": "holdout",
+      "question": "遇到不相关的检索段落时，如何根据检索质量选择下一步检索或纠偏动作？希望同时比较检索前的自适应调用和检索后的质量门控。",
+      "queries": [
+        "corrective retrieval augmented generation",
+        "adaptive retrieval self reflection critique"
+      ],
+      "labels": {
+        "2309.15217": 0,
+        "2004.04906": 0,
+        "2212.10496": 0,
+        "2309.01431": 1,
+        "2005.11401": 1,
+        "2401.15884": 3,
+        "2310.11511": 3
+      },
+      "hard_negative": {
+        "2005.11401": "常规检索增强生成不等同于按质量选择补救动作。"
+      }
+    },
+    {
+      "id": "Q23",
+      "split": "development",
+      "question": "缺少领域相关性标签时，怎样用假想文档作为查询中介做零样本稠密检索？需要多任务的检索结果。",
+      "queries": [
+        "zero shot dense retrieval hypothetical document",
+        "relevance labels query generation"
+      ],
+      "labels": {
+        "2005.11401": 0,
+        "2004.12832": 0,
+        "2107.05720": 0,
+        "2112.09118": 1,
+        "2104.08663": 1,
+        "2004.04906": 1,
+        "2212.10496": 3
+      },
+      "hard_negative": {
+        "2112.09118": "无监督对比学习没有检验假想文档这一步。"
+      }
+    },
+    {
+      "id": "Q24",
+      "split": "development",
+      "question": "在开放域问答中，第一阶段召回应选单向量双编码器、词项扩展还是多向量后交互？需要看到检索指标与成本取舍。",
+      "queries": [
+        "passage retrieval dense sparse expansion",
+        "late interaction efficient ranking"
+      ],
+      "labels": {
+        "2005.11401": 0,
+        "2309.15217": 0,
+        "2212.10496": 1,
+        "2112.09118": 1,
+        "2107.05720": 2,
+        "2104.08663": 2,
+        "2004.12832": 3,
+        "2004.04906": 3
+      },
+      "hard_negative": {
+        "2005.11401": "下游生成质量无法单独归因于第一阶段召回。"
+      }
+    },
+    {
+      "id": "Q25",
+      "split": "holdout",
+      "question": "把自然语言目标分解为机械臂能执行的技能时，怎样联合估计语义相关性和当前状态下动作可行性？",
+      "queries": [
+        "language robot skills affordances",
+        "grounding feasible actions task planning"
+      ],
+      "labels": {
+        "2201.08239": 0,
+        "2205.01917": 0,
+        "2406.09246": 0,
+        "2303.03378": 1,
+        "2307.15818": 1,
+        "2212.06817": 1,
+        "2204.01691": 3
+      },
+      "hard_negative": {
+        "2303.03378": "多模态输入有助于感知环境，但不能直接证明技能可供性评分有效。"
+      }
+    },
+    {
+      "id": "Q26",
+      "split": "development",
+      "question": "把机器人控制与视觉语言预训练结合后，能否把网络知识迁移到未见对象或指令？区分直接输出动作与只生成高层计划。",
+      "queries": [
+        "vision language action web knowledge robotic control",
+        "open generalist manipulation transfer"
+      ],
+      "labels": {
+        "2205.01917": 0,
+        "2201.08239": 0,
+        "2303.03378": 1,
+        "2212.06817": 1,
+        "2204.01691": 1,
+        "2406.09246": 2,
+        "2504.16054": 2,
+        "2307.15818": 3
+      },
+      "hard_negative": {
+        "2205.01917": "图文预训练的分类表现无法说明机械臂的动作迁移效果。"
+      }
+    },
+    {
+      "id": "Q27",
+      "split": "development",
+      "question": "怎样比较实机操作数据的任务多样性、采集环境和跨机器人复用性？需要公开数据集及其在操作任务上的验证。",
+      "queries": [
+        "robot manipulation in the wild dataset",
+        "cross embodiment robot learning diverse trajectories"
+      ],
+      "labels": {
+        "2206.08686": 0,
+        "2303.03378": 0,
+        "2212.06817": 1,
+        "2405.12213": 2,
+        "2310.08864": 3,
+        "2403.12945": 3,
+        "2308.12952": 3
+      },
+      "hard_negative": {
+        "2212.06817": "大规模实机策略可作为数据量参照，但摘要未说明开放其采集数据供跨实验室复用。"
+      }
+    },
+    {
+      "id": "Q28",
+      "split": "holdout",
+      "question": "真实移动双臂需要一边移动一边协作操作。全身遥操作示教能否提升自主执行？关注底盘与双臂操作的联合评测。",
+      "queries": [
+        "mobile bimanual whole body teleoperation",
+        "real world imitation learning joint control"
+      ],
+      "labels": {
+        "2206.08686": 0,
+        "2307.15818": 0,
+        "2611.06475": 0,
+        "2304.13705": 1,
+        "2406.10454": 1,
+        "2410.13126": 1,
+        "2401.02117": 3
+      },
+      "hard_negative": {
+        "2304.13705": "固定工位双臂动作分块没有测试移动底盘与手臂联合控制。"
+      }
+    },
+    {
+      "id": "Q29",
+      "split": "development",
+      "question": "如何用偏好对直接优化语言模型策略，避免单独训练奖励模型再做在线强化学习？需要明确的优化目标和偏好对照。",
+      "queries": [
+        "direct preference optimization classification loss",
+        "language model alignment without reinforcement learning"
+      ],
+      "labels": {
+        "2302.13971": 0,
+        "2303.08774": 0,
+        "2005.14165": 0,
+        "2307.09288": 1,
+        "2305.20050": 1,
+        "2306.05685": 1,
+        "2305.18290": 3
+      },
+      "hard_negative": {
+        "2305.20050": "逐步监督训练奖励模型，不能作为省去奖励模型的证据。"
+      }
+    },
+    {
+      "id": "Q30",
+      "split": "development",
+      "question": "数学推理中，逐步监督和只监督最终答案哪个更能帮奖励模型识别正确解？需要有步骤级人工反馈和推理评估。",
+      "queries": [
+        "process supervision outcome reward models",
+        "mathematical reasoning human feedback steps"
+      ],
+      "labels": {
+        "2303.08774": 0,
+        "2005.14165": 0,
+        "2307.09288": 0,
+        "2201.08239": 0,
+        "2305.18290": 1,
+        "2306.05685": 1,
+        "2305.20050": 3
+      },
+      "hard_negative": {
+        "2305.18290": "偏好对优化没有控制推理步骤级与结果级的监督差异。"
+      }
+    },
+    {
+      "id": "Q31",
+      "split": "holdout",
+      "question": "自动评测开放式回答时，如何量化裁判模型的位置、长度和自我偏好偏差，并以人类选择作对照？",
+      "queries": [
+        "judge position verbosity bias",
+        "human preference chatbot evaluation"
+      ],
+      "labels": {
+        "2305.18290": 0,
+        "2309.01431": 0,
+        "2305.20050": 0,
+        "2303.08774": 0,
+        "2305.14314": 1,
+        "2309.15217": 1,
+        "2306.05685": 3
+      },
+      "hard_negative": {
+        "2309.15217": "检索忠实度与裁判的呈现顺序偏差是不同问题。"
+      }
+    },
+    {
+      "id": "Q32",
+      "split": "development",
+      "question": "找同一训练预算下将动作扩散和动作分块在真实移动双臂上交叉对比的研究，要求摘要同时报告移动失败率与双臂失败率。",
+      "queries": [
+        "mobile bimanual diffusion policy controlled comparison",
+        "action chunking failure rate"
+      ],
+      "labels": {
+        "2206.08686": 0,
+        "2611.06475": 0,
+        "2401.02117": 1,
+        "2304.13705": 1,
+        "2303.04137": 1,
+        "2405.07503": 1,
+        "2410.13126": 1
+      },
+      "hard_negative": {
+        "2401.02117": "有移动双臂，但摘要没有指定训练预算和两类失败率的交叉对照。"
+      }
+    },
+    {
+      "id": "Q33",
+      "split": "development",
+      "question": "是否有中英双语长文问答实验，同时固定检索段落、交叉操纵证据位置与 KV 淘汰预算，并提供两因素交互效应？",
+      "queries": [
+        "bilingual context position KV cache eviction",
+        "long context interaction effect"
+      ],
+      "labels": {
+        "2108.12409": 0,
+        "2309.15217": 0,
+        "2401.13660": 0,
+        "2307.03172": 1,
+        "2308.14508": 1,
+        "2306.14048": 1,
+        "2404.06654": 1
+      },
+      "hard_negative": {
+        "2306.14048": "有 KV 选择策略，没有要求的双语位置干预实验。"
+      }
+    },
+    {
+      "id": "Q34",
+      "split": "holdout",
+      "question": "找一项只更换检索器、冻结生成器并以人工核查的中文引文错误为终点，报告多随机种子置信区间的对照实验。",
+      "queries": [
+        "Chinese retrieval citation accuracy human evaluation",
+        "controlled generator confidence intervals"
+      ],
+      "labels": {
+        "2306.05685": 0,
+        "2004.04906": 0,
+        "2310.11511": 1,
+        "2309.15217": 1,
+        "2309.01431": 1,
+        "2104.08663": 1,
+        "2005.11401": 1
+      },
+      "hard_negative": {
+        "2310.11511": "直接提到引用质量，但摘要没有给出固定生成器的中文人工核查试验。"
+      }
+    }
+  ]
+}

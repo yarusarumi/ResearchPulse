@@ -1,0 +1,114 @@
+[
+  {
+    "id": "R01",
+    "paper_id": "arxiv:2106.09685",
+    "paper_version": "v2",
+    "source": "https://arxiv.org/pdf/2106.09685v2#page=2",
+    "question": "部署多个任务适配器时，合并权重对推理开销有什么影响？",
+    "required": {
+      "method": "合并权重的线性条件",
+      "scope": "延迟比较对象为全量微调模型"
+    },
+    "quote": "merge the trainable matrices with the frozen weights when deployed, introducing no inference latency compared to a fully fine-tuned model",
+    "supported": "部署时可将训练矩阵合入冻结权重。",
+    "contradiction": "合并矩阵可提升 40% 的吞吐。"
+  },
+  {
+    "id": "R02",
+    "paper_id": "arxiv:2305.14314",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/2305.14314v1#page=2",
+    "question": "双重量化减少的究竟是哪部分开销？",
+    "required": {
+      "method": "再次量化的是量化常数",
+      "scope": "按参数计的平均节省量及单位"
+    },
+    "quote": "quantizes the quantization constants, saving an average of about 0.37 bits per parameter",
+    "supported": "再次量化量化常数，平均每个参数节约约 0.37 比特。",
+    "contradiction": "每个参数平均节省 0.37 GB。"
+  },
+  {
+    "id": "R03",
+    "paper_id": "arxiv:2307.03172",
+    "paper_version": "v3",
+    "source": "https://arxiv.org/pdf/2307.03172v3#page=2",
+    "question": "向文档前后都添加查询，能否同样改善两种检索任务？",
+    "required": {
+      "method": "查询放置方式及对照",
+      "scope": "分别交代合成键值与多文档问答的结果"
+    },
+    "quote": "enables near-perfect performance on the synthetic key-value task, but minimally changes trends in multi-document QA",
+    "supported": "在合成键值任务上接近完美，多文档问答的趋势变化很小。",
+    "contradiction": "多文档问答准确率上升 20%。"
+  },
+  {
+    "id": "R04",
+    "paper_id": "arxiv:2404.06654",
+    "paper_version": "v3",
+    "source": "https://arxiv.org/pdf/2404.06654v3#page=6",
+    "question": "怎样从一系列长度评测中得到模型有效上下文长度？",
+    "required": {
+      "method": "基准模型及参考长度",
+      "scope": "以超过阈值的最大实测长度区分有效与标称长度"
+    },
+    "quote": "We use the performance of Llama2-7b model at the 4K context length as the threshold.",
+    "supported": "阈值取自 Llama2-7b 在 4K 上下文下的表现。",
+    "contradiction": "阈值是在 8192 个词元下测得的。"
+  },
+  {
+    "id": "R05",
+    "paper_id": "arxiv:2303.04137",
+    "paper_version": "v5",
+    "source": "https://arxiv.org/pdf/2303.04137v5#page=3",
+    "question": "在滚动控制中如何利用上一轮动作预测？",
+    "required": {
+      "method": "旧预测如何进入下一轮推理",
+      "scope": "区分预测窗口、实际执行与重新观测"
+    },
+    "quote": "warm-starting the next inference setup with previous action sequence prediction",
+    "supported": "前一次的动作序列预测可用于下一轮推理的热启动。",
+    "contradiction": "每次固定执行 93 步。"
+  },
+  {
+    "id": "R06",
+    "paper_id": "arxiv:2304.13705",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/2304.13705v1#page=2",
+    "question": "分块预测时怎样减少相邻动作的跳变？",
+    "required": {
+      "method": "重叠预测的聚合方式",
+      "scope": "查询频率和闭环反馈的作用"
+    },
+    "quote": "we propose temporal ensembling, which queries the policy more frequently and averages across the overlapping action chunks",
+    "supported": "时间集成增加查询频率，对重叠的动作分块求平均。",
+    "contradiction": "重叠动作固定做 42 次平均。"
+  },
+  {
+    "id": "R07",
+    "paper_id": "arxiv:2211.17192",
+    "paper_version": "v2",
+    "source": "https://arxiv.org/pdf/2211.17192v2#page=2",
+    "question": "推测解码怎么纠正首次拒绝？候选全接受后如何处理？",
+    "required": {
+      "method": "拒绝时调整采样分布",
+      "scope": "全部接受时补一个词元"
+    },
+    "quote": "an adjusted distribution to fix the first one that was rejected, or to add an additional one if they are all accepted",
+    "supported": "第一次拒绝时从调整后的分布补采样，全部通过时再加一个词元。",
+    "contradiction": "所有候选通过后无条件额外采样 12 个词元。"
+  },
+  {
+    "id": "R08",
+    "paper_id": "arxiv:2306.05685",
+    "paper_version": "v4",
+    "source": "https://arxiv.org/pdf/2306.05685v4#page=5",
+    "question": "怎么识别评审模型的回答顺序偏好？",
+    "required": {
+      "method": "交换回答次序并检查判决",
+      "scope": "区分位置偏好、一致性和人工正确性"
+    },
+    "quote": "Consistency is the percentage of cases where a judge gives consistent results when swapping the order of two assistants.",
+    "supported": "一致性统计的是对换回答顺序后判决一致的样本比例。",
+    "contradiction": "人工正确率为 99.4%。"
+  }
+]

@@ -1,17 +1,29 @@
 """Fetch the version-pinned public arXiv test abstracts without downloading PDFs."""
 import argparse
-from datetime import datetime, timezone
 import json
-from pathlib import Path
 import re
 import time
 import xml.etree.ElementTree as ET
+from datetime import UTC, datetime
+from pathlib import Path
 
 import httpx
 
 CASES = Path(__file__).with_name("cases-v1.json")
 URL = "https://export.arxiv.org/api/query"
 NS = {"a": "http://www.w3.org/2005/Atom"}
+
+
+def suite(version):
+    data = json.loads(CASES.read_text(encoding="utf-8"))
+    if version == "v1":
+        return data
+    extension = json.loads(CASES.with_name("cases-v2.json").read_text(encoding="utf-8"))
+    if version != "v2" or data["papers"].keys() & extension["extra_versions"].keys():
+        raise ValueError("Invalid suite or conflicting pinned paper versions")
+    return {"version": extension["version"], "as_of": extension["as_of"],
+            "papers": {**data["papers"], **extension["extra_versions"]},
+            "cases": data["cases"] + extension["cases"]}
 
 
 def read_batch(client, ids, as_of):
@@ -37,8 +49,9 @@ def read_batch(client, ids, as_of):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--suite", choices=["v1", "v2"], default="v1")
     args = parser.parse_args()
-    fixture = json.loads(CASES.read_text(encoding="utf-8"))
+    fixture = suite(args.suite)
     expected = fixture["papers"]
     ids = [pid + version for pid, version in sorted(expected.items())]
     papers = {}
@@ -50,7 +63,7 @@ def main():
     if {pid: row["version"] for pid, row in papers.items()} != expected:
         raise ValueError("arXiv result does not match the exact frozen paper versions")
     result = {"cases_version": fixture["version"], "source": URL, "papers": papers,
-              "fetched_at": datetime.now(timezone.utc).isoformat()}
+              "fetched_at": datetime.now(UTC).isoformat()}
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
