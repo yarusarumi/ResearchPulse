@@ -34,12 +34,12 @@ def _identity(item):
 def related_identifiers(text):
     """Declared links, not verified scientific equivalence or paper publication dates."""
     identifiers = set()
-    for doi in re.findall(r'(?i)\b10\.\d{4,9}/[^\s<>"\]]+', text):
-        identifiers.add(('doi', doi.rstrip('.,;:，。；：）)')))
-    for arxiv in re.findall(r'(?i)(?:arxiv:|arxiv\.org/(?:abs|html|pdf)/)(\d{4}\.\d{4,5}(?:v\d+)?)', text):
-        identifiers.add(('arxiv', arxiv))
-    return [{'kind': kind, 'value': value.lower() if kind == 'doi' else value}
-            for kind, value in sorted(identifiers)]
+    for doi in re.findall(r'\b10\.\d{4,9}/[^\s<>"\]，。；：）]+', text):
+        identifiers.add(('doi', doi.rstrip('.,;:)').lower()))
+    for arxiv in re.findall(r'(?i)(?:arxiv:\s*|arxiv\.org/(?:abs|html|pdf)/)'
+                            r'(\d{4}\.\d{4,5}(?:v\d+)?)(?![A-Za-z0-9_])', text):
+        identifiers.add(('arxiv', arxiv.lower()))
+    return [{'kind': kind, 'value': value} for kind, value in sorted(identifiers)]
 
 
 def save_media(store, payload, *, origin='user_supplied'):
@@ -79,21 +79,29 @@ def save_media(store, payload, *, origin='user_supplied'):
 
 
 def load_media(store, user, direction_id, version_id):
-    direction = load_direction(store, user, direction_id)
+    return _media_version(store, load_direction(store, user, direction_id), version_id)
+
+
+def _media_version(store, direction, version_id):
     body = store.get('media_version', version_id)
     if (body['user_id'], body['direction_id']) != (direction['user_id'], direction['direction_id']):
         raise ValueError('Media owner or direction mismatch')
     return body
 
 
-def media_state(store, user, direction_id):
+def _current_media(store, user, direction_id):
     direction = load_direction(store, user, direction_id)
-    items = [store.get('media_version', p['version_id']) for p in store.list('media_current')
+    items = [_media_version(store, direction, p['version_id']) for p in store.list('media_current')
              if (p['user_id'], p['direction_id']) == (direction['user_id'], direction['direction_id'])]
     # Feed ingestion order is not publication order. Unknown publication dates
     # use the saved-version time without inventing a publication date.
     items.sort(key=lambda i: (datetime.fromisoformat(i['published_at'] or i['version_discovered_at']),
                               i['version_id']), reverse=True)
+    return direction, items
+
+
+def media_state(store, user, direction_id):
+    direction, items = _current_media(store, user, direction_id)
     fields = ('item_id', 'version_id', 'title', 'url', 'platform', 'kind', 'author', 'published_at',
               'discovered_at', 'version_discovered_at', 'content_scope', 'content_origin', 'paragraph_count',
               'segment_count', 'related_identifiers')
@@ -178,15 +186,11 @@ def collect_media_channel(store, payload, *, transport=None):
 
 
 def media_snapshot(store, user, direction_id, *, report_date=None):
-    state = media_state(store, user, direction_id)
-    items = []
-    for info in state['items']:
-        item = load_media(store, user, direction_id, info['version_id'])
-        discovered = datetime.fromisoformat(item['version_discovered_at']).astimezone(ZONE).date().isoformat()
-        # Never inject newly discovered material into a historical dated report.
-        if report_date is None or discovered <= report_date:
-            items.append(item)
-    return {'user_id': state['user_id'], 'direction_id': state['direction_id'],
+    direction, items = _current_media(store, user, direction_id)
+    if report_date is not None:
+        items = [item for item in items if datetime.fromisoformat(
+            item['version_discovered_at']).astimezone(ZONE).date().isoformat() <= report_date]
+    return {'user_id': direction['user_id'], 'direction_id': direction['direction_id'],
             'captured_at': now(), 'items': items[:10], 'total': len(items),
             'selection': 'publication_date_or_saved_time_when_unknown_not_model_relevance_ranking', 'policy': POLICY}
 

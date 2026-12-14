@@ -58,6 +58,26 @@ def test_manual_leads_keep_the_original_text_and_only_link_by_identifier(archive
         media.load_media(store, 'other', scope_id, original['version_id'])
 
 
+def test_media_snapshot_applies_report_date_before_preview_limit(archive, monkeypatch):
+    store, scope = archive
+    post = {**scope, 'platform': 'wechat', 'kind': 'article', 'title': '历史文章',
+            'url': 'https://mp.weixin.qq.com/s/day', 'content_scope': 'article_text', 'text': '原始正文'}
+    original = media.save_media(store, post)
+    monkeypatch.setattr(media, 'now', lambda: '2026-12-14T00:00:00+08:00')
+    for i in range(100):
+        media.save_media(store, {**post, 'url': post['url'] + str(i)})
+    args = store, 'reader', scope['direction_id']
+    assert len(media.media_state(*args)['items']) == 100
+    assert media.media_snapshot(*args)['total'] == 101
+    past = media.media_snapshot(*args, report_date='2026-12-13')
+    assert [item['version_id'] for item in past['items']] == [original['version_id']]
+
+
+def test_repeated_doi_and_malformed_arxiv_do_not_invent_links():
+    text = 'doi:10.1234/DEMO https://doi.org/10.1234/demo。arXiv:2601.123456'
+    assert media.related_identifiers(text) == [{'kind': 'doi', 'value': '10.1234/demo'}]
+
+
 def test_wechat_challenge_and_browser_capture_have_distinct_origins(archive):
     store, scope = archive
     link = 'https://mp.weixin.qq.com/s/public-demo'

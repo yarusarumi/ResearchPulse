@@ -14,9 +14,15 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .feishu import MAX_DOCUMENT_IMAGES, Feishu
+from .feishu import MAX_DOCUMENT_IMAGES, EmptyDocument, Feishu
 from .feishu_image_ocr import CODEX_SECTION, OCR_POLICY, OCR_SECTION, SOL_POLICY, SOL_SECTION
-from .feishu_user_auth import FEISHU_TIMEOUT, FeishuAuthorizationRequired, authorization, current_grant_id, invalidate_grant
+from .feishu_user_auth import (
+    FEISHU_TIMEOUT,
+    FeishuAuthorizationRequired,
+    authorization,
+    current_grant_id,
+    invalidate_grant,
+)
 from .llm import ModelFailure
 from .models import now
 
@@ -30,7 +36,7 @@ MAX_FOLDER_DOCUMENTS = 1_000
 MAX_FOLDER_TEXT_CHARS = 4_000_000
 MAX_FOLDER_ATTACHMENT_CHARS = 600_000
 TEXT_ATTACHMENT_SUFFIXES = {'.md', '.txt', '.csv'}
-DAILY_SCOPE_POLICY = 'feishu-daily-delta-v7'
+DAILY_SCOPE_POLICY = 'feishu-daily-delta-v8'
 MANUAL_SELECTION_POLICY = 'feishu-manual-lines-v1'
 MAX_MANUAL_LINES = 400
 MAX_MANUAL_CHARS = 20_000
@@ -81,7 +87,7 @@ def entry_date(name, default_year=None):
         try:
             return date(*map(int, match.groups()))
         except ValueError:
-            pass
+            return None
     if default_year is not None:
         match = re.search(r'(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?(?!\d)', name)
         if match:
@@ -409,7 +415,7 @@ class SharedFolder(Feishu):
             for chunk in response.iter_bytes():
                 data.extend(chunk)
                 if len(data) > 400_000:
-                    raise FolderUnavailable('飞书文本文件超过 400 KB。')
+                    raise DocumentReadUnavailable('飞书文本文件超过 400 KB。')
         if is_json:
             try:
                 code = json.loads(data).get('code')
@@ -418,9 +424,12 @@ class SharedFolder(Feishu):
             if path.startswith('/drive/v1/files/') and code == 1061004:
                 raise DocumentReadUnavailable('飞书拒绝下载此文档。')
             raise FolderUnavailable('飞书未返回文本文件。')
-        text = data.decode('utf-8-sig')
+        try:
+            text = data.decode('utf-8-sig')
+        except UnicodeDecodeError as exc:
+            raise DocumentReadUnavailable('飞书文本文件不是 UTF-8 文本。') from exc
         if not text.strip() or '\x00' in text:
-            raise FolderUnavailable('飞书文本文件为空或不是 UTF-8 文本。')
+            raise DocumentReadUnavailable('飞书文本文件为空或不是 UTF-8 文本。')
         return text, sha256(data).hexdigest()
 
 
@@ -592,7 +601,7 @@ def freeze_folder(store, account, binding, as_of, mode):
     yesterday = today - timedelta(days=1)
     records = []
     for row in rows:
-        recorded = entry_date(row['name'], default_year=today.year)
+        recorded = entry_date(row['name'], default_year=yesterday.year if mode == 'daily' else today.year)
         modified = datetime.fromisoformat(row['modified_at']).astimezone(TZ) if row['modified_at'] else None
         if (modified and modified > clock) or (recorded and recorded > today):
             continue
@@ -613,6 +622,7 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
     run = {'source_id': 'feishu-folder:' + folder_url(binding['url'])[1], 'status': 'read'}
     batch = {'records': [], 'source_runs': [run], 'warnings': []}
     completed_attachments = completed_attachments or {}
+    default_year = image_day.year if image_day else None
     if manifest is None:
         run.update(status='failed', error='feishu_folder_unavailable')
         return batch
@@ -735,10 +745,13 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
                                                            only_image_ids=only_image_ids,
                                                            attachments=attachments if include_attachments else None,
                                                            should_stop=should_stop)
-            except (DocumentReadUnavailable, httpx.TransportError, httpx.HTTPStatusError) as exc:
+                if not attachments_only and not (blocks or images or attachments):
+                    raise EmptyDocument
+            except (EmptyDocument, DocumentReadUnavailable, httpx.TransportError, httpx.HTTPStatusError) as exc:
                 if isinstance(exc, httpx.HTTPStatusError) and not _document_unavailable(exc.response.status_code):
                     raise
                 reason = (f'飞书 HTTP {exc.response.status_code}' if isinstance(exc, httpx.HTTPStatusError) else
+                          '飞书文档没有可读取的正文或图片文字。' if isinstance(exc, EmptyDocument) else
                           str(exc) if isinstance(exc, DocumentReadUnavailable) else '飞书连接暂时不可用。')
                 batch.setdefault('document_failures', []).append({'token': row['token'], 'name': row['name'], 'reason': reason})
                 continue
@@ -749,11 +762,9 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
             size += sum(len(block['text']) for block in blocks)
             if size > MAX_FOLDER_TEXT_CHARS:
                 raise FolderUnavailable('本次日报正文超过分析上限，请缩小来源范围。')
-            if not blocks and not images and not attachments:
-                raise FolderUnavailable('飞书文档没有可读取的正文或图片文字。')
             source = 'feishu:' + row['token']
             if blocks:
-                add_record(row, source, entry_date(row['name']), blocks)
+                add_record(row, source, entry_date(row['name'], default_year), blocks)
             for day, block in images:
                 add_record(row, source + ':image:' + block['block_id'], day, [block])
             documents.append((row, blocks, unread, images, attachments))
@@ -782,7 +793,6 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
                     raise
                 except READ_ERRORS as exc:
                     error = (f'飞书 HTTP {exc.response.status_code}' if isinstance(exc, httpx.HTTPStatusError)
-                             else '附件不是 UTF-8 文本' if isinstance(exc, UnicodeDecodeError)
                              else str(exc) if isinstance(exc, FolderUnavailable) else '读取失败，请重试')
                     batch.setdefault('attachment_failures', []).append({'name': item['name'], 'reason': error})
                     unread['other'] -= 1
@@ -801,7 +811,7 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
                 prefix = ' / '.join(row['path'])
                 for block in supplementary:
                     heading = block['section'].removeprefix(prefix).removeprefix(' / ')
-                    recorded = section_date(heading) or entry_date(row['name'])
+                    recorded = section_date(heading, day=image_day, title=row['name']) or entry_date(row['name'], default_year)
                     add_record(row, source + ':attachment:' + block['block_id'], recorded, [block])
                 attachment_budget -= attachment_chars
                 unread['other'] -= len(supplementary)

@@ -429,8 +429,8 @@ def execute_understanding(store, job, account, *, max_calls, should_stop=None):
                                              sol_section=CODEX_SECTION, image_workers=config.max_concurrency)
             image_options['on_image_progress'] = lambda done, total, reused, document: save_job_progress(
                 store, job, 'reading_journal_images', None, done=done, total=total, reused=reused, document=document)
-            if snapshot.get('analysis_mode') == 'daily':
-                image_options['image_day'] = datetime.fromisoformat(analysis_as_of).astimezone(TZ).date() - timedelta(days=1)
+        if snapshot.get('analysis_mode') == 'daily':
+            image_options['image_day'] = datetime.fromisoformat(analysis_as_of).astimezone(TZ).date() - timedelta(days=1)
         try:
             batch = folder_batch(store, account, snapshot['project_id'], snapshot['feishu'], snapshot['feishu_manifest'],
                                  analysis_as_of, grant_id=snapshot.get('feishu_grant_id', ''),

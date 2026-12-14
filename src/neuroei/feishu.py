@@ -8,11 +8,15 @@ import httpx
 
 from .models import SourceBlock, now
 
-PARSER_POLICY = "heading-context-v6"
+PARSER_POLICY = "heading-context-v7"
 MAX_IMAGE_BYTES = 5_000_000
 MAX_DOCUMENT_IMAGES = 5
 # Page, divider, grid, grid column, table cell, and view have no standalone content.
 STRUCTURAL_BLOCK_TYPES = {1, 22, 24, 25, 32, 33}
+
+
+class EmptyDocument(ValueError):
+    """The tree is valid but contains no readable content."""
 
 
 def _element_text(element):
@@ -48,7 +52,7 @@ def _table_markdown(block, by_id):
                 parts = [_element_text(element) for element in elements]
                 text = ''.join(part for part in parts if part is not None)
                 paragraphs.extend(text.splitlines())
-                if None not in parts:
+                if text:
                     covered.add(child['block_id'])
             pending.extend(reversed(child.get('children', [])))
         flat.append(' / '.join(part.strip().replace('|', r'\|') for part in paragraphs if part.strip()))
@@ -83,8 +87,6 @@ def contextualize_snapshot(snapshot, *, include_images=False):
     table_text_blocks = set()
     attachments = []
     for order, block in enumerate(ordered):
-        if block['block_id'] in table_text_blocks:
-            continue
         parts = []
         unread_before = len(unread)
         for value in block.values():
@@ -95,6 +97,9 @@ def contextualize_snapshot(snapshot, *, include_images=False):
                         parts.append(part)
                     elif element:
                         unread.append({"block_id": block["block_id"], "element": list(element)})
+        # The table already contains the text, but unsupported elements still need an audit entry.
+        if block['block_id'] in table_text_blocks:
+            continue
         text = "".join(parts)
         if block.get('block_type') == 31:
             text, covered = _table_markdown(block, by_id)
@@ -125,7 +130,7 @@ def contextualize_snapshot(snapshot, *, include_images=False):
         elif len(unread) == unread_before and block.get("block_type") not in STRUCTURAL_BLOCK_TYPES:
             unread.append({"block_id": block["block_id"], "block_type": block.get("block_type")})
     if not blocks and not images and not attachments:
-        raise ValueError("No readable text blocks; cannot extract project")
+        raise EmptyDocument("No readable text blocks; cannot extract project")
     result = {**snapshot, "blocks": blocks, "unread_items": unread, "attachments": attachments,
               "parser_policy": PARSER_POLICY, "block_order": "validated_document_tree_preorder"}
     if include_images:
@@ -247,6 +252,8 @@ class Feishu:
             return self._get(path, headers, **kwargs)
 
         metadata = get(f"/docx/v1/documents/{document_id}")["document"]
+        if metadata.get("revision_id") in (None, ""):
+            raise ValueError("Missing Feishu document revision")
         revision = str(metadata["revision_id"])
         raw, seen_tokens, page_token = [], set(), ""
         for _ in range(100):
