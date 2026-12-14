@@ -10,7 +10,7 @@ from pydantic import Field
 from .config import StrictModel
 
 OCR_SECTION = '图片文字识别（待核对）'
-OCR_POLICY = 'rapidocr-transcript-v1'
+OCR_POLICY = 'rapidocr-transcript-v2'
 SOL_SECTION = 'SOL 图片转写（待核对）'
 CODEX_SECTION = 'Codex 图片转写（待核对）'
 SOL_POLICY = 'gpt-6.2-sol-high-transcript-v1'
@@ -42,9 +42,8 @@ def transcribe_sol(data, *, client):
 
 @lru_cache(maxsize=1)
 def _rapidocr():
-    if dependencies := os.environ.get('NEUROEI_OCR_DEPENDENCIES'):
-        if dependencies not in sys.path:
-            sys.path.append(dependencies)
+    if (dependencies := os.environ.get('NEUROEI_OCR_DEPENDENCIES')) and dependencies not in sys.path:
+        sys.path.append(dependencies)
     from rapidocr import RapidOCR
 
     return RapidOCR
@@ -71,7 +70,7 @@ def transcribe(data):
         return ''
     for text, score in zip(result.txts, result.scores, strict=True):
         line = text.strip()
-        if not line or score < 0.65:
+        if not line or not 0.65 <= score <= 1:
             continue
         size += len(line) + 1
         if size > MAX_TRANSCRIPT_CHARS:

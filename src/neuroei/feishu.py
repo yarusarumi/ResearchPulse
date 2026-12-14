@@ -37,7 +37,7 @@ def _table_markdown(block, by_id):
     if (type(height) is not int or type(width) is not int or height < 1 or width < 1
             or not isinstance(cells, list) or len(cells) != height * width
             or any(not isinstance(cell, str) for cell in cells)
-            or set(cells) != set(block.get('children', []))
+            or len(set(cells)) != len(cells) or set(cells) != set(block.get('children', []))
             or any(by_id[cell].get('block_type') != 32 for cell in cells)):
         return '', set()
     flat, covered = [], set()
@@ -136,6 +136,33 @@ def contextualize_snapshot(snapshot, *, include_images=False):
     if include_images:
         result["image_blocks"] = images
     return result
+
+
+def api_error_code(response):
+    """Read only the small error envelope on a rejected file or directory request."""
+    if not response.headers.get("content-type", "").lower().startswith("application/json"):
+        return None
+    try:
+        body = json.loads(next(response.iter_bytes(chunk_size=4096), b""))
+    except ValueError:
+        return None
+    if isinstance(body, dict) and type(code := body.get("code")) is int:
+        return code
+    return None
+
+
+def complete_download(response, data):
+    # HTTPX decompresses iter_bytes(), but Content-Length describes the encoded payload.
+    if response.status_code != 200 or 'content-range' in response.headers:
+        return False
+    length = response.headers.get('content-length')
+    if length is None:
+        return True
+    if not length.isdecimal():
+        return False
+    if response.headers.get('content-encoding', 'identity') != 'identity':
+        return True
+    return (length.lstrip('0') or '0') == str(len(data))
 
 
 def image_type(data):
@@ -247,14 +274,16 @@ class Feishu:
                         space_id=node.get("space_id"), scope="explicit_node_only_no_sibling_crawl")
         return snapshot
 
-    def _read_document(self, document_id, headers, *, include_images=False):
-        def get(path, **kwargs):
-            return self._get(path, headers, **kwargs)
-
-        metadata = get(f"/docx/v1/documents/{document_id}")["document"]
+    def _document_revision(self, document_id, headers):
+        metadata = self._get(f"/docx/v1/documents/{document_id}", headers)["document"]
+        if not isinstance(metadata, dict) or metadata.get("document_id", document_id) != document_id:
+            raise ValueError("Feishu document identity mismatch")
         if metadata.get("revision_id") in (None, ""):
             raise ValueError("Missing Feishu document revision")
-        revision = str(metadata["revision_id"])
+        return str(metadata["revision_id"])
+
+    def _read_document(self, document_id, headers, *, include_images=False):
+        revision = self._document_revision(document_id, headers)
         raw, seen_tokens, page_token = [], set(), ""
         for _ in range(100):
             # Read the authorized current document. Exact revision selectors returned 403 for
@@ -262,8 +291,11 @@ class Feishu:
             params = {"page_size": 500, "document_revision_id": -1}
             if page_token:
                 params["page_token"] = page_token
-            data = get(f"/docx/v1/documents/{document_id}/blocks", params=params)
-            raw.extend(data.get("items", []))
+            data = self._get(f"/docx/v1/documents/{document_id}/blocks", headers, params=params)
+            if (not isinstance(data, dict) or not isinstance(data.get("items"), list)
+                    or type(data.get("has_more", False)) is not bool):
+                raise ValueError("Incomplete Feishu document page")
+            raw.extend(data["items"])
             if not data.get("has_more"):
                 break
             page_token = data.get("page_token")
@@ -273,8 +305,7 @@ class Feishu:
         else:
             raise ValueError("Feishu page limit exceeded; document incomplete")
         # A concurrent edit must not silently become a mixed-revision profile.
-        after = get(f"/docx/v1/documents/{document_id}")["document"]
-        if str(after["revision_id"]) != revision:
+        if self._document_revision(document_id, headers) != revision:
             raise ValueError("Document changed during fetch; sync again")
         return contextualize_snapshot({"document_id": document_id, "revision": revision, "fetched_at": now(),
                 "revision_read_mode": "latest_with_before_after_metadata_check",
@@ -289,28 +320,25 @@ class Feishu:
                 if response.status_code in (400, 401, 403):
                     result = {"status": "permission_denied" if response.status_code != 400 else "download_failed",
                               "http_status": response.status_code}
-                    if response.headers.get("content-type", "").startswith("application/json"):
-                        try:
-                            body = json.loads(next(response.iter_bytes(chunk_size=4096), b""))
-                        except ValueError:
-                            body = None
-                        if isinstance(body, dict) and type(code := body.get("code")) is int:
-                            result["feishu_code"] = code
-                            if code == 99991672:
-                                result["status"] = "scope_missing"
+                    if (code := api_error_code(response)) is not None:
+                        result["feishu_code"] = code
+                        if code == 99991672:
+                            result["status"] = "scope_missing"
                     return result
                 if response.status_code == 429:
                     return {"status": "rate_limited", "http_status": 429}
                 if response.status_code != 200:
                     return {"status": "download_failed", "http_status": response.status_code}
                 length = response.headers.get("content-length", "")
-                if length.isdecimal() and int(length) > MAX_IMAGE_BYTES:
+                if length.isdecimal() and (len(length) > 20 or int(length) > MAX_IMAGE_BYTES):
                     return {"status": "size_limit"}
                 data = bytearray()
                 for chunk in response.iter_bytes(chunk_size=64_000):
                     if len(data) + len(chunk) > MAX_IMAGE_BYTES:
                         return {"status": "size_limit"}
                     data.extend(chunk)
+                if not complete_download(response, data):
+                    return {"status": "download_failed"}
         except httpx.HTTPError:
             return {"status": "download_failed"}
         mime = image_type(data)
@@ -335,10 +363,8 @@ class Feishu:
                     downloaded[token] = self._download_image(token, headers)
                 result = downloaded[token]
             images.append({**locator, **result})
-        if images:
-            after = self._get(f"/docx/v1/documents/{document_id}", headers)["document"]
-            if str(after["revision_id"]) != snapshot["revision"]:
-                raise ValueError("Document changed during image fetch; sync again")
+        if images and self._document_revision(document_id, headers) != snapshot["revision"]:
+            raise ValueError("Document changed during image fetch; sync again")
         return {"document_id": document_id, "revision": snapshot["revision"], "images": images}
 
 

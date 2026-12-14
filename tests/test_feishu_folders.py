@@ -418,3 +418,402 @@ def test_image_sampling_reuses_downloads_and_rechecks_revision(docx, final_revis
         assert result['images'][0]['media_type'] == 'image/png'
         assert all('token' not in row for row in result['images'])
     assert state['downloads'] == ['plot', 'denied', 'busy']
+
+
+STAMP = '2026-12-14T05:00:00+08:00'
+
+
+@pytest.mark.parametrize('reply', [
+    httpx.Response(200, content=b'truncated', headers={'Content-Length': '42'}),
+    httpx.Response(200, content=b'undetermined', headers={'Content-Length': 'bad'}),
+    httpx.Response(200, content=b'x' * 400001),
+    httpx.Response(200, json={'code': 1061004}), httpx.Response(200, json={'code': 7}),
+    httpx.Response(200, content=b'[]', headers={'Content-Type': 'application/json'}),
+    httpx.Response(429), httpx.Response(503),
+])
+def test_single_interrupted_text_file_is_retried_without_poisoning_the_batch(folder, reply):
+    files, (store, account, binding) = folder
+    files['a'] = ('实验.md', 'file', reply)
+    files['b'] = ('记录.txt', 'file', '完整记录')
+    manifest = folders.freeze_folder(store, account, binding, STAMP, 'imported')
+    args = (store, account, 'p', binding, manifest, STAMP)
+    result = folders.folder_batch(*args)
+    assert [r['source_id'] for r in result['records']] == ['feishu:b']
+    assert result.pop('document_failures')[0]['token'] == 'a'
+    assert JournalBatch.model_validate(result).verified_document_gap
+    files['a'] = ('实验.md', 'file', '重试恢复')
+    restored = JournalBatch.model_validate(folders.folder_batch(*args))
+    assert not restored.blocked and restored.records[0].blocks[0].text == '重试恢复'
+
+
+@pytest.mark.parametrize('bad_page', [
+    {'items': [{'block_id': 'a', 'children': ['missing']}]},
+    {'items': [{'block_id': 'a'}], 'has_more': True},
+    {'items': None}, {'items': [{'block_id': 'a', 'children': ['a']}]},
+])
+def test_broken_native_document_does_not_block_remaining_sources(folder, monkeypatch, bad_page):
+    files, (store, account, binding) = folder
+    files.update(a=('实验', 'docx', None), b=('记录.txt', 'file', '正常'))
+    original = folders.SharedFolder._get
+
+    def read(client, path, *args, **kwargs):
+        if path.endswith('/blocks'):
+            return bad_page
+        return original(client, path, *args, **kwargs)
+
+    monkeypatch.setattr(folders.SharedFolder, '_get', read)
+    manifest = folders.freeze_folder(store, account, binding, STAMP, 'imported')
+    result = folders.folder_batch(store, account, 'p', binding, manifest, STAMP)
+    assert [r['source_id'] for r in result['records']] == ['feishu:b']
+    assert result.pop('document_failures')[0]['token'] == 'a'
+    assert JournalBatch.model_validate(result).verified_document_gap
+
+
+def test_mismatched_saved_manifest_does_not_read_an_unselected_folder(nested_folder, monkeypatch):
+    _, _, (store, account, binding) = nested_folder
+    manifest = folders.freeze_folder(store, account, binding, STAMP, 'imported')
+    limited = {**binding, 'selection': ['new']}
+    monkeypatch.setattr(folders.SharedFolder, 'read_blocks', lambda *_a, **_k: pytest.fail('read outside selection'))
+    result = folders.folder_batch(store, account, 'p', limited, manifest, STAMP)
+    assert not result['records'] and JournalBatch.model_validate(result).blocked
+
+
+@pytest.mark.parametrize('reply,reason', [
+    (httpx.Response(200, content=b'GIF89a', headers={'Content-Length': '44'}), 'download_failed'),
+    (httpx.Response(200, content=b'GIF89a', headers={'Content-Range': 'bytes 0-5/12'}), 'download_failed'),
+    (httpx.Response(206, content=b'GIF89a'), 'download_failed'),
+    (httpx.Response(200, content=b'GIF89a', headers={'Content-Length': '9000000'}), 'size_limit'),
+    (httpx.Response(200, html='login required'), 'unsupported_format'),
+    (httpx.Response(403, content=b'bad response', headers={'Content-Type': 'application/json'}), 'permission_denied'),
+])
+def test_corrupt_images_never_reach_ocr(docx, reply, reason):
+    client, state = docx
+    state['media']['plot'] = reply
+    assert client._download_image('plot', client._authenticate())['status'] == reason
+
+
+@pytest.fixture
+def illustrated_folder(monkeypatch, tmp_path):
+    state = {'revision': 1, 'downloads': [], 'media': httpx.Response(200, content=b'GIF89aplot'),
+             'modified': '1797166800', 'name': '2026年记录'}
+
+    def respond(request):
+        path = request.url.path
+        if path.endswith('/drive/v1/files'):
+            data = {'has_more': False, 'files': [
+                {'name': state['name'], 'token': 'doc', 'type': 'docx', 'parent_token': 'root',
+                 'modified_time': state['modified'], 'url': 'https://team.feishu.cn/docx/doc?source=note'},
+                {'name': '笔记', 'token': 'other', 'type': 'docx', 'parent_token': 'root'}]}
+        elif path.endswith('/blocks'):
+            data = {'has_more': False, 'items': [
+                {'block_id': 'doc', 'block_type': 1,
+                 'children': ['date', 'result', 'figure', 'bad', 'earlier', 'older']},
+                {'block_id': 'date', 'heading1': {'elements': [{'text_run': {'content': '12.13'}}]}},
+                {'block_id': 'result', 'text': {'elements': [{'text_run': {'content': '值\n变化'}}, {'equation': {}}]}},
+                {'block_id': 'figure', 'block_type': 27, 'image': {'token': 'img', 'caption': {'content': '曲线'}}},
+                {'block_id': 'bad', 'block_type': 27, 'image': {}},
+                {'block_id': 'earlier', 'heading1': {'elements': [{'text_run': {'content': '12.12'}}]}},
+                {'block_id': 'older', 'block_type': 27, 'image': {'token': 'prior'}}]}
+        elif path.endswith('/download'):
+            state['downloads'].append(path.split('/')[-2])
+            if state.get('move'):
+                state['name'] = '移动后'
+            if state.get('edit'):
+                state['revision'] += 1
+            return state['media']
+        else:
+            assert path.endswith('/documents/doc')
+            data = {'document': {'revision_id': state['revision']}}
+        return httpx.Response(200, json={'code': 0, 'data': data})
+
+    _, account, binding = offline_folder(monkeypatch, respond)
+    binding['selection'] = ['doc']
+    with closing(Store(tmp_path)) as store:
+        manifest = folders.freeze_folder(store, account, binding, STAMP, 'imported')
+        yield (store, account, 'project', binding, manifest, STAMP), state
+
+
+def test_manual_line_preview_anchors_images_without_download_and_expires(illustrated_folder, monkeypatch):
+    (store, account, _, binding, *_), state = illustrated_folder
+    args = (store, account, binding, 'feishu:doc')
+    monkeypatch.setattr(folders, 'time', SimpleNamespace(monotonic=lambda: 1))
+    first = folders.manual_preview(*args, limit=2)
+    assert first['line_count'] == 4 and first['has_more']
+    assert [image['after_line'] for image in first['images']] == [3, 3, 4]
+    assert first['images'][0]['caption'] == '曲线' and first['lines'][1]['date'] == '2026-12-13'
+    state['revision'] = 2
+    assert folders.manual_preview(*args, offset=2)['revision'] == '1'
+    monkeypatch.setattr(folders, 'time', SimpleNamespace(monotonic=lambda: 2 + folders.MANUAL_PREVIEW_TTL))
+    assert folders.manual_preview(*args)['revision'] == '2'
+    assert not state['downloads']
+    with pytest.raises(folders.ManualSelectionError, match='范围'):
+        folders.manual_preview(store, account, binding, 'feishu:other')
+
+
+def test_owner_image_sample_respects_selection_and_rechecks_after_download(illustrated_folder, monkeypatch):
+    from neuroei import research_workspace
+
+    (store, account, project_id, binding, *_), state = illustrated_folder
+    project = {'owner_id': 'other'}
+    monkeypatch.setattr(research_workspace, 'project_for', lambda *_: project)
+    args = (store, account, project_id)
+    with pytest.raises(PermissionError, match='创建'):
+        folders.read_folder_images(*args, 'doc')
+    project['owner_id'] = account['user_id']
+    with pytest.raises(folders.FolderUnavailable, match='绑定'):
+        folders.read_folder_images(*args, 'doc')
+    project['feishu'] = binding
+    with pytest.raises(PermissionError, match='已选'):
+        folders.read_folder_images(*args, 'other')
+    with pytest.raises(ValueError, match='sample size'):
+        folders.read_folder_images(*args, 'doc', limit=0)
+    sample = folders.read_folder_images(*args, 'doc', limit=2)
+    assert [i['status'] for i in sample['images']] == ['downloaded', 'invalid_token', 'sample_limit']
+    assert sample['file'] == 'https://team.feishu.cn/docx/doc' and state['downloads'] == ['img']
+    state['move'] = True
+    with pytest.raises(folders.FolderUnavailable, match='变化'):
+        folders.read_folder_images(*args, 'doc', limit=1)
+
+
+def test_daily_image_ocr_retry_stays_on_exact_revision_and_day(illustrated_folder):
+    args, state = illustrated_folder
+    day = date(2026, 12, 13)
+    seen = []
+
+    def ocr(data):
+        seen.append(data)
+        return '试验曲线'
+
+    def model_down(_data):
+        raise OSError('offline')
+
+    def run(**options):
+        return folders.folder_batch(*args, image_reader=ocr, image_day=day, **options)
+
+    initial = run()
+    assert seen == [b'GIF89aplot'] and state['downloads'] == ['img']
+    assert 'feishu_image_ocr:1:1:1' in initial['warnings']
+    assert 'feishu_equations_not_read:doc:1' in initial['warnings']
+    assert initial['records'][1]['record_date'] == '2026-12-13'
+    assert run()['records'][1]['blocks'][0]['text'] == '试验曲线'
+    assert state['downloads'] == ['img']
+    retried = run(sol_image_reader=model_down)
+    assert 'feishu_image_transcripts:1:1:1:0:1' in retried['warnings']
+    assert len(seen) == 1
+    state['media'] = httpx.Response(429)
+    interrupted = run(sol_image_reader=model_down)
+    assert interrupted['records'][1]['blocks'][0]['text'] == '试验曲线'
+    state['revision'] = 2
+    assert len(run()['records']) == 1
+
+
+@pytest.mark.parametrize('change', ['move', 'edit'])
+def test_stale_image_scan_cannot_publish_mixed_data(illustrated_folder, change):
+    args, state = illustrated_folder
+    state[change] = True
+    result = folders.folder_batch(*args, image_reader=lambda _: '曲线', image_day=date(2026, 12, 13))
+    if change == 'move':
+        assert JournalBatch.model_validate(result).blocked
+    else:
+        assert not any(':image:' in r['source_id'] for r in result['records'])
+        assert 'feishu_image_ocr:0:2:1' in result['warnings']
+
+
+def test_image_access_revoked_during_read_requires_fresh_grant(illustrated_folder, monkeypatch):
+    args, state = illustrated_folder
+    invalidated = []
+    def revoke(_store, owner, grant, _header):
+        invalidated.append((owner, grant))
+        return True
+
+    monkeypatch.setattr(folders, 'invalidate_grant', revoke)
+    state['media'] = httpx.Response(401)
+    batch = folders.folder_batch(*args, image_reader=lambda _: pytest.fail('No authorized bytes'))
+    assert invalidated == [('owner', 'fixture')] and state['downloads'] == ['img']
+    assert batch['source_runs'][0]['error'] == 'feishu_authorization_required'
+
+
+def test_image_transcripts_share_the_batch_text_budget(illustrated_folder, monkeypatch):
+    args, state = illustrated_folder
+    monkeypatch.setattr(folders, 'MAX_FOLDER_TEXT_CHARS', 24)
+    batch = folders.folder_batch(*args, image_reader=lambda _: 'x' * 18, image_day=date(2026, 12, 13))
+    assert JournalBatch.model_validate(batch).blocked and not batch['records']
+    state['name'] = '已移动'
+    assert JournalBatch.model_validate(folders.folder_batch(*args)).blocked
+
+
+def test_directory_and_document_limits_do_not_silently_truncate(nested_folder, monkeypatch):
+    pages, _, args = nested_folder
+    listing = folders.browse(*args[:2], args[2]['url'])
+    assert [r['path'] for r in listing['entries'] if r['readable']] == [
+        ['2026年', '12月13日.md'], ['2025年', '12月13日.md']]
+    monkeypatch.setattr(folders, 'MAX_FOLDER_DOCUMENTS', 1)
+    with pytest.raises(folders.FolderUnavailable, match='子目录'):
+        folders.freeze_folder(*args, STAMP, 'imported')
+    args[2]['selection'] = ['new']
+    manifest = folders.freeze_folder(*args, STAMP, 'imported')
+    assert len(manifest) == 1
+    pages['root', 'next'] = []
+    with pytest.raises(folders.FolderUnavailable, match='已移出'):
+        folders.freeze_folder(*args, STAMP, 'imported')
+    monkeypatch.setattr(folders, 'MAX_FOLDER_LIST_REQUESTS', 1)
+    with pytest.raises(folders.FolderUnavailable, match='浏览上限'):
+        folders.browse(*args[:2], args[2]['url'])
+
+
+@pytest.mark.parametrize('url', ['https://[broken', 'http://example.feishu.cn/drive/folder/test',
+                                 'https://example.feishu.cn/docx/doc', 'https://example.test/drive/folder/root'])
+def test_invalid_folder_link_is_rejected_before_authentication(url):
+    with pytest.raises(folders.FolderUnavailable, match='/drive/folder/'):
+        folders.browse(None, {}, url)
+
+
+def test_manual_preview_page_keeps_long_next_line_reachable_and_respects_cache_limit(folder, monkeypatch):
+    files, args = folder
+    monkeypatch.setattr(folders, 'MANUAL_PREVIEW_CACHE_SIZE', 1)
+    files['long'] = ('实验.txt', 'file', 'a' * 150000 + '\n' + 'b' * 150000)
+    files['other'] = ('对比.txt', 'file', '对比')
+    first = folders.manual_preview(*args, 'feishu:long')
+    assert first['truncated'] and first['has_more'] and len(first['lines']) == 1
+    second = folders.manual_preview(*args, 'feishu:long', offset=1)
+    assert not second['has_more'] and second['lines'][0]['n'] == 2
+    folders.manual_preview(*args, 'feishu:other')
+    files['long'] = ('实验.txt', 'file', '新版本')
+    assert folders.manual_preview(*args, 'feishu:long')['lines'][0]['text'] == '新版本'
+    for page in [{'offset': 'bad'}, {'offset': -1}, {'limit': 501}]:
+        with pytest.raises(folders.ManualSelectionError, match='分页'):
+            folders.manual_preview(*args, 'feishu:long', **page)
+    with pytest.raises(folders.ManualSelectionError, match='选择'):
+        folders.manual_row(*args, 'other')
+    for call in (folders.manual_preview, folders.manual_row):
+        with pytest.raises(folders.ManualSelectionError, match='连接'):
+            call(*args[:2], None, 'feishu:long')
+
+
+def test_empty_manifest_is_distinct_from_failed_listing_and_future_edits(illustrated_folder):
+    args, state = illustrated_folder
+    state['modified'] = '1900000000'
+    assert folders.freeze_folder(*args[:2], args[3], STAMP, 'daily') == []
+    assert not JournalBatch.model_validate(folders.folder_batch(*args[:4], [], STAMP)).blocked
+    assert JournalBatch.model_validate(folders.folder_batch(*args[:4], None, STAMP)).blocked
+
+
+@pytest.mark.parametrize('failure,reason', [
+    (httpx.Response(200, json={'code': 99991672}), '缺少云空间'),
+    (httpx.Response(502), 'HTTP 502'),
+    (httpx.Response(200, html='login'), '飞书读取失败'),
+    (httpx.Response(200, json={'code': 12}), '飞书拒绝'),
+    (httpx.Response(200, json={'code': 0, 'data': {'files': [{}], 'has_more': False}}), '文件夹读取失败'),
+])
+def test_interrupted_child_listing_refuses_to_publish_parent_files(nested_folder, failure, reason):
+    pages, _, args = nested_folder
+    pages['old', ''] = failure
+    with pytest.raises(folders.FolderUnavailable, match=reason):
+        folders.browse(*args[:2], args[2]['url'])
+
+
+def test_text_delta_selects_only_unique_edits_and_preserves_ambiguous_lines_for_retry(folder):
+    files, (store, account, binding) = folder
+    day = date(2026, 12, 13)
+    files['t'] = ('2026-12-13.md', 'file', '背景\n新增一\n对照\n新增二\n')
+    manifest = folders.freeze_folder(store, account, binding, STAMP, 'daily')
+    args = (store, account, 'p', binding, manifest, STAMP)
+    record, = JournalBatch.model_validate(folders.folder_batch(*args)).records
+    source = record.source_id
+    saved = record.model_dump(mode='json')
+    saved['blocks'][0]['text'] = '背景\n对照\n'
+    prior = {source: {'record': saved}}
+    selected = folders.daily_model_records([record], prior, day, manifest)[0]
+    assert [r.blocks[0].text for r in selected] == ['新增一\n', '新增二\n']
+    files['t'] = ('2026-12-13.md', 'file', '背景\n重复\n对照\n重复\n')
+    repeated, = JournalBatch.model_validate(folders.folder_batch(*args)).records
+    selected, unresolved, _, _ = folders.daily_model_records([repeated], prior, day, manifest)
+    assert not selected and unresolved == [source]
+    prior[source]['version'] = record.content_version
+    assert not folders.daily_model_records([record], prior, day, manifest)[0]
+    assert folders.daily_model_records([record], prior, day, [])[0] == [record]
+
+
+def test_ambiguous_heading_skip_and_future_deferral_do_not_mark_the_wrong_day():
+    day = date(2026, 12, 13)
+    manifest = [{'token': 'doc', 'path': ['2026年', '笔记']}]
+    record = JournalRecord.model_validate({
+        'user_id': 'owner', 'project_id': 'p', 'source_id': 'feishu:doc', 'record_date': None,
+        'available_at': STAMP, 'synced_at': STAMP, 'source_modified_at': STAMP,
+        'blocks': [{'document_id': 'doc', 'block_id': 'p', 'text': '待查', 'revision': '1',
+                    'section': '2026年 / 笔记 / 2.30'}]})
+    for review in (None, lambda *_: ([], [])):
+        assert folders.daily_model_records([record], {}, day, manifest, review=review) == (
+            [], [], {}, [record.source_id])
+    assert folders.entry_date('2月30日', day.year) is None
+    record.blocks[0].section = '2026年 / 笔记 / 12.12'
+    assert folders.daily_model_records([record], {}, day, manifest) == ([], [record.source_id], {}, [])
+    record.source_id += ':attachment:data'
+    assert folders.daily_model_records([record], {}, day, manifest) == ([], [], {}, [record.source_id])
+
+
+def test_attachment_budget_reports_omissions_and_keeps_independent_docs(folder, monkeypatch):
+    files, (store, account, binding) = folder
+    files.update(a=('附件', 'docx', None), b=('记录.md', 'file', '完整正文'))
+    manifest = folders.freeze_folder(store, account, binding, STAMP, 'imported')
+    args = (store, account, 'p', binding, manifest, STAMP)
+    get = folders.SharedFolder._get
+    pending = ['large', 'fit', 'other']
+
+    def read(client, path, *args, **kwargs):
+        if path.endswith('/blocks'):
+            return {'items': [
+                {'block_id': 'a', 'block_type': 1, 'children': pending},
+                *[{'block_id': key, 'block_type': 23, 'file': {'token': key, 'name': key + '.csv'}}
+                  for key in pending]]}
+        return get(client, path, *args, **kwargs)
+
+    monkeypatch.setattr(folders.SharedFolder, '_get', read)
+    monkeypatch.setattr(folders, 'MAX_FOLDER_ATTACHMENT_CHARS', len('附件：fit.csv\n乙'))
+    files['large'] = ('large.csv', 'file', '甲' * 20)
+    files['fit'] = ('fit.csv', 'file', '乙')
+    first = folders.folder_batch(*args)
+    assert 'feishu_attachments_over_limit:a:2' in first['warnings']
+    assert [r['source_id'] for r in first['records']] == ['feishu:b', 'feishu:a:attachment:fit']
+    pending[:] = ['large']
+    files['large'] = ('large.csv', 'file', httpx.Response(404))
+    interrupted = folders.folder_batch(*args)
+    assert interrupted.pop('attachment_failures')[0]['name'] == 'large.csv'
+    assert JournalBatch.model_validate(interrupted).verified_document_gap
+
+
+def test_invalid_table_grid_cannot_duplicate_a_single_measurement(docx):
+    client, state = docx
+    state['pages'][''] = {'items': [
+        {'block_id': 'doc', 'block_type': 1, 'children': ['table']},
+        {'block_id': 'table', 'block_type': 31, 'children': ['cell'],
+         'table': {'property': {'row_size': 1, 'column_size': 2}, 'cells': ['cell', 'cell']}},
+        {'block_id': 'cell', 'block_type': 32, 'children': ['value']},
+        {'block_id': 'value', 'text': {'elements': [{'text_run': {'content': '3.14'}}]}}]}
+    result = client.read('doc')
+    assert [b['text'] for b in result['blocks']] == ['3.14']
+    assert result['unread_items'][0]['reason'] == 'table_structure_unavailable'
+
+
+@pytest.mark.parametrize('target', ['https://other.feishu.cn/wiki/node',
+                                     'https://m13ru2b365j.feishu.cn/docx/node'])
+def test_wiki_url_must_be_an_explicit_node_in_the_selected_tenant(docx, target):
+    client, _ = docx
+    with pytest.raises(ValueError, match='Wiki host|Explicit wiki'):
+        client.read_wiki(target)
+    with pytest.raises(ValueError, match='allowlist'):
+        client.read('other')
+
+
+def test_wiki_read_rejects_mismatched_metadata_and_malformed_pagination(docx, monkeypatch):
+    client, state = docx
+    state['pages'][''] = {'items': [{'block_id': 'doc', 'text': {'elements': [{'text_run': {'content': '值'}}]}}]}
+    get = client._get
+    metadata = {'document': {'document_id': 'other', 'revision_id': 1}}
+    monkeypatch.setattr(client, '_get', lambda path, *a, **k: metadata if path.endswith('/doc') else get(path, *a, **k))
+    with pytest.raises(ValueError, match='identity'):
+        client.read_wiki('https://m13ru2b365j.feishu.cn/wiki/node')
+    metadata['document']['document_id'] = 'doc'
+    state['pages']['']['has_more'] = None
+    with pytest.raises(ValueError, match='page'):
+        client.read('doc')

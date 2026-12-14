@@ -14,11 +14,12 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from .feishu import MAX_DOCUMENT_IMAGES, EmptyDocument, Feishu
+from .feishu import MAX_DOCUMENT_IMAGES, EmptyDocument, Feishu, api_error_code, complete_download
 from .feishu_image_ocr import CODEX_SECTION, OCR_POLICY, OCR_SECTION, SOL_POLICY, SOL_SECTION
 from .feishu_user_auth import (
     FEISHU_TIMEOUT,
     FeishuAuthorizationRequired,
+    FeishuOAuthError,
     authorization,
     current_grant_id,
     invalidate_grant,
@@ -240,6 +241,11 @@ class SharedFolder(Feishu):
         # Never fall back to the application's tenant identity.
         return authorization(self.store, self.account, expected_grant_id=self.grant_id, http=self.http)
 
+    def _expired_grant(self, auth):
+        if invalidate_grant(self.store, self.account['user_id'], self.grant_id, auth.get('Authorization')):
+            raise FeishuAuthorizationRequired('飞书授权已失效，请重新授权。')
+        raise DocumentReadUnavailable('飞书授权已变更，请重试。')
+
     def _get(self, path, headers=None, **kwargs):
         listing = path == '/drive/v1/files'
         auth = self._authenticate()
@@ -254,9 +260,8 @@ class SharedFolder(Feishu):
                 if not listing or attempt or response.status_code not in (408, 500, 502, 503, 504):
                     break
             time.sleep(1)
-        if response.status_code == 401:
-            invalidate_grant(self.store, self.account['user_id'], self.grant_id)
-            raise FeishuAuthorizationRequired('飞书授权已失效，请重新授权。')
+        if response.status_code == 401 and api_error_code(response) != 99991672:
+            self._expired_grant(auth)
         if listing and response.status_code == 429:
             raise FolderUnavailable('飞书请求过于频繁，请稍后重试。')
         if _document_unavailable(response.status_code) and not (listing and response.status_code == 403):
@@ -278,7 +283,11 @@ class SharedFolder(Feishu):
         return body['data']
 
     def _download_image(self, token, headers=None):
-        return super()._download_image(token, self._authenticate())
+        auth = self._authenticate()
+        result = super()._download_image(token, auth)
+        if result.get('http_status') == 401 and result['status'] != 'scope_missing':
+            self._expired_grant(auth)
+        return result
 
     def tree(self, headers=None):
         """Read only the user-selected tree; shortcuts cannot extend its boundary."""
@@ -353,8 +362,13 @@ class SharedFolder(Feishu):
                     should_stop=None):
         key, url = row['token'], row['url']
         if row['type'] == 'docx':
-            snapshot = (self._read_document(key, headers, include_images=True)
-                        if (read_images or include_images) else self._read_document(key, headers))
+            try:
+                snapshot = (self._read_document(key, headers, include_images=True)
+                            if (read_images or include_images) else self._read_document(key, headers))
+            except (EmptyDocument, FolderUnavailable, FeishuOAuthError):
+                raise
+            except (KeyError, TypeError, ValueError) as exc:
+                raise DocumentReadUnavailable('此文档读取不完整或版本已变更，请重试。') from exc
             blocks = [{**block, 'file': url,
                        'section': ' / '.join([*row['path'], *filter(None, [block['section']])])}
                       for block in snapshot['blocks']]
@@ -410,7 +424,9 @@ class SharedFolder(Feishu):
                         *filter(None, [image['section'], image['caption'] if isinstance(image['caption'], str) else None])])}))
             if recognized:
                 try:
-                    same_version = str(self._get(f'/docx/v1/documents/{key}', headers)['document']['revision_id']) == snapshot['revision']
+                    same_version = self._document_revision(key, headers) == snapshot['revision']
+                except FeishuAuthorizationRequired:
+                    raise
                 except READ_ERRORS:
                     same_version = False
                 if same_version:
@@ -426,20 +442,23 @@ class SharedFolder(Feishu):
                  'revision': revision, 'file': url, 'section': row['name']}], Counter(), []
 
     def download_text(self, path):
-        with self.http.stream('GET', path, headers=self._authenticate()) as response:
+        auth = self._authenticate()
+        with self.http.stream('GET', path, headers=auth) as response:
             if response.status_code == 401:
-                invalidate_grant(self.store, self.account['user_id'], self.grant_id)
-                raise FeishuAuthorizationRequired('飞书授权已失效，请重新授权。')
+                if api_error_code(response) == 99991672:
+                    raise DocumentReadUnavailable('飞书应用缺少下载权限。')
+                self._expired_grant(auth)
             response.raise_for_status()
             mime = response.headers.get('content-type', '').partition(';')[0].strip().lower()
-            if (response.status_code != 200 or 'content-range' in response.headers
-                    or mime in ('text/html', 'application/xhtml+xml')):
+            if mime in ('text/html', 'application/xhtml+xml'):
                 raise DocumentReadUnavailable('飞书未返回完整的文本文件，请重试。')
             data = bytearray()
             for chunk in response.iter_bytes():
                 data.extend(chunk)
                 if len(data) > 400_000:
                     raise DocumentReadUnavailable('飞书文本文件超过 400 KB。')
+            if not complete_download(response, data):
+                raise DocumentReadUnavailable('飞书未返回完整的文本文件，请重试。')
         if mime == 'application/json':
             try:
                 code = json.loads(data).get('code')
@@ -447,7 +466,7 @@ class SharedFolder(Feishu):
                 code = None
             if path.startswith('/drive/v1/files/') and code == 1061004:
                 raise DocumentReadUnavailable('飞书拒绝下载此文档。')
-            raise FolderUnavailable('飞书未返回文本文件。')
+            raise DocumentReadUnavailable('飞书未返回文本文件。')
         try:
             text = data.decode('utf-8-sig')
         except UnicodeDecodeError as exc:
@@ -683,9 +702,13 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
                 return '', OCR_SECTION, None
             try:
                 asset = download(token)
+            except FeishuAuthorizationRequired:
+                raise
             except Exception:  # noqa: BLE001 - One bad image must not discard the readable batch.
                 return '', OCR_SECTION, None
             if asset['status'] != 'downloaded':
+                if cached_ocr and asset['status'] in ('rate_limited', 'download_failed'):
+                    return cached_ocr, OCR_SECTION, None
                 return '', OCR_SECTION, None
             data = asset['data']
             fingerprint = sha256(data).hexdigest()
@@ -760,7 +783,7 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
 
     try:
         client = SharedFolder(store, account, binding['url'], grant_id=grant_id)
-        before = client.tree()
+        before = {row['token']: row for row in selected_rows(client.tree(), binding.get('selection') or [])}
         if any(before.get(row['token']) != row for row in manifest):
             raise FolderUnavailable('飞书文件在排队后发生变化，请重新检查。')
         size = 0
@@ -792,6 +815,7 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
                     documents.append((row, [], unread, [], attachments))
                 continue
             size += sum(len(block['text']) for block in blocks)
+            size += sum(len(block['text']) for _, block in images)
             if size > MAX_FOLDER_TEXT_CHARS:
                 raise FolderUnavailable('本次日报正文超过分析上限，请缩小来源范围。')
             source = 'feishu:' + row['token']
@@ -837,8 +861,7 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
                 else:
                     over_limit += 1
             if supplementary:
-                metadata = client._get(f'/docx/v1/documents/{row["token"]}')['document']
-                if str(metadata['revision_id']) != supplementary[0]['revision']:
+                if client._document_revision(row['token'], None) != supplementary[0]['revision']:
                     raise FolderUnavailable('飞书文档在读取附件时发生变化，请重新检查。')
                 prefix = ' / '.join(row['path'])
                 for block in supplementary:
@@ -857,14 +880,12 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
                 batch['warnings'].append(f'feishu_equations_not_read:{row["token"]}:{unread["equation"]}')
             if not blocks and not images and not (supplementary or reused or over_limit):
                 missing_document = True
-        if missing_document:
-            run.update(status='partial' if batch['records'] else 'failed', error='feishu_folder_unavailable')
         if canceled():
             return batch
         after = client.tree()
         if any(after.get(row['token']) != row for row in manifest):
             raise FolderUnavailable('飞书文件在读取时发生变化，请重新检查。')
-        if not missing_document and batch.get('document_failures'):
+        if missing_document or batch.get('document_failures'):
             run.update(status='partial' if batch['records'] else 'failed', error='feishu_documents_unavailable')
     except FeishuAuthorizationRequired:
         run.update(status='partial' if batch['records'] else 'failed', error='feishu_authorization_required')

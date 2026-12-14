@@ -25,11 +25,13 @@ from neuroei.feishu_user_auth import (
 from neuroei.portal import make_server
 from neuroei.store import Store
 
+pytestmark = pytest.mark.usefixtures('oauth_env')
+
 APP_INPUT = {'app_id': 'cli_alice', 'app_secret': 'alice-app-secret'}
 PERSONAL_APP = {'client_id': APP_INPUT['app_id'], 'client_secret': APP_INPUT['app_secret']}
 
 
-def test_connection_status_distinguishes_refreshable_and_expired_grants(oauth_env, monkeypatch, tmp_path):
+def test_connection_status_distinguishes_refreshable_and_expired_grants(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
     stamp = 1795000000
@@ -49,7 +51,7 @@ def test_connection_status_distinguishes_refreshable_and_expired_grants(oauth_en
 
 
 @pytest.mark.parametrize('desktop', [False, True])
-def test_oauth_uses_pkce_and_stores_only_encrypted_user_tokens(oauth_env, monkeypatch, tmp_path, desktop):
+def test_oauth_uses_pkce_and_stores_only_encrypted_user_tokens(monkeypatch, tmp_path, desktop):
     origin = 'https://research.example.test'
     if desktop:
         origin = feishu_user_auth.DESKTOP_ORIGIN
@@ -121,7 +123,7 @@ def test_oauth_uses_pkce_and_stores_only_encrypted_user_tokens(oauth_env, monkey
     'http://localhost:8768@remote.example.test',
     'https://remote.example.test',
 ])
-def test_desktop_oauth_requires_exact_local_origin(oauth_env, monkeypatch, tmp_path, origin):
+def test_desktop_oauth_requires_exact_local_origin(monkeypatch, tmp_path, origin):
     monkeypatch.setenv('NEUROEI_DESKTOP', '1')
     monkeypatch.setenv('NEUROEI_PUBLIC_ORIGIN', origin)
     with closing(Store(tmp_path)) as store:
@@ -131,7 +133,7 @@ def test_desktop_oauth_requires_exact_local_origin(oauth_env, monkeypatch, tmp_p
             begin(store, account, 'session', **APP_INPUT)
 
 
-def test_server_oauth_still_rejects_http_loopback(oauth_env, monkeypatch, tmp_path):
+def test_server_oauth_still_rejects_http_loopback(monkeypatch, tmp_path):
     monkeypatch.setenv('NEUROEI_PUBLIC_ORIGIN', feishu_user_auth.DESKTOP_ORIGIN)
     with closing(Store(tmp_path)) as store:
         account = member(store)
@@ -140,7 +142,7 @@ def test_server_oauth_still_rejects_http_loopback(oauth_env, monkeypatch, tmp_pa
             begin(store, account, 'session', **APP_INPUT)
 
 
-def test_state_is_bound_to_user_session_and_expiry(oauth_env, tmp_path):
+def test_state_is_bound_to_user_session_and_expiry(tmp_path):
     store = Store(tmp_path)
     alice, bob = member(store), member(store, 'bob')
     first = begin(store, alice, 'session-a', **APP_INPUT)
@@ -163,7 +165,7 @@ def test_state_is_bound_to_user_session_and_expiry(oauth_env, tmp_path):
     assert not store.list('feishu_oauth_state')
 
 
-def test_new_authorization_cancels_an_inflight_exchange(oauth_env, tmp_path):
+def test_new_authorization_cancels_an_inflight_exchange(tmp_path):
     store = Store(tmp_path)
     account = member(store)
     original = save_grant(store, account, tokens('old'), identity(), app=PERSONAL_APP)
@@ -184,7 +186,7 @@ def test_new_authorization_cancels_an_inflight_exchange(oauth_env, tmp_path):
 
 
 @pytest.mark.parametrize('app', [None, PERSONAL_APP])
-def test_refresh_is_rotated_once_across_process_stores(oauth_env, monkeypatch, tmp_path, app):
+def test_refresh_is_rotated_once_across_process_stores(monkeypatch, tmp_path, app):
     monkeypatch.setattr(feishu_user_auth.time, 'time', lambda: 1_000_000)
     store = Store(tmp_path)
     account = member(store)
@@ -219,7 +221,7 @@ def test_refresh_is_rotated_once_across_process_stores(oauth_env, monkeypatch, t
     assert b'fresh-access-secret' not in raw and b'fresh-refresh-secret' not in raw
 
 
-def test_rejected_refresh_destroys_grant_without_tenant_fallback(oauth_env, monkeypatch, tmp_path):
+def test_rejected_refresh_destroys_grant_without_tenant_fallback(monkeypatch, tmp_path):
     monkeypatch.setattr(feishu_user_auth.time, 'time', lambda: 1_000_000)
     store = Store(tmp_path)
     account = member(store)
@@ -240,7 +242,7 @@ def test_rejected_refresh_destroys_grant_without_tenant_fallback(oauth_env, monk
     assert len(paths) == 1
 
 
-def test_disconnect_disable_and_delete_destroy_authorization(oauth_env, tmp_path):
+def test_disconnect_disable_and_delete_destroy_authorization(tmp_path):
     store = Store(tmp_path)
     account = member(store)
     save_grant(store, account, tokens(), identity(), app=PERSONAL_APP)
@@ -262,7 +264,7 @@ def test_disconnect_disable_and_delete_destroy_authorization(oauth_env, tmp_path
     assert not store.list('feishu_user_app')
 
 
-def test_same_feishu_identity_cannot_connect_two_neuroei_accounts(oauth_env, tmp_path):
+def test_same_feishu_identity_cannot_connect_two_neuroei_accounts(tmp_path):
     store = Store(tmp_path)
     alice, bob = member(store), member(store, 'bob')
     save_grant(store, alice, tokens('alice'), identity('shared'))
@@ -276,7 +278,7 @@ def test_same_feishu_identity_cannot_connect_two_neuroei_accounts(oauth_env, tmp
     assert connection_state(store, bob)['connected'] is True
 
 
-def test_portal_starts_oauth_and_callback_cleans_browser_url(oauth_env, monkeypatch, tmp_path, caplog):
+def test_portal_starts_oauth_and_callback_cleans_browser_url(monkeypatch, tmp_path, caplog):
     store = Store(tmp_path)
     account = member(store)
     server = make_server(store, 0, legacy_execution_enabled=False)
@@ -344,7 +346,7 @@ def test_folder_listing_retries_only_transient_get(monkeypatch, failure, expecte
 
     client = folders.SharedFolder(None, {}, "https://example.feishu.cn/drive/folder/abc",
                                   transport=httpx.MockTransport(handler), grant_id="test")
-    monkeypatch.setattr(client, "_authenticate", lambda: {})
+    monkeypatch.setattr(client, "_authenticate", dict)
     monkeypatch.setattr(folders.time, "sleep", lambda _: None)
     try:
         if expected == 2:
@@ -355,3 +357,98 @@ def test_folder_listing_retries_only_transient_get(monkeypatch, failure, expecte
         assert calls == ["GET"] * expected
     finally:
         client.close()
+
+
+@pytest.mark.parametrize('status,body', [
+    (429, {'code': 123}), (503, {'code': 456}), (200, []),
+])
+def test_interrupted_refresh_preserves_current_grant_for_retry(tmp_path, status, body):
+    replies = iter([httpx.Response(status, json=body), httpx.Response(200, json={'code': 0, **tokens('renewed')})])
+
+    def respond(request):
+        assert json.loads(request.content)['refresh_token'] == tokens()['refresh_token']
+        return next(replies)
+
+    with closing(Store(tmp_path)) as store:
+        account = member(store)
+        grant = save_grant(store, account, tokens(expires=1), identity(), app=PERSONAL_APP)
+        args = {'expected_grant_id': grant, 'transport': httpx.MockTransport(respond)}
+        with pytest.raises(FeishuOAuthError):
+            authorization(store, account, **args)
+        assert connection_state(store, account)['connected']
+        assert authorization(store, account, **args) == {'Authorization': 'Bearer renewed-access-secret'}
+
+
+@pytest.mark.parametrize('bad', [
+    {'expires_in': float('nan')}, {'expires_in': False}, {'refresh_token_expires_in': True},
+    {'scope': ['offline_access']}, {'scope': 'offline_access'}, {'access_token': '  '},
+])
+def test_incomplete_authentication_never_overwrites_a_valid_connection(tmp_path, bad):
+    with closing(Store(tmp_path)) as store:
+        account = member(store)
+        grant = save_grant(store, account, tokens(), identity(), app=PERSONAL_APP)
+        with pytest.raises(FeishuOAuthError):
+            save_grant(store, account, {**tokens('bad'), **bad}, identity(), app=PERSONAL_APP)
+        assert authorization(store, account, expected_grant_id=grant) == {'Authorization': 'Bearer user-access-secret'}
+
+
+@pytest.mark.parametrize('reply', [[], {'code': 0, 'data': ['invalid']}, {'code': 0, 'data': {}}, None])
+def test_incomplete_identity_callback_consumes_state_without_replacing_grant(tmp_path, reply):
+    def respond(request):
+        if request.url.path.endswith('/oauth/token'):
+            return httpx.Response(200, json={'code': 0, **tokens('candidate')})
+        return httpx.Response(200, json=reply) if reply is not None else httpx.Response(502, html='backend unavailable')
+
+    with closing(Store(tmp_path)) as store:
+        account = member(store)
+        grant = save_grant(store, account, tokens(), identity(), app=PERSONAL_APP)
+        state = parse_qs(urlsplit(begin(store, account, 'current-session')).query)['state'][0]
+        with pytest.raises(FeishuOAuthError):
+            complete(store, account, 'current-session', state, 'code', transport=httpx.MockTransport(respond))
+        assert not store.list('feishu_oauth_state')
+        assert authorization(store, account, expected_grant_id=grant) == {'Authorization': 'Bearer user-access-secret'}
+
+
+@pytest.mark.parametrize('resource', ['listing', 'attachment', 'image'])
+@pytest.mark.parametrize('failure', ['rotated', 'missing_scope', 'expired'])
+def test_delayed_401_only_revokes_the_rejected_access_token(monkeypatch, tmp_path, resource, failure):
+    from types import SimpleNamespace
+
+    from neuroei import feishu_folders as folders
+
+    stamp = 1_000_000
+    monkeypatch.setattr(feishu_user_auth, 'time', SimpleNamespace(time=lambda: stamp))
+    with closing(Store(tmp_path)) as store, closing(Store(tmp_path)) as other:
+        account = member(store)
+        grant = save_grant(store, account, tokens(expires=120), identity(), app=PERSONAL_APP)
+
+        def reply(request):
+            nonlocal stamp
+            assert request.headers['authorization'] == 'Bearer user-access-secret'
+            if failure == 'rotated':
+                # A second request rotates tokens while the first response is in flight.
+                stamp += 70
+                transport = httpx.MockTransport(lambda _r: httpx.Response(200, json={'code': 0, **tokens('new')}))
+                authorization(other, account, expected_grant_id=grant, transport=transport)
+            return httpx.Response(401, json={'code': 99991672 if failure == 'missing_scope' else 20005})
+
+        client = folders.SharedFolder(store, account, 'https://team.feishu.cn/drive/folder/root',
+                                      transport=httpx.MockTransport(reply))
+        with closing(client):
+            if resource == 'image' and failure == 'missing_scope':
+                assert client._download_image('plot')['status'] == 'scope_missing'
+            else:
+                expected = FeishuAuthorizationRequired if failure == 'expired' else folders.FolderUnavailable
+                with pytest.raises(expected):
+                    if resource == 'image':
+                        client._download_image('plot')
+                    elif resource == 'listing':
+                        client.catalog()
+                    else:
+                        client.download_text('/drive/v1/medias/data/download')
+        if failure == 'expired':
+            assert not connection_state(store, account)['connected']
+        else:
+            expected_token = 'new' if failure == 'rotated' else 'user'
+            assert authorization(store, account, expected_grant_id=grant) == {
+                'Authorization': f'Bearer {expected_token}-access-secret'}

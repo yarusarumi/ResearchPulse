@@ -1,6 +1,7 @@
 """Per-user Feishu OAuth with encrypted, revocable offline credentials."""
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -175,6 +176,10 @@ def _token_response(http, payload):
     except (httpx.HTTPError, ValueError) as exc:
         raise FeishuOAuthError('暂时无法连接飞书授权服务，请稍后重试。') from exc
     provider_code = body.get('code') if isinstance(body, dict) else None
+    if (response.status_code in (408, 429) or response.status_code >= 500
+            or type(provider_code) is not int):
+        # A temporary outage or a malformed response does not revoke the existing grant.
+        raise FeishuOAuthError('飞书授权服务暂时不可用，请稍后重试。')
     if response.status_code != 200 or provider_code != 0:
         if refreshing:
             raise TokenRejected('飞书授权已失效，请重新授权。')
@@ -186,13 +191,11 @@ def _token_response(http, payload):
 
 def _valid_tokens(body):
     access, refresh = body.get('access_token'), body.get('refresh_token')
-    if (not isinstance(access, str) or not access or not isinstance(refresh, str) or not refresh
-            or not isinstance(body.get('expires_in'), (int, float))
-            or not isinstance(body.get('refresh_token_expires_in'), (int, float))
-            or body['expires_in'] <= 0 or body['refresh_token_expires_in'] <= 0):
+    lifetimes = (body.get('expires_in'), body.get('refresh_token_expires_in'))
+    if (not isinstance(access, str) or not access.strip() or not isinstance(refresh, str) or not refresh.strip()
+            or any(type(t) not in (int, float) or not 0 < t < math.inf for t in lifetimes)):
         raise FeishuOAuthError('飞书未返回完整的用户授权，请重新授权。')
-    granted = set((body.get('scope') or '').split())
-    if not set(SCOPES).issubset(granted):
+    if not isinstance(body.get('scope'), str) or not set(SCOPES).issubset(body['scope'].split()):
         raise FeishuOAuthError('飞书授权范围不完整，请重新授权并确认只读权限。')
     return body
 
@@ -203,10 +206,10 @@ def _user_info(http, access_token):
         body = response.json()
     except (httpx.HTTPError, ValueError) as exc:
         raise FeishuOAuthError('无法核对飞书用户身份，请重新授权。') from exc
-    if response.status_code != 200 or body.get('code') != 0:
+    if response.status_code != 200 or not isinstance(body, dict) or body.get('code') != 0:
         raise FeishuOAuthError('无法核对飞书用户身份，请重新授权。')
     data = body.get('data') or {}
-    if not isinstance(data.get('open_id'), str) or not data['open_id']:
+    if not isinstance(data, dict) or not isinstance(data.get('open_id'), str) or not data['open_id'].strip():
         raise FeishuOAuthError('飞书用户身份信息不完整，请重新授权。')
     return data
 
@@ -386,10 +389,16 @@ def disconnect(store, user_id):
         revoke_account(db, user_id)
 
 
-def invalidate_grant(store, user_id, grant_id):
+def invalidate_grant(store, user_id, grant_id, rejected_header):
+    """Ignore a late 401 after a different request has already rotated the access token."""
     with store.transaction() as db:
-        db.execute("DELETE FROM objects WHERE kind='feishu_user_grant' AND id=? "
-                   "AND json_extract(body,'$.grant_id')=?", (user_id, grant_id))
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute("SELECT body FROM objects WHERE kind='feishu_user_grant' AND id=? "
+                         "AND json_extract(body,'$.grant_id')=?", (user_id, grant_id)).fetchone()
+        if not row or rejected_header != 'Bearer ' + _decrypt(json.loads(row[0]))['access_token']:
+            return False
+        db.execute("DELETE FROM objects WHERE kind='feishu_user_grant' AND id=?", (user_id,))
+        return True
 
 
 def revoke_account(db, user_id):
