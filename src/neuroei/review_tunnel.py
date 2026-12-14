@@ -134,6 +134,13 @@ def _relay(client: Any, channel: Any) -> None:
         thread.join()
 
 
+def _transport_active(transport: Any) -> bool:
+    try:
+        return transport.is_active()
+    except Exception:  # noqa: BLE001 - a broken transport is a disconnect
+        return False
+
+
 class _Handler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         transport = self.server.transport
@@ -148,7 +155,7 @@ class _Handler(socketserver.BaseRequestHandler):
                 (peer_host, peer_port),
             )
         except Exception:  # noqa: BLE001 - a channel failure must not escape the client thread
-            if not transport.is_active():
+            if not _transport_active(transport):
                 self.server.disconnected.set()
                 self.server.shutdown()
             _shutdown_socket(self.request)
@@ -188,11 +195,7 @@ class _TunnelServer(socketserver.ThreadingTCPServer):
 
     def _watch_transport(self) -> None:
         while not self._monitor_stop.is_set():
-            try:
-                active = self.transport.is_active()
-            except Exception:  # noqa: BLE001 - a dead transport is a clean shutdown
-                active = False
-            if not active:
+            if not _transport_active(self.transport):
                 self.disconnected.set()
                 if not self._monitor_stop.is_set():
                     self.shutdown()
