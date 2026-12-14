@@ -240,14 +240,33 @@ def import_journal(store, account, payload):
     return {'journal_id': key, 'content_version': version, 'project_id': data.project_id}
 
 
+# Read only current revisions. Joining once also isolates stale pointers from
+# other projects instead of loading every historical note for each project.
+_CURRENT_JOURNALS = """
+    FROM objects AS p JOIN objects AS j
+      ON j.kind='research_journal' AND j.id=json_extract(p.body,'$.journal_id')
+    WHERE p.kind='research_journal_current' AND json_extract(j.body,'$.user_id')=?
+"""
+_JOURNAL_ORDER = " ORDER BY json_extract(j.body,'$.record.record_date'), j.id"
+
+
 def current_journals(store, account, project_id):
     project_for(store, account, project_id)
-    rows = []
-    for pointer in store.list('research_journal_current'):
-        journal = store.get('research_journal', pointer['journal_id'])
-        if (journal['user_id'], journal['project_id']) == (account['user_id'], project_id):
-            rows.append(journal)
-    return sorted(rows, key=lambda row: (row['record']['record_date'], row['journal_id']))
+    sql = 'SELECT j.body' + _CURRENT_JOURNALS + " AND json_extract(j.body,'$.project_id')=?" + _JOURNAL_ORDER
+    with store.transaction() as db:
+        return [json.loads(body) for body, in db.execute(sql, (account['user_id'], project_id))]
+
+
+def journal_index(store, user_id):
+    sql = """SELECT json_extract(j.body,'$.project_id'), j.id, json_extract(j.body,'$.title'),
+                    json_extract(j.body,'$.record.record_date'), json_extract(j.body,'$.content_version')
+          """ + _CURRENT_JOURNALS + _JOURNAL_ORDER
+    by_project = {}
+    with store.transaction() as db:
+        for pid, key, title, day, version in db.execute(sql, (user_id,)):
+            by_project.setdefault(pid, []).append({'journal_id': key, 'title': title,
+                                                    'record_date': day, 'content_version': version})
+    return by_project
 
 
 def generated_background_sections(project_id, summary):
@@ -359,6 +378,7 @@ def workspace_state(store, account):
     allowed = accounts.projects_for(store, account)
     deleted = deleted_scopes(store)
     projects = []
+    journals = journal_index(store, account['user_id'])
     heads = {key: value for key, value in store.items('understanding_head')}
     for project in store.list('research_project'):
         if (project['owner_id'] != account['user_id'] or scope_deleted(project, deleted)
@@ -379,9 +399,7 @@ def workspace_state(store, account):
                          'state_version': state['version'] if state else None,
                          'summary': summary,
                          'automation': project.get('automation', {'daily_enabled': False, 'daily_hour': 5, 'timezone': 'Asia/Shanghai'}),
-                         'journals': [{'journal_id': j['journal_id'], 'title': j['title'],
-                                       'record_date': j['record']['record_date'], 'content_version': j['content_version']}
-                                      for j in current_journals(store, account, project_id)]})
+                         'journals': journals.get(project_id, [])})
         if project.get('feishu'):
             projects[-1]['feishu'] = project['feishu']
     result = {'projects': projects}

@@ -175,12 +175,18 @@ def delete(store, user_id):
 
 
 def set_disabled(store, user_id, disabled):
+    if not isinstance(disabled, bool):
+        raise TypeError('请明确选择启用或停用账号。')
     with store.transaction() as db:
         db.execute('BEGIN IMMEDIATE')
         account = find(store, user_id)
         if account is None:
             raise ValueError('账号不存在')
-        account['disabled'] = bool(disabled)
+        if (disabled and account['role'] == 'admin' and not account['disabled']
+                and not any(a['role'] == 'admin' and not a['disabled'] and a['user_id'] != user_id
+                            for a in accounts(store))):
+            raise ValueError('不能停用或删除唯一的管理员账号')
+        account['disabled'] = disabled
         db.execute("UPDATE objects SET body=? WHERE kind='account' AND id=?", (json.dumps(account), user_id))
         if disabled:
             from .feishu_user_auth import revoke_account

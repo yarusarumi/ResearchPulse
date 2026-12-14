@@ -146,7 +146,7 @@ def run(args, config):
             account = accounts.by_login(store, args.username)
             if account is None:
                 raise ValueError('账号不存在')
-            if args.action != 'enable' and account['role'] == 'admin' and not account['disabled']:
+            if args.action == 'delete' and account['role'] == 'admin' and not account['disabled']:
                 admins = [a for a in accounts.accounts(store) if a['role'] == 'admin' and not a['disabled']]
                 if len(admins) <= 1:
                     raise ValueError('不能停用或删除唯一的管理员账号')

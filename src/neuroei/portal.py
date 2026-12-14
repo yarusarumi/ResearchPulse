@@ -590,7 +590,10 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                 self.reply(200, {'changed': True})
                 return
             if self.path == '/api/admin/status':
-                updated = auth.set_disabled(store, target['user_id'], body.get('disabled'))
+                try:
+                    updated = auth.set_disabled(store, target['user_id'], body.get('disabled'))
+                except TypeError as exc:
+                    raise PortalError(str(exc), 'invalid_status') from exc
                 audit_admin(store, action, account['username'], updated['username'],
                             detail={'enabled': not updated['disabled']})
                 self.reply(200, {'disabled': updated['disabled']})
@@ -601,7 +604,9 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                             'denied', reason='project_not_found')
                 self.reject_post(400, '项目不存在。', code='project_not_found')
                 return
-            granted = bool(body.get('granted'))
+            granted = body.get('granted')
+            if not isinstance(granted, bool):
+                raise PortalError('请明确选择授予或取消项目访问权限。', 'invalid_access')
             if granted:
                 auth.grant(store, project, target['user_id'])
             else:
@@ -945,6 +950,9 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                     run = optional(store, 'direction_run', query['run'])
                     key = (run or {}).get('report_id') or query['run']
                     report = store.get('direction_report', key)
+                    if run and (report.get('run_id') != query['run'] or any(
+                            run.get(k) != report.get(k) for k in ('user_id', 'direction_id', 'direction_version'))):
+                        raise ValueError('Direction report does not match this run')
                     load_direction(store, user, report['direction_id'])
                     if report['user_id'] != user:
                         raise ValueError('Direction report owner mismatch')
@@ -958,6 +966,8 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                 elif parsed.path == '/api/project-source':
                     self.require_project(account, query['project'])
                     profile = store.get('profile', f"{query['project']}:{query['version']}")
+                    if (profile['project_id'], profile['version']) != (query['project'], query['version']):
+                        raise ValueError('Profile source version mismatch')
                     block = next((b for b in profile['blocks'] if b['block_id'] == query['block']), None)
                     if block is None:
                         raise ValueError('Missing profile source block')
