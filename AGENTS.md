@@ -29,10 +29,14 @@
 | 方向生成、检索词缓存、日报日期、手动选段和图片转写 | `test_workflow_replay.py` |
 | 来源设置、检索补查、论文身份与全文版本 | `test_literature_preferences.py`、`test_discovery_adaptive.py`、`test_discovery_codex.py`、`test_openalex_pdf.py` |
 | 内置期刊与会议索引、arXiv、PubMed 精确补查 | `test_source_replay.py` |
+| 扩展检索词、一跳引文补查、阅读缓存身份和预算 | `test_search_replay.py` |
 | 摘要审查、模型异常、长文选段、PDF 页码、跨论文综合 | `test_model_replay.py` |
 | HTML 表格、PMC、补充材料、证据溯源与数字核验 | `test_readers_replay.py` |
 | 推荐快照、补读、综合、引文显示与反馈版本 | `test_recommendation_events.py` |
 | 每日调度、邮件格式、失败补发和并发去重 | `test_project_daily_automation.py` |
+| 方向周报的日期范围、内容复用、迟到日报与反馈 | `test_weekly_replay.py` |
+| 命令行项目导入、事实变更、审批和反馈隔离 | `test_profile_replay.py` |
+| 命令行日期统计、补跑识别与中断处理 | `test_cli_replay.py` |
 | 工作台接口与浏览器、历史检索、原文加载和窄屏操作 | `test_desktop_codex_portal.py` 及同名 `.cjs` |
 | 飞书首次配置与本机回调 | `test_feishu_onboarding.py` 和 `feishu_onboarding.cjs` |
 | 便携更新、备份、出错回滚和用户数据保留 | `test_desktop_update.py` |
