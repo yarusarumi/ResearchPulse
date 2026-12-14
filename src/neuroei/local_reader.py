@@ -1,6 +1,6 @@
 """Server-local CPU reader: same job contract as the SSH relay, without transport."""
+import itertools
 import json
-import math
 import os
 import re
 import sys
@@ -17,8 +17,16 @@ PDF_LIMIT = 70_000_000
 _CHUNK = 256 * 1024
 
 
-def _linux_host():
-    return PLATFORM.startswith('linux')
+def _host_error(config, root, platform, service):
+    if not platform.startswith('linux'):
+        return f'UnsupportedLocal{service}Host', 'The server-local backend requires the Linux server itself'
+    try:
+        expected = (Path(root) / 'data').resolve()
+        if Path(config.data_dir).resolve() != expected:
+            return f'Local{service}RootMismatch', 'data_dir must be ' + str(expected)
+    except (TypeError, ValueError, OSError) as exc:
+        return f'Local{service}RootMismatch', str(exc)
+    return None
 
 
 def _awaiting(job_id, budget, error_type, detail, *, live=False, terminal_observed=False):
@@ -78,7 +86,7 @@ def _worker_alive(process_id, job_path):
     target = str(job_path).encode('utf-8')
     return (any(argument.rsplit(b'/', 1)[-1] == b'workflow_reader.py' for argument in arguments)
             and any(left == b'--job' and right == target
-                    for left, right in zip(arguments, arguments[1:], strict=False)))
+                    for left, right in itertools.pairwise(arguments)))
 
 
 def _check_pdf_end(path):
@@ -106,9 +114,10 @@ def _ensure_pdf(pdf_path, pid, job_id):
     with urlopen(request, timeout=45) as response:
         if response.status != 200 or 'content-range' in response.headers:
             raise ValueError('Expected complete official PDF response')
-        expected = int(response.headers.get('content-length', '0'))
-        if expected > PDF_LIMIT:
-            raise ValueError('PDF size budget exceeded')
+        length = response.headers.get('content-length')
+        expected = None if length is None else int(length)
+        if length is not None and (not length.isdecimal() or not 0 < expected <= PDF_LIMIT):
+            raise ValueError('Invalid PDF size or size budget exceeded')
         count = 0
         with part.open('xb') as stream:
             while chunk := response.read(_CHUNK):
@@ -152,20 +161,13 @@ def read_local(config, profile, paper, *, release, budget=4, job_id=None,
         raise ValueError('Explicit reader resume mode required')
     if (isinstance(observation_timeout, bool)
             or not isinstance(observation_timeout, (int, float))
-            or not math.isfinite(observation_timeout)
             or not 0 <= observation_timeout <= 600):
         raise ValueError('Observation timeout must be a finite number of seconds within 0..600')
-    if not _linux_host():
-        return _unavailable(job_id, 'UnsupportedLocalReaderHost', 'host',
-                            'The server-local backend requires the Linux server itself')
-    try:
-        data_dir = config.data_dir
-    except (ValueError, OSError) as exc:
-        return _unavailable(job_id, 'LocalReaderRootMismatch', 'host', str(exc))
-    expected_dir = (Path(ROOT) / 'data').resolve()
-    if data_dir != expected_dir:
-        return _unavailable(job_id, 'LocalReaderRootMismatch', 'host',
-                            'data_dir must be ' + str(expected_dir))
+    if issue := _host_error(config, ROOT, PLATFORM, 'Reader'):
+        # A different host cannot prove the earlier worker never used its reserved budget.
+        if resume_only:
+            return _awaiting(job_id, budget, *issue)
+        return _unavailable(job_id, issue[0], 'host', issue[1])
     needed = {bid for fact in profile.facts for bid in fact.source_blocks}
     compact = profile.model_copy(
         update={'blocks': [block for block in profile.blocks if block.block_id in needed]})
@@ -213,15 +215,14 @@ def _resume(job_id, budget, job, job_path, result_path):
     try:
         pid_text = pid_path.read_text(encoding='ascii').strip()
     except FileNotFoundError:
-        return _awaiting(job_id, budget, 'ObservationPending',
-                         'Input exists; no terminal result/process handle verified')
+        pid_text = None
     except (OSError, UnicodeError):
         return _awaiting(job_id, budget, 'InvalidReaderPidHandle', 'Reader PID handle unreadable')
-    if not pid_text.isdigit():
+    if pid_text is not None and not re.fullmatch(r'[1-9][0-9]{0,9}', pid_text):
         return _awaiting(job_id, budget, 'InvalidReaderPidHandle',
                          'Reader PID handle is not a process id')
     try:
-        live = _worker_alive(int(pid_text), job_path)
+        live = pid_text is not None and _worker_alive(int(pid_text), job_path)
     except OSError as exc:
         return _awaiting(job_id, budget, type(exc).__name__, 'Reader process is not observable')
     # The worker may commit its result between the first read and the process check.
@@ -232,6 +233,9 @@ def _resume(job_id, budget, job, job_path, result_path):
                          'Terminal reader result rejected: ' + str(exc))
     if terminal is not None:
         return terminal
+    if pid_text is None:
+        return _awaiting(job_id, budget, 'ObservationPending',
+                         'Input exists; no terminal result/process handle verified')
     if live:
         return _awaiting(job_id, budget, 'ObservationPending',
                          'The original worker process is still running', live=True)
@@ -243,8 +247,12 @@ def _resume(job_id, budget, job, job_path, result_path):
 def _open_log(path):
     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, 'O_BINARY', 0)
     descriptor = os.open(path, flags, 0o600)
-    os.chmod(path, 0o600)
-    return os.fdopen(descriptor, 'ab')
+    try:
+        os.chmod(path, 0o600)
+        return os.fdopen(descriptor, 'ab')
+    except OSError:
+        os.close(descriptor)
+        raise
 
 
 def _launch(job_id, budget, job, job_path, result_path, pdf_path, pid, release, observation_timeout):
@@ -256,12 +264,12 @@ def _launch(job_id, budget, job, job_path, result_path, pdf_path, pid, release, 
             raise ValueError('Deployed reader release is incomplete; no job was created')
         if not python.is_file():
             raise ValueError('Deployed reader interpreter is missing; no job was created')
-    except Exception as exc:
+    except (OSError, ValueError) as exc:
         return _failed(job_id, budget, type(exc).__name__, 'local_job_validation', str(exc),
                        billing_unknown=False)
     try:
         _ensure_pdf(pdf_path, pid, job_id)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - acquisition errors precede all reader billing
         return _failed(job_id, budget, type(exc).__name__, 'official_pdf_acquisition', str(exc),
                        billing_unknown=False)
     try:
@@ -327,7 +335,7 @@ def _launch(job_id, budget, job, job_path, result_path, pdf_path, pid, release, 
             return _awaiting(job_id, budget, 'ObservationPending',
                              'Observation timeout; the original process was left running',
                              live=True)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - retain the reservation if observation fails
         return _awaiting(job_id, budget, type(exc).__name__,
                          'Worker wait failed; the original process was left running')
     try:

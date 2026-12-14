@@ -1,23 +1,18 @@
 """Server-local CPU ranking: same job contract as the SSH ranking relay, without transport."""
 import itertools
 import json
-import math
 import os
 import re
 import sys
 from pathlib import Path
 from subprocess import DEVNULL, Popen, TimeoutExpired
 
-from .local_reader import _open_log, _write_input
+from .local_reader import _host_error, _open_log, _write_input
 from .paperflow_adapter import validate_mapping
 from .remote_ranking import _job_payload, _same, _validated_result
 
 ROOT = '/srv/researchpulse'
 PLATFORM = sys.platform
-
-
-def _linux_host():
-    return PLATFORM.startswith('linux')
 
 
 def _awaiting(job_id, error_type, detail, *, live=False, terminal_observed=False):
@@ -95,7 +90,6 @@ def rank_local(config, profile, papers, mapping, *, release, job_id,
         raise ValueError('Explicit ranking resume mode required')
     if (isinstance(observation_timeout, bool)
             or not isinstance(observation_timeout, (int, float))
-            or not math.isfinite(observation_timeout)
             or not 0 <= observation_timeout <= 600):
         raise ValueError('Observation timeout must be a finite number of seconds within 0..600')
     mapping = validate_mapping(profile, mapping)
@@ -106,17 +100,10 @@ def rank_local(config, profile, papers, mapping, *, release, job_id,
     payload = _job_payload(profile, papers, mapping, release=release, job_id=job_id)
     data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
     paper_versions = [[p.paper_id, p.version] for p in papers]
-    if not _linux_host():
-        return _unavailable(job_id, 'UnsupportedLocalRankingHost', 'host',
-                            'The server-local backend requires the Linux server itself')
-    try:
-        data_dir = Path(config.data_dir).resolve()
-    except (ValueError, OSError) as exc:
-        return _unavailable(job_id, 'LocalRankingRootMismatch', 'host', str(exc))
-    expected_dir = (Path(ROOT) / 'data').resolve()
-    if data_dir != expected_dir:
-        return _unavailable(job_id, 'LocalRankingRootMismatch', 'host',
-                            'data_dir must be ' + str(expected_dir))
+    if issue := _host_error(config, ROOT, PLATFORM, 'Ranking'):
+        if resume_only:
+            return _awaiting(job_id, *issue)
+        return _unavailable(job_id, issue[0], 'host', issue[1])
     directory = Path(ROOT) / 'data' / 'workflow-rank-jobs'
     job_path = directory / (job_id + '.json')
     result_path = directory / (job_id + '.result.json')
@@ -156,7 +143,7 @@ def _resume(job_path, result_path, payload, *, job_id, profile_version, paper_ve
         raw = job_path.read_text(encoding='utf-8')
     except FileNotFoundError:
         return _awaiting(job_id, 'ObservationPending', 'Existing ranking input disappeared')
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         return _awaiting(job_id, type(exc).__name__, 'Existing ranking input unreadable')
     try:
         saved = json.loads(raw)
@@ -196,7 +183,7 @@ def _resume(job_path, result_path, payload, *, job_id, profile_version, paper_ve
                          'Input exists; no terminal result/process handle verified')
     except (OSError, UnicodeError):
         return _awaiting(job_id, 'InvalidRankingPidHandle', 'Ranking PID handle unreadable')
-    if not pid_text.isdigit():
+    if not re.fullmatch(r'[1-9][0-9]{0,9}', pid_text):
         return _awaiting(job_id, 'InvalidRankingPidHandle',
                          'Ranking PID handle is not a process id')
     try:
