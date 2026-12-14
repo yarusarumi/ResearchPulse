@@ -1,0 +1,90 @@
+{
+  "1502.05477": [
+    "2015-02-19T06:44:25+00:00",
+    "Trust Region Policy Optimization"
+  ],
+  "1511.06581": [
+    "2015-11-20T13:07:54+00:00",
+    "Dueling Network Architectures for Deep Reinforcement Learning"
+  ],
+  "1707.06347": [
+    "2017-07-20T02:32:33+00:00",
+    "Proximal Policy Optimization Algorithms"
+  ],
+  "1708.04552": [
+    "2017-08-15T15:21:53+00:00",
+    "Improved Regularization of Convolutional Neural Networks with Cutout"
+  ],
+  "1709.06560": [
+    "2017-09-19T06:09:47+00:00",
+    "Deep Reinforcement Learning that Matters"
+  ],
+  "1710.09412": [
+    "2017-10-25T18:30:49+00:00",
+    "mixup: Beyond Empirical Risk Minimization"
+  ],
+  "1805.09501": [
+    "2018-05-24T04:05:42+00:00",
+    "AutoAugment: Learning Augmentation Policies from Data"
+  ],
+  "1806.08295": [
+    "2018-06-21T15:39:19+00:00",
+    "How Many Random Seeds? Statistical Power Analysis in Deep Reinforcement Learning Experiments"
+  ],
+  "1812.05905": [
+    "2018-12-13T04:44:29+00:00",
+    "Soft Actor-Critic Algorithms and Applications"
+  ],
+  "1905.04899": [
+    "2019-05-13T08:10:22+00:00",
+    "CutMix: Regularization Strategy to Train Strong Classifiers with Localizable Features"
+  ],
+  "1909.13719": [
+    "2019-09-30T14:05:14+00:00",
+    "RandAugment: Practical data augmentation with no separate search"
+  ],
+  "1911.02150": [
+    "2019-11-06T00:19:05+00:00",
+    "Fast Transformer Decoding: One Write-Head is All You Need"
+  ],
+  "1912.02781": [
+    "2019-12-05T18:18:10+00:00",
+    "AugMix: A Simple Data Processing Method to Improve Robustness and Uncertainty"
+  ],
+  "2005.12729": [
+    "2020-05-25T16:24:59+00:00",
+    "Implementation Matters in Deep Policy Gradients: A Case Study on PPO and TRPO"
+  ],
+  "2108.13264": [
+    "2021-08-30T14:23:48+00:00",
+    "Deep Reinforcement Learning at the Edge of the Statistical Precipice"
+  ],
+  "2305.13245": [
+    "2023-05-22T17:16:38+00:00",
+    "GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints"
+  ],
+  "2307.08691": [
+    "2023-07-17T17:50:36+00:00",
+    "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning"
+  ],
+  "2309.06180": [
+    "2023-09-12T12:50:04+00:00",
+    "Efficient Memory Management for Large Language Model Serving with PagedAttention"
+  ],
+  "2309.17453": [
+    "2023-09-29T17:59:56+00:00",
+    "Efficient Streaming Language Models with Attention Sinks"
+  ],
+  "2401.18079": [
+    "2024-01-31T18:58:14+00:00",
+    "KVQuant: Towards 10 Million Context Length LLM Inference with KV Cache Quantization"
+  ],
+  "2402.02750": [
+    "2024-02-05T06:06:47+00:00",
+    "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache"
+  ],
+  "2407.08608": [
+    "2024-07-11T15:44:48+00:00",
+    "FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision"
+  ]
+}

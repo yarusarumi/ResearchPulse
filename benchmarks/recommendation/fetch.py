@@ -22,8 +22,8 @@ def suite(version):
         extra = json.loads(CASES.with_name("cases-v4.json").read_text(encoding="utf8"))
         sealed = [dict(c, split="holdout") for c in pool["cases"] if c["split"] == "reserve"]
         return {**pool, "version": extra["version"], "cases": sealed + extra["cases"]}
-    if version == "v3":
-        return json.loads(CASES.with_name("cases-v3.json").read_text(encoding="utf-8"))
+    if version in ("v3", "v5"):
+        return json.loads(CASES.with_name(f"cases-{version}.json").read_text(encoding="utf-8"))
     data = json.loads(CASES.read_text(encoding="utf-8"))
     if version == "v1":
         return data
@@ -69,7 +69,7 @@ def read_landing(client, pid, version, as_of):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--suite", choices=["v1", "v2", "v3", "v4"], default="v1")
+    parser.add_argument("--suite", choices=["v1", "v2", "v3", "v4", "v5"], default="v1")
     parser.add_argument("--source", choices=["api", "landing"], default="api")
     args = parser.parse_args()
     fixture = suite(args.suite)

@@ -74,7 +74,7 @@ def analysis_for(case):
     claim = reading(case["supported"], case["quote"]).claims[0].model_dump()
     identity = {k: case[k] for k in ("paper_id", "paper_version")}
     return {**identity, "claims": [claim], "evidence": [{**identity, "evidence_id": "e1", "text": case["quote"]}],
-            "research_suggestions": [{"text": "保持模型不变，仅改变部署方式。", "claim_ids": ["c1"]}]}
+            "research_suggestions": [{"text": "保持模型不变，仅改变部署方式。", "why": "隔离部署影响", "claim_ids": ["c1"]}]}
 
 
 def test_reading_calibration_and_independent_review_metrics():
@@ -228,3 +228,92 @@ def test_reading_controls_have_distinct_papers_and_versioned_source_anchors():
         assert c["trap"] and c["experiment_check"] and set(c["required"]) == {"scope", "method"}
     checks = calibrate(cases)
     assert checks["supported_accepted"] == checks["contradictions_rejected"] == len(cases)
+
+
+def test_new_pool_keeps_unseen_papers_separate_even_from_reading_and_title_runs():
+    from benchmarks.reading.evaluate import suite as reading_suite
+    from benchmarks.recommendation.run import request_for, selected_cases
+
+    pool = suite("v5")
+    active = selected_cases(pool)
+    reserved = [c for c in pool["cases"] if c["split"] == "reserve"]
+    assert len(pool["papers"]) == 22 and len(pool["cases"]) == 18
+    assert set(pool["papers"]).isdisjoint(suite("v2")["papers"] | suite("v3")["papers"])
+    assert len({c["id"] for v in ("v2", "v3", "v4", "v5") for c in suite(v)["cases"]}) == 84
+    used = {pid for c in active for pid in c["labels"]}
+    sealed = {pid for c in reserved for pid in c["labels"]}
+    assert len(sealed) == 6 and not used & sealed and used | sealed == pool["papers"].keys()
+    for c in pool["cases"]:
+        prompt = request_for(c, pool["as_of"]).model_dump_json()
+        assert c["hard_negative"] and all(c["labels"][pid] < 2 and reason not in prompt
+                                          for pid, reason in c["hard_negative"].items())
+    offline = evaluate_titles("v5")
+    assert offline["summary"]["all"]["answerable"] == 12
+    assert [r["id"] for r in offline["questions"]] == [c["id"] for c in active]
+    cases = reading_suite("v4")
+    assert len({c["paper_id"] for c in cases}) == len(cases) == 8
+    for case in cases:
+        pid = case["paper_id"].removeprefix("arxiv:")
+        assert pid in used and case["paper_version"] == pool["papers"][pid]
+        assert case["source"].endswith(f"{pid}{case['paper_version']}#page={case['page']}")
+        assert case["anchor"] and case["trap"] and case["experiment_check"]
+    report = calibrate(cases)
+    assert report["supported_accepted"] == report["contradictions_rejected"] == len(cases)
+
+
+@pytest.mark.parametrize("fault", ["wrong_page", "other_document", "wrong_panel", "empty", "invented", None])
+def test_unearned_experiment_credit_is_blocked_even_if_the_judge_awards_full_marks(fault):
+    from benchmarks.reading.evaluate import suite as reading_suite
+
+    case = reading_suite("v4")[0]
+    analysis = analysis_for(case)
+    analysis["reading_scope"] = {"documents": ["primary"]}
+    analysis["evidence"][0].update(
+        document_id="other" if fault == "other_document" else "primary",
+        provenance=[{"page_no": case["page"] + (fault == "wrong_page")}])
+    suggestion = analysis["research_suggestions"][0]
+    suggestion["why"] = "检验干预效果"
+    if fault == "empty":
+        suggestion["text"] = " "
+    if fault == "invented":
+        suggestion["text"] = "实测吞吐已达到 8765 TFLOPs/s。"
+    review = prepare(case, analysis)
+    review["facts"]["c1"] = {"correct": True, "points": ["method", "scope"]}
+    review["suggestions"][0].update(insight=2, feasibility=2, avoids_trap=True, passes_check=True)
+    with pytest.raises(ValueError, match="figure panel"):
+        assess(case, analysis, review)
+    review["facts"]["c1"]["anchor_verified"] = fault != "wrong_panel"
+    row = assess(case, analysis, review)
+    assert row["experiments_passed"] == row["feasibility"] == row["insight"] == int(fault is None)
+    assert ("method" in row["missing_points"]) == (fault in {"wrong_page", "other_document", "wrong_panel"})
+
+
+@pytest.mark.parametrize(("head", "claim", "conflict"), [
+    ("Precision | Recall", "Recall = 0.61", True),
+    ("Precision | Recall", "Precision 为 0.61，Recall 为 0.82", False),
+    ("Precision | Recall", "MacroRecall = 0.61", False),
+    ("Recall | Recall", "Recall 为 0.61", False),
+])
+def test_column_checks_require_an_unambiguous_metric(head, claim, conflict):
+    from neuroei.table_quality import column_conflict
+
+    assert column_conflict(claim, f"| Name | {head} |\n| --- | --- | --- |\n| A | 0.61 | 0.82 |") == conflict
+
+
+def test_replay_starts_before_fusion_and_checks_the_actual_abstract():
+    from types import SimpleNamespace
+
+    from benchmarks.recommendation.compare import original_order
+    from neuroei.discovery_review import document_fingerprint
+
+    papers = {k: SimpleNamespace(paper_id=k, title=k, paper_version="v1", abstract="Primary evidence.")
+              for k in ("a", "b")}
+    rows = [{"paper_id": k, "ranking_basis": {"score_rank": rank},
+             "applicability_review": {"document_fingerprint": document_fingerprint(papers[k])}}
+            for k, rank in (("a", 2), ("b", 1))]
+    assert original_order({"reviewed_rows": rows}, papers) == [rows[1], rows[0]]
+    with pytest.raises(ValueError, match="Duplicate"):
+        original_order({"reviewed_rows": rows * 2}, papers)
+    papers["a"].abstract = "Changed on the source."
+    with pytest.raises(ValueError, match="document"):
+        original_order({"reviewed_rows": rows}, papers)

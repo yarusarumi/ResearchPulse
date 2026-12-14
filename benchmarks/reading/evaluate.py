@@ -3,11 +3,11 @@ import argparse
 import json
 from pathlib import Path
 
-from neuroei.paper_analysis import Claim, Reading, check_reading, digest
+from neuroei.paper_analysis import Claim, Reading, Suggestion, check_reading, digest
 
 
 def suite(version):
-    if version not in ("v1", "v2", "v3"):
+    if version not in ("v1", "v2", "v3", "v4"):
         raise ValueError("Unknown reading suite")
     return json.loads(Path(__file__).with_name(f"cases-{version}.json").read_text(encoding="utf8"))
 
@@ -39,6 +39,9 @@ def prepare(case, analysis):
     if any(case[key] != analysis[key] for key in ("paper_id", "paper_version")):
         raise ValueError("Wrong paper or version")
     facts = {c["claim_id"]: {"correct": None, "points": []} for c in analysis["claims"]}
+    if "anchor" in case:
+        for entry in facts.values():
+            entry["anchor_verified"] = None
     if len(facts) != len(analysis["claims"]):
         raise ValueError("Ambiguous claim ID")
     rating = {"insight": None, "feasibility": None}
@@ -56,22 +59,36 @@ def assess(case, analysis, review):
         raise ValueError("Review does not match the frozen reading")
     evidence = [e for e in analysis["evidence"] if all(e.get(k) == case[k] for k in ("paper_id", "paper_version"))]
     claims = [Claim.model_validate({k: c[k] for k in Claim.model_fields if k in c}) for c in analysis["claims"]]
+    suggestions = [Suggestion.model_validate(item) for item in analysis["research_suggestions"]]
     reading = Reading(problem=[], methods=[], findings=analysis.get("findings", []), limitations=[], claims=claims,
-                      research_suggestions=[], relevance_to_questions={}, unanswered=[])
-    accepted, _, _ = check_reading(reading, evidence, [])
+                      research_suggestions=suggestions, relevance_to_questions={}, unanswered=[])
+    accepted, _, sections = check_reading(reading, evidence, [])
     linked = {c["claim_id"] for c in accepted}
+    anchored = set(linked)
+    if "page" in case:
+        documents = analysis["reading_scope"]["documents"]
+        on_page = {e["evidence_id"] for e in evidence if e.get("document_id") in documents and
+                   any(p.get("page_no") == case["page"] for p in e.get("provenance", []))}
+        anchored = {c["claim_id"] for c in accepted if any(s["evidence_id"] in on_page for s in c["supports"])}
     accurate, covered = set(), set()
     for cid, verdict in review["facts"].items():
         if type(verdict["correct"]) is not bool or not set(verdict["points"]) <= case["required"].keys():
             raise ValueError("Explicit fact judgement and known evidence points required")
+        if "anchor" in case:
+            if type(verdict.get("anchor_verified")) is not bool:
+                raise ValueError("Verify the requested figure panel or table cells explicitly")
+            if not verdict["anchor_verified"]:
+                anchored.discard(cid)
         if verdict["correct"]:
             accurate.add(cid)
             if cid in linked:
-                covered.update(verdict["points"])
+                covered.update(point for point in verdict["points"] if point != "method" or cid in anchored)
 
     ideas, feasible, safe, passing = [], [], [], []
-    for item, rating in zip(analysis["research_suggestions"], review["suggestions"], strict=True):
-        grounded = bool(item["claim_ids"]) and set(item["claim_ids"]) <= (accurate & linked)
+    for item, rating in zip(suggestions, review["suggestions"], strict=True):
+        refs = set(item.claim_ids)
+        grounded = (bool(refs & anchored) and refs <= (accurate & linked)
+                    and item.model_dump(mode="json") in sections["research_suggestions"])
         for key, scores in (("insight", ideas), ("feasibility", feasible)):
             value = rating[key]
             if type(value) is not int or value not in (0, 1, 2):
@@ -114,7 +131,7 @@ def evaluate(inputs, reviews=None, *, cases=CASES):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("v1", "v2", "v3"), default="v1")
+    parser.add_argument("--suite", choices=("v1", "v2", "v3", "v4"), default="v1")
     parser.add_argument("--analyses", type=Path)
     parser.add_argument("--review", type=Path)
     parser.add_argument("--output", type=Path, required=True)

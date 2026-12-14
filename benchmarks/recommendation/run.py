@@ -184,7 +184,7 @@ def selected_cases(data, requested=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, required=True)
-    parser.add_argument("--suite", choices=["v1", "v2", "v3", "v4"], default="v1")
+    parser.add_argument("--suite", choices=["v1", "v2", "v3", "v4", "v5"], default="v1")
     inputs = parser.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--model", type=Path)
     inputs.add_argument("--replay-scores", type=Path)

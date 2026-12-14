@@ -47,7 +47,7 @@ def evaluate_titles(version="v2"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--suite", choices=["v2", "v3", "v4"], default="v2")
+    parser.add_argument("--suite", choices=["v2", "v3", "v4", "v5"], default="v2")
     args = parser.parse_args()
     report = evaluate_titles(args.suite)
     if args.output:

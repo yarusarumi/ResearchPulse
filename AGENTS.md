@@ -76,7 +76,7 @@ $env:NEUROEI_QA_SCREENSHOTS = Join-Path $env:RP_STAGE ("images-" + (Get-Date -Fo
 python -m pytest -q --durations=6
 ```
 
-浏览器测试使用隔离的临时研究台。运行前把 `RP_STAGE` 设为本机归档目录，或直接指定独立的 `NEUROEI_QA_SCREENSHOTS` 目录。每轮保留工作台、飞书两种回调的桌面及窄屏截图，失败后保留现场，复跑换目录。截图、测试日志与覆盖率结果一起存放在仓库外，不收录真实用户信息。模拟回归不验证第三方服务当日是否可用。推荐与深读评测口径见 `benchmarks/recommendation/README.md`。
+浏览器测试使用隔离的临时研究台。运行前把 `RP_STAGE` 设为本机归档目录，或直接指定独立的 `NEUROEI_QA_SCREENSHOTS` 目录。每轮保留工作台、飞书两种回调的桌面及窄屏截图，失败后保留现场，复跑换目录。截图、测试日志与覆盖率结果一起存放在仓库外，不收录真实用户信息。模拟回归不验证第三方服务当日是否可用。固定题与留出集完整性、图表定位和评审计分在 `tests/test_benchmark_replay.py` 中回归。推荐与深读评测口径见 `benchmarks/recommendation/README.md`。
 
 ## 来源样本维护
 

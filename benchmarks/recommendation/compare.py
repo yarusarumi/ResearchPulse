@@ -5,12 +5,13 @@ from pathlib import Path
 
 from neuroei.discovery import select_recommendations
 from neuroei.discovery_contract import Candidate
+from neuroei.discovery_review import document_fingerprint
 from neuroei.discovery_reviewed_ranker import order_reviewed_matches
 
 if __package__:
-    from .run import eligible_labels, grade, read, request_for, suite, validate_snapshot
+    from .run import eligible_labels, grade, read, request_for, selected_cases, suite, validate_snapshot
 else:
-    from run import eligible_labels, grade, read, request_for, suite, validate_snapshot
+    from run import eligible_labels, grade, read, request_for, selected_cases, suite, validate_snapshot
 
 
 def results(directories):
@@ -24,10 +25,23 @@ def results(directories):
     return rows
 
 
+def original_order(run, papers):
+    """Replay from pre-fusion PaperFlow ranks. Stored reviewed rows may already be fused."""
+    rows = run["reviewed_rows"]
+    ids = [r["paper_id"] for r in rows]
+    if len(ids) != len(set(ids)) or not set(ids) <= papers.keys():
+        raise ValueError("Duplicate or unknown reviewed paper")
+    for row in rows:
+        item = row["applicability_review"]
+        if item["document_fingerprint"] != document_fingerprint(papers[row["paper_id"]]):
+            raise ValueError("Changed reviewed document")
+    return sorted(rows, key=lambda row: row["ranking_basis"]["score_rank"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshot", type=Path, required=True)
-    parser.add_argument("--suite", choices=["v1", "v2"], default="v1")
+    parser.add_argument("--suite", choices=["v1", "v2", "v3", "v4", "v5"], default="v1")
     parser.add_argument("--baseline", type=Path, action="append", required=True)
     parser.add_argument("--prompt", type=Path, action="append", default=[])
     parser.add_argument("--output", type=Path, required=True)
@@ -37,11 +51,12 @@ def main():
     validate_snapshot(fixture, snapshot)
     source = snapshot["papers"]
     baseline, prompt = results(args.baseline), results(args.prompt)
-    required = {case["id"] for case in fixture["cases"]}
+    cases = selected_cases(fixture)
+    required = {case["id"] for case in cases}
     if set(baseline) != required or (args.prompt and set(prompt) != required):
         parser.error("Each supplied run must cover the entire suite exactly once")
     rows = []
-    for case in fixture["cases"]:
+    for case in cases:
         case_id = case["id"]
         req = request_for(case, fixture["as_of"])
         labels = eligible_labels(case, req, source)
@@ -57,14 +72,18 @@ def main():
             )
             for pid in labels for paper in (source[pid.removeprefix("arxiv:")],)
         }
-        ordered = order_reviewed_matches(req, saved["reviewed_rows"], papers)
+        ordered = order_reviewed_matches(req, original_order(saved, papers), papers)
         selected = select_recommendations(req, ordered)
         row = {"id": case_id, "split": case["split"], "baseline": grade(saved["recommendations"], labels),
                "hybrid": grade(selected, labels),
                "hybrid_ids": [value["paper_id"] for value in selected],
                "baseline_ids": [value["paper_id"] for value in saved["recommendations"]]}
         if case_id in prompt:
+            original_order(prompt[case_id], papers)
             row["prompt"] = grade(prompt[case_id]["recommendations"], labels)
+        hard = {"arxiv:" + pid for pid in case.get("hard_negative", {})}
+        for variant, chosen in [("baseline", saved["recommendations"]), ("hybrid", selected)]:
+            row[variant]["hard_hits"] = sorted(hard.intersection(item["paper_id"] for item in chosen))
         for name, run in (("baseline", baseline), ("prompt", prompt)):
             if run and run[case_id]["eligible_labels"] != labels:
                 row[name+"_relabelled"] = [pid for pid, value in labels.items()
@@ -83,8 +102,8 @@ def main():
                     "direct_papers": sum(row["direct_at_3"] for row in values),
                     "false_direct": sum(len(row["false_direct"]) for row in values),
                 }
-    args.output.write_text(json.dumps({"summary": summary, "questions": rows}, ensure_ascii=False, indent=2),
-                           encoding="utf-8")
+    with args.output.open("x", encoding="utf8") as output:
+        json.dump({"summary": summary, "questions": rows}, output, ensure_ascii=False, indent=2)
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 
 

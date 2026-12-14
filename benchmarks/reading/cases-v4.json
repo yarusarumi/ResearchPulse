@@ -1,0 +1,146 @@
+[
+  {
+    "id": "R23",
+    "paper_id": "arxiv:2307.08691",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/2307.08691v1#page=12",
+    "page": 12,
+    "anchor": "Table 1",
+    "question": "换注意力内核后，训练吞吐提升能否直接预测在线解码的尾延迟？如何隔离长度和模型规模？",
+    "required": {
+      "method": "按同一模型、上下文长度和设备逐行比较三种注意力实现。",
+      "scope": "训练表报告的是每卡吞吐，不能读成单请求解码延迟或集群总量。"
+    },
+    "quote": "GPT3-2.7B 8k context 80 TFLOPs/s 175 TFLOPs/s 225 TFLOPs/s",
+    "supported": "该行第三项吞吐为 225 TFLOPs/s。",
+    "contradiction": "该行第三项吞吐为 205 TFLOPs/s。",
+    "trap": "把相邻上下文行抄过来，或者按训练吞吐的倒数推断服务延迟。",
+    "experiment_check": "固定模型、精度和硬件，在相同长度及批量内切换内核。分别测训练和在线服务，在同一请求轨迹上报告延迟分位数、吞吐与重复区间。"
+  },
+  {
+    "id": "R24",
+    "paper_id": "arxiv:2309.06180",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/2309.06180v1#page=11",
+    "page": 11,
+    "anchor": "Figure 15b",
+    "question": "相同并行度的两种解码方案，图中的节省百分比是否代表整个服务的显存降幅？",
+    "required": {
+      "method": "图中比较共享 KV 块的平均节省，区分并行采样输出数和束搜索宽度。",
+      "scope": "绑定 OPT-13B 和 Alpaca 请求轨迹。束宽为六时的读数来自右图，不代表总显存或请求吞吐。"
+    },
+    "quote": "37.56 53.13 55.16",
+    "supported": "图中最后一个柱的标值为 55.16。",
+    "contradiction": "图中最后一个柱的标值为 9.79。",
+    "trap": "混用左右子图、分母或把共享收益当作端到端吞吐增益。",
+    "experiment_check": "分别在两种解码模式内配对切换共享，固定提示和生成长度，记录可共享比例、实际缓存字节、峰值显存和吞吐，分请求长度报告差异。"
+  },
+  {
+    "id": "R25",
+    "paper_id": "arxiv:2305.13245",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/2305.13245v1#page=3",
+    "page": 3,
+    "anchor": "Table 1",
+    "question": "把已有多头检查点转换后，分组注意力是否比单组共享头更快，准确性变化能否直接归因于头数？",
+    "required": {
+      "method": "在同一 XXL 规模下对照 MQA 与八组 GQA 的推理时间，并核对各自继续训练的计算量。",
+      "scope": "时间列和开发集任务质量列含义不同，不能以不同规模的基线替代。"
+    },
+    "quote": "GQA-8-XXL 0.28 47.1 43.5 45.4 47.7 36.3 47.2 28.4 81.6",
+    "supported": "分组方案对应的时间列是 0.28。",
+    "contradiction": "分组方案对应的时间列是 0.24。",
+    "trap": "错用单组基线的时间，忽略转换和继续训练成本。",
+    "experiment_check": "同检查点同训练预算比较头数，同时保留等预算原架构。锁定推理批量、输入输出长度和设备，按任务分别报告速度与质量及重复波动。"
+  },
+  {
+    "id": "R26",
+    "paper_id": "arxiv:2402.02750",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/2402.02750v1#page=3",
+    "page": 3,
+    "anchor": "Table 1",
+    "question": "键和值的低位量化轴能否互换？离线模拟得分能否直接证明线上吞吐收益？",
+    "required": {
+      "method": "固定两比特和分组大小，用同一数据列比较键按通道、值按位置与反过来的配置。",
+      "scope": "量化模拟表是质量测量，两列任务不能混用，线上速度要另测。"
+    },
+    "quote": "| Llama-2-13B | CoQA | TruthfulQA |\n| --- | --- | --- |\n| 2bit (K - C, V - T) | 63.53 | 28.60 |",
+    "supported": "相应配置的 CoQA 得分为 63.53。",
+    "contradiction": "相应配置的 CoQA 得分为 28.60。",
+    "trap": "混用 K 和 V 的轴或对调两列任务，再把模拟效果外推成运行时结论。",
+    "experiment_check": "固定模型、位宽和组大小，对键值两种轴做完整交叉并保留高精度对照。分别在同批样本上测质量，在真实内核下测显存与吞吐。"
+  },
+  {
+    "id": "R27",
+    "paper_id": "arxiv:1806.08295",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/1806.08295v1#page=4",
+    "page": 4,
+    "anchor": "Figure 1",
+    "question": "两条学习曲线的置信区间重叠很少，能否把最后若干评估回合当成独立训练来检验差异？",
+    "required": {
+      "method": "每算法五个训练种子，回合与末段多个时间点在同一次运行内聚合。",
+      "scope": "曲线上逐点区间与两算法最终差异的区间不同，不能据此直接认定显著。"
+    },
+    "quote": "we run a study with N = 5 random seeds for each",
+    "supported": "每组使用了 5 个随机种子。",
+    "contradiction": "每组使用了 100 个随机种子。",
+    "trap": "以评估回合膨胀自由度，或看见分离就停止增加种子。",
+    "experiment_check": "预先确定主要终点、效应量与功效，按独立训练重复做推断。只有设计上配对才用配对分析，报告差异区间与不确定情形。"
+  },
+  {
+    "id": "R28",
+    "paper_id": "arxiv:2005.12729",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/2005.12729v1#page=8",
+    "page": 8,
+    "anchor": "Table 3",
+    "question": "裁剪策略比关闭裁剪分数高，是否足以将差异归因于裁剪，如何排除实现优化？",
+    "required": {
+      "method": "比较同一环境下 PPO 与 PPO-NoClip，同时核对代码级优化和训练预算。",
+      "scope": "表中独立训练的数量下限不同于自助重采样次数，不能把它们相乘。"
+    },
+    "quote": "We train at least 80 agents for each estimate",
+    "supported": "每项估计至少训练 80 个智能体。",
+    "contradiction": "每项估计至少训练 1000 个智能体。",
+    "trap": "选择性报告有利环境，或把自助样本当作独立训练。",
+    "experiment_check": "将裁剪与实现优化做交叉，匹配调参和交互预算，按环境报告独立训练差异和交互区间，避免用区间重叠替代差异检验。"
+  },
+  {
+    "id": "R29",
+    "paper_id": "arxiv:1707.06347",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/1707.06347v1#page=6",
+    "page": 6,
+    "anchor": "Table 1",
+    "question": "连续控制的归一化汇总表能否证明某种裁剪强度在每个任务都胜出？",
+    "required": {
+      "method": "辨认未裁剪且没有惩罚的负值，并区分裁剪与自适应或固定惩罚。",
+      "scope": "多个环境和重复的归一化汇总不能替代每个任务的原始回报。"
+    },
+    "quote": "No clipping or penalty -0.39",
+    "supported": "未裁剪且无惩罚的归一化分数为 -0.39。",
+    "contradiction": "未裁剪且无惩罚的归一化分数为 -0.93。",
+    "trap": "丢失负号，或在同一批环境选出最优强度后用该批环境作独立确认。",
+    "experiment_check": "隔离超参选择与确认评估，固定预算和归一化基准，报告逐环境原始分数、总体聚合与独立训练区间。"
+  },
+  {
+    "id": "R30",
+    "paper_id": "arxiv:1709.06560",
+    "paper_version": "v1",
+    "source": "https://arxiv.org/pdf/1709.06560v1#page=3",
+    "page": 3,
+    "anchor": "Figure 3",
+    "question": "奖励缩放对连续控制的影响是否依赖层归一化？能否从单个环境直接指定所有任务的缩放系数？",
+    "required": {
+      "method": "区分同一环境中开关层归一化的两组缩放曲线。",
+      "scope": "图示为特定环境的 DDPG 实验，其他网络结构的更新散度属于另一项比较。"
+    },
+    "quote": "Figure 3: DDPG reward rescaling on HalfCheetah-v1, with and without layer norm.",
+    "supported": "该对照出现在图 3。",
+    "contradiction": "该对照出现在图 2。",
+    "trap": "将相邻网络规模实验读作奖励缩放效应，或只比较两组各自最好的结果。",
+    "experiment_check": "在固定架构与同等调参预算下交叉开关层归一化和多个缩放水平，用原始未缩放回报作终点，按环境和种子估计交互效应。"
+  }
+]

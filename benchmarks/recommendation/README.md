@@ -150,3 +150,22 @@ python benchmarks/recommendation/run.py --suite v3 --snapshot snapshot-v3.json -
 深读共 35 次调用。两版新论文各 13 次，另用新版本复查 R09、R11、R12、R16 共 9 次。旧题原版取前次原答重新盲评。按篇随机交换 X 和 Y，由独立 AI 评审阅读引文和原文文本。通用启发性与可行性在新题均为满分，专项检查另核对因子交叉、隔离调参数据、重复单位、机制诊断和主要终点。R09 两组均漏掉师生同温下的补偿对照，R12、R16 各漏一个机制要点。所有论文均为部分核验，尚无图像或人工评审。
 
 复跑沿用上节命令，推荐指定 `--suite v4`，深读指定 `--suite v3`。保持与原版相同的 BGE-M3 和 PaperFlow 初排时使用 `--replay-scores` 替代 `--model`，该命令仍会实际调用摘要审查。
+
+## 2026-12-14 新候选池与离线核验
+
+推荐 v5 新增 Q67–84，共 22 篇版本固定的公开论文和 91 对标注。论文与 v1–v4 不重合。默认测试 14 题，其中 12 题有直接答案，另 2 题需要同一个实验同时满足多个条件。Q81–84 及对应的 6 篇图像增强论文留作后续独立评测，题名排序和本轮深读均未使用。此前的 Q65–66 继续保留。候选题名来自对应的 arXiv v1 页面，按论文编号访问 `https://arxiv.org/abs/<编号>v1`。问题与相关性由 Codex 对照版本摘要编写，未经研究者独立复核。
+
+深读 v4 的 R23–30 对应 8 篇首次进入深读评测的论文，均来自 v5 的非保留部分。每篇在 `../reading/cases-v4.json` 记录带页码的原文链接、图表位置、实验陷阱、对照要求及数字反例。保留短引文，R26 将原表头及一行数据按解析器的 Markdown 形式转录。参考 [FlashAttention-2 表 1](https://arxiv.org/pdf/2307.08691v1#page=12)、[PagedAttention 图 15](https://arxiv.org/pdf/2309.06180v1#page=11)、[KIVI 表 1](https://arxiv.org/pdf/2402.02750v1#page=3) 和[随机种子功效分析图 1](https://arxiv.org/pdf/1806.08295v1#page=4)。
+
+在仓库根目录设置 `PYTHONPATH=src`，以下命令不调用模型。第三条使用上轮归档目录中的原始审查记录，需要提供环境变量 `RP_OLD`。输出文件使用未占用的新路径。
+
+```powershell
+python benchmarks/recommendation/offline.py --suite v5 --output title-v5.json
+python benchmarks/reading/evaluate.py --suite v4 --output calibration-v4.json
+python benchmarks/recommendation/compare.py --suite v4 --snapshot "$env:RP_OLD/arxiv-snapshot-v4.json" --baseline "$env:RP_OLD/recFinal" --output comparison-v4.json
+```
+
+- 题名 BM25 的 12 题平均 nDCG@3 为 0.9307。全部 14 题中有 6 题的困难负例进入前三，含 2 道无直接答案题。相关性 1 的背景文献也能贡献排序分，因此单列困难负例。此处没有模型判断或实际开放检索。
+- `compare.py` 跳过保留题，核对候选版本和已审查摘要指纹，将已融合的审查结果按原始 PaperFlow 名次还原，再执行一次排序和选择。历史审查 v1、v3、v4 分别重放 10、16、14 题，得分 94.00、87.79、92.24。v4 当前仍有 Q60、Q63、Q64 的近似条件参考进入前三，误标直接相关为零。Q42、Q45 单独用更新后的旧审查结果重放，两篇历史漏荐均保留为补充对照。
+- 8 组数字正例通过，8 组反例拦截。首次去表头的 R26 只识别出数字存在，未能区分同一行的两列。保留表头后增加明确指标名和数值列的一致性检查。缺少表头、复杂合并列或图像中的含义仍需复核。
+- 有独立评审时沿用前文两步流程。新套题需在每条事实填写 `anchor_verified`，明确引用是否对应指定子图或表格单元。核对版本、阅读文档、实际引用页和评审判断后才给对应方法证据分。实验建议还须通过生产环境的引文、数值与单位校验。旧版评审原样保留。用 10 篇既有论文的两组原答复核旧评审，优化后分组仍为 6/6 和 3/4 通过实验专项检查。本轮没有生成新模型回答，没有给新增论文的建议质量打分。

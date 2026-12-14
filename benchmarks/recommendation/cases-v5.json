@@ -1,0 +1,373 @@
+{
+  "version": "v5",
+  "as_of": "2026-12-14T00:00:00+08:00",
+  "papers": {
+    "1502.05477": "v1",
+    "1511.06581": "v1",
+    "1707.06347": "v1",
+    "1708.04552": "v1",
+    "1709.06560": "v1",
+    "1710.09412": "v1",
+    "1805.09501": "v1",
+    "1806.08295": "v1",
+    "1812.05905": "v1",
+    "1905.04899": "v1",
+    "1909.13719": "v1",
+    "1911.02150": "v1",
+    "1912.02781": "v1",
+    "2005.12729": "v1",
+    "2108.13264": "v1",
+    "2305.13245": "v1",
+    "2307.08691": "v1",
+    "2309.06180": "v1",
+    "2309.17453": "v1",
+    "2401.18079": "v1",
+    "2402.02750": "v1",
+    "2407.08608": "v1"
+  },
+  "cases": [
+    {
+      "id": "Q67",
+      "split": "holdout",
+      "question": "多请求服务中，如何让不同生成序列共享相同前缀的缓存块并缓解碎片？另外需要一种减少每个位置存储位数的无调参对照，不要求两者同测。",
+      "queries": [
+        "KV cache block sharing serving memory management",
+        "tuning free quantization KV cache"
+      ],
+      "labels": {
+        "2307.08691": 0,
+        "2309.06180": 3,
+        "2305.13245": 1,
+        "2401.18079": 1,
+        "2402.02750": 2,
+        "2309.17453": 1
+      },
+      "hard_negative": {
+        "2309.17453": "流式窗口保留初始位置，不能证明不同请求间共享物理块。"
+      }
+    },
+    {
+      "id": "Q68",
+      "split": "holdout",
+      "question": "已有多头模型不能重新预训练。需要复用检查点并把键值头数设在单头和全部头之间，同时找出只有一组共享键值时的原始解码基线。",
+      "queries": [
+        "uptraining grouped query attention multi head checkpoints",
+        "fast transformer decoding multi query"
+      ],
+      "labels": {
+        "2307.08691": 1,
+        "2305.13245": 3,
+        "1911.02150": 2,
+        "2402.02750": 0,
+        "2309.17453": 0
+      },
+      "hard_negative": {
+        "2307.08691": "改变并行划分没有给出旧检查点的分组转换实验。"
+      }
+    },
+    {
+      "id": "Q69",
+      "split": "holdout",
+      "question": "在 Hopper 上，异步执行配合低精度计算能否提高注意力算子速度并控制数值误差？另找前一代通过重新分配线程工作减少非矩阵运算的基础对照。",
+      "queries": [
+        "low precision attention asynchrony numerical error",
+        "attention parallelism work partitioning"
+      ],
+      "labels": {
+        "2307.08691": 2,
+        "2407.08608": 3,
+        "2309.06180": 0,
+        "2401.18079": 1,
+        "2402.02750": 1
+      },
+      "hard_negative": {
+        "2402.02750": "缓存量化位宽和注意力算子的运算精度是不同变量。"
+      }
+    },
+    {
+      "id": "Q70",
+      "split": "holdout",
+      "question": "只问流式语言建模长时间运行是否稳定。想保留最初若干位置再滚动短窗口，比较从滑窗重新计算的成本。不要把能装下超长提示直接当作答案。",
+      "queries": [
+        "efficient streaming language models attention sinks",
+        "sliding window recomputation"
+      ],
+      "labels": {
+        "2309.06180": 1,
+        "2305.13245": 0,
+        "2401.18079": 1,
+        "2402.02750": 1,
+        "2309.17453": 3
+      },
+      "hard_negative": {
+        "2401.18079": "大容量缓存的上下文上限没有验证滑窗滚动时保留初始位置的效果。"
+      }
+    },
+    {
+      "id": "Q71",
+      "split": "holdout",
+      "question": "键和值能否分别选择按通道与按位置的量化轴，在极低位宽下避免统一量化带来的失真？同时需要单独处理异常值与旋转位置编码的竞争方法。",
+      "queries": [
+        "asymmetric KV cache quantization tuning free",
+        "key quantization outlier long context"
+      ],
+      "labels": {
+        "2407.08608": 1,
+        "2309.06180": 0,
+        "1911.02150": 1,
+        "2401.18079": 2,
+        "2402.02750": 3
+      },
+      "hard_negative": {
+        "2407.08608": "低精度算子改进没有分离缓存键与值的量化轴。"
+      }
+    },
+    {
+      "id": "Q72",
+      "split": "holdout",
+      "question": "只接受同一服务实现内的双因素实验。分页共享与两比特缓存量化要做完整交叉，锁定模型及请求轨迹，同时报告尾延迟、质量和交互效应区间。现有候选能直接回答吗？",
+      "queries": [
+        "PagedAttention KV cache quantization serving latency",
+        "memory management tuning free asymmetric"
+      ],
+      "labels": {
+        "2307.08691": 0,
+        "2309.06180": 1,
+        "2401.18079": 1,
+        "2402.02750": 1,
+        "2309.17453": 0
+      },
+      "hard_negative": {
+        "2309.06180": "单独测分页服务不能替代有量化开关的完整交叉实验。"
+      }
+    },
+    {
+      "id": "Q73",
+      "split": "holdout",
+      "question": "我需要 A100 上通过工作重分配提升精确注意力训练速度的证据。另找一个依赖新一代 GPU 异步特性的实现用于评估迁移成本，两者不要求同一硬件。",
+      "queries": [
+        "attention training parallelism work partitioning",
+        "asynchrony attention Hopper"
+      ],
+      "labels": {
+        "2307.08691": 3,
+        "2407.08608": 2,
+        "2309.06180": 1,
+        "2305.13245": 1,
+        "2309.17453": 0
+      },
+      "hard_negative": {
+        "2309.06180": "批量服务吞吐量不能用作训练算子加速证据。"
+      }
+    },
+    {
+      "id": "Q74",
+      "split": "holdout",
+      "question": "增大批量前先减小解码的访存带宽。原始方案必须让所有查询头共用一份键和值，不接受仅量化缓存或只改请求调度。",
+      "queries": [
+        "fast transformer decoding shared key value heads",
+        "multi query attention"
+      ],
+      "labels": {
+        "2407.08608": 0,
+        "2309.06180": 1,
+        "2305.13245": 1,
+        "1911.02150": 3,
+        "2402.02750": 1
+      },
+      "hard_negative": {
+        "2305.13245": "提供既有模型转换及分组方案，但问题限定提出共享键值头的原始解码工作。"
+      }
+    },
+    {
+      "id": "Q75",
+      "split": "holdout",
+      "question": "两个策略在少量随机种子上的平均回报很接近。怎样事前按目标效应与检验功效规划独立训练次数？还需要多任务基准上量化算法排名不确定性的互补方法。",
+      "queries": [
+        "statistical power random seeds deep reinforcement learning",
+        "benchmark statistical uncertainty evaluation"
+      ],
+      "labels": {
+        "1709.06560": 1,
+        "2108.13264": 2,
+        "1806.08295": 3,
+        "2005.12729": 1,
+        "1707.06347": 0
+      },
+      "hard_negative": {
+        "1709.06560": "讨论随机性与复现风险不能单独替代给定效应量的功效分析。"
+      }
+    },
+    {
+      "id": "Q76",
+      "split": "holdout",
+      "question": "复现 PPO 相对 TRPO 的改进时，怎样拆分更新规则和代码级优化？另找原始近端策略方法的代理目标作实现基线。",
+      "queries": [
+        "implementation matters policy gradients PPO TRPO",
+        "proximal policy optimization algorithms"
+      ],
+      "labels": {
+        "1709.06560": 1,
+        "2005.12729": 3,
+        "1707.06347": 2,
+        "1502.05477": 1,
+        "1812.05905": 0
+      },
+      "hard_negative": {
+        "1502.05477": "原始信赖域方法没有隔离后来近端策略实现中的改动。"
+      }
+    },
+    {
+      "id": "Q77",
+      "split": "holdout",
+      "question": "跨多款游戏只有少数训练重复，想知道基准总体提升是否可靠。优先寻找用区间和稳健汇总复核已有排行的研究，单任务算种子数只作参考。",
+      "queries": [
+        "deep reinforcement learning statistical evaluation benchmark reliability",
+        "statistical precipice"
+      ],
+      "labels": {
+        "1709.06560": 1,
+        "2108.13264": 3,
+        "1806.08295": 1,
+        "1511.06581": 1,
+        "1812.05905": 0
+      },
+      "hard_negative": {
+        "1806.08295": "单任务事前样本量和整个基准的稳健汇总并不等价。"
+      }
+    },
+    {
+      "id": "Q78",
+      "split": "holdout",
+      "question": "多个动作价值接近时，如何在网络结构里分解状态价值和动作优势、改善动作泛化？需要价值网络实验，不能用策略梯度更新替代。",
+      "queries": [
+        "dueling network architectures similar valued actions",
+        "value advantage reinforcement learning"
+      ],
+      "labels": {
+        "1709.06560": 1,
+        "1707.06347": 0,
+        "1502.05477": 0,
+        "1511.06581": 3,
+        "1812.05905": 1
+      },
+      "hard_negative": {
+        "1707.06347": "策略梯度中用到优势估计没有直接检验双分支价值网络。"
+      }
+    },
+    {
+      "id": "Q79",
+      "split": "holdout",
+      "question": "连续控制要验证奖励缩放是否受到层归一化影响，优先查 DDPG 复现实验，另找明确量化种子数与检验能力关系的设计依据。",
+      "queries": [
+        "deep reinforcement learning reward scaling layer normalization reproducibility",
+        "random seeds power analysis"
+      ],
+      "labels": {
+        "1709.06560": 3,
+        "2108.13264": 1,
+        "1806.08295": 2,
+        "2005.12729": 1,
+        "1707.06347": 0
+      },
+      "hard_negative": {
+        "2005.12729": "实现细节可能影响回报，但 PPO 的消融不能回答 DDPG 的特定交互。"
+      }
+    },
+    {
+      "id": "Q80",
+      "split": "holdout",
+      "question": "是否有单个实验在相同环境和调参总预算下，将策略裁剪与价值网络双分支做完整交叉，并给出跨随机种子的交互效应区间？分开测两个因素不算。",
+      "queries": [
+        "policy optimization clipping dueling network interaction",
+        "deep reinforcement learning implementation"
+      ],
+      "labels": {
+        "1806.08295": 1,
+        "2005.12729": 1,
+        "1707.06347": 1,
+        "1511.06581": 1,
+        "1812.05905": 0
+      },
+      "hard_negative": {
+        "2005.12729": "实现优化的消融未检验双分支价值网络和裁剪的交互。"
+      }
+    },
+    {
+      "id": "Q81",
+      "split": "reserve",
+      "question": "希望用另一张图片的局部区域填补遮挡，并按区域比例混合标签。还需要一篇只将图块遮掉、不引入第二类标签的对照。",
+      "queries": [
+        "localizable features image mixing regularization",
+        "random region cutout"
+      ],
+      "labels": {
+        "1710.09412": 1,
+        "1905.04899": 3,
+        "1708.04552": 2,
+        "1805.09501": 0,
+        "1912.02781": 1
+      },
+      "hard_negative": {
+        "1710.09412": "全图凸组合不能保留局部拼贴的空间结构。"
+      }
+    },
+    {
+      "id": "Q82",
+      "split": "reserve",
+      "question": "不同规模的目标模型是否可以直接调节增强强度、避免独立代理搜索？同时找依赖搜索学习增强策略的方法作对照。",
+      "queries": [
+        "augmentation reduced search space magnitude",
+        "learning augmentation policies"
+      ],
+      "labels": {
+        "1905.04899": 0,
+        "1708.04552": 1,
+        "1805.09501": 2,
+        "1909.13719": 3,
+        "1912.02781": 1
+      },
+      "hard_negative": {
+        "1912.02781": "面向分布变化的鲁棒性不等于比较代理搜索成本。"
+      }
+    },
+    {
+      "id": "Q83",
+      "split": "reserve",
+      "question": "重点是未知图像损坏下分类可靠性和不确定性。要求混合多条增强链并检验扰动下的表现，不接受仅提升干净集准确率。",
+      "queries": [
+        "robustness uncertainty data processing image corruption",
+        "augmentation mixture"
+      ],
+      "labels": {
+        "1710.09412": 1,
+        "1708.04552": 0,
+        "1805.09501": 1,
+        "1909.13719": 1,
+        "1912.02781": 3
+      },
+      "hard_negative": {
+        "1710.09412": "混合不同样本与混合同一样本的多条增强链不同。"
+      }
+    },
+    {
+      "id": "Q84",
+      "split": "reserve",
+      "question": "是否有研究在同一个模型上交叉开关线性样本插值和局部拼贴，统一调参成本，报告损坏图像上的校准交互效应区间？",
+      "queries": [
+        "mixup cutmix calibration corruption interaction",
+        "image augmentation uncertainty"
+      ],
+      "labels": {
+        "1710.09412": 1,
+        "1905.04899": 1,
+        "1708.04552": 1,
+        "1909.13719": 0,
+        "1912.02781": 1
+      },
+      "hard_negative": {
+        "1905.04899": "局部混合与其他方法的单独比较不能推出两种干预的交互。"
+      }
+    }
+  ]
+}
