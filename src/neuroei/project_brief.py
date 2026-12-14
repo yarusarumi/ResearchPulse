@@ -1,6 +1,6 @@
 """Produce a short, sourced project brief from saved understanding items."""
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 from pydantic import Field
 
@@ -10,11 +10,12 @@ from .llm import ModelFailure
 from .project_understanding import current_items, identity
 from .scope_deletion import require_active
 
-POLICY = 'chinese-research-synthesis-v1'
+POLICY = 'chinese-research-synthesis-v2'
 TITLES = {'goal': '研究目标', 'methods': '主要方法', 'evidence': '已有证据', 'open_questions': '待验证问题'}
 # Adapted from the quick mode in JinCui18/chinese-research-synthesis.
 INSTRUCTION = """用中文调研综合写作的快速模式，为接手项目的研究者综合一份短背景。
 沿研究主题合并跨日期重述，不把日报复述算作独立实验。保留改变判断的不同条件、冲突与证据空白。
+contested 表示未解决的冲突，contradicts 指出相冲突的材料 ID。引用时须说明分歧并引用双方，不只取较新的说法。
 每节最多两句，文字不超过 160 字。保留会影响结论的适用条件。
 严格区分实际采用与仅提出的方法、离线指标与真机表现、定性观察与定量结论。
 不同样本、评估范围或计量口径不能直接比较。待核转录标明待核，具体数字放在详情。
@@ -41,12 +42,32 @@ def saved_brief(store, user_id, project_id):
 
 
 def brief_evidence(state):
+    active = {row['id']: row for row in current_items(state)
+              if row['state_status'] != 'superseded' and row.get('source_refs')}
+    keep = defaultdict(set)
+    # Reserve both sides of recent unresolved disputes within the per-kind limit.
+    for item in reversed(active.values()):
+        if item['relation'] != 'contradicts' or item['state_status'] != 'contested':
+            continue
+        for target in item['target_ids']:
+            if target not in active:
+                continue
+            pair = (item, active[target])
+            costs = Counter(row['kind'] for row in pair if row['id'] not in keep[row['kind']])
+            if all(len(keep[kind]) + cost <= 8 for kind, cost in costs.items()):
+                for row in pair:
+                    keep[row['kind']].add(row['id'])
     groups = defaultdict(list)
-    for item in current_items(state):
-        if item['state_status'] != 'superseded' and item.get('source_refs'):
-            groups[item['kind']].append(item)
-    # Retain early project definitions and recent updates in each category.
-    selected = [item for items in groups.values() for item in (items if len(items) <= 8 else items[:2] + items[-6:])]
+    for item in active.values():
+        groups[item['kind']].append(item)
+    selected = []
+    for kind, items in groups.items():
+        for item in [*items[:2], *reversed(items)]:
+            if len(keep[kind]) == 8:
+                break
+            if item['state_status'] != 'contested':
+                keep[kind].add(item['id'])
+        selected.extend(item for item in items if item['id'] in keep[kind])
     return {f'E{i}': item for i, item in enumerate(selected, 1)}
 
 
@@ -76,6 +97,10 @@ def update_brief(store, account, project_id, state_version, audit_id, *, should_
                 'date': item.get('occurred_on') or item['source_refs'][0].get('record_date'),
                 'source_section': (item['source_refs'][0].get('locator') or {}).get('section')}
                for key, item in evidence.items()]
+    labels = {item['id']: key for key, item in evidence.items()}
+    for row, item in zip(payload, evidence.values(), strict=True):
+        if item['relation'] == 'contradicts' and row['status'] == 'contested':
+            row['contradicts'] = [labels[target] for target in item['target_ids'] if target in labels]
     try:
         if on_start:
             on_start()

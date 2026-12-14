@@ -18,7 +18,7 @@ from .project_understanding import (
     model_payload,
 )
 
-SPAN_PROVIDER = "project-understanding-span-selection-v10"
+SPAN_PROVIDER = "project-understanding-span-selection-v11"
 # Keep persisted evidence IDs independent of changes to the model's selection protocol.
 EVIDENCE_SPAN_NAMESPACE = "project-understanding-span-selection-v3"
 MAX_SPAN_CHARS = 1200
@@ -151,10 +151,12 @@ def _select_prior_context(candidate, columns, rows, query, budget):
     ranks = []
     for index, item in enumerate(items):
         overlap = len(query & _history_terms(" ".join((item["text"], *item.get("conditions", []))))) if query else 0
-        background = item.get("kind") in ("goal", "constraint", "exclusion")
+        active = item.get("state_status") != "superseded"
+        critical = item.get("state_status") == "contested" or (
+            active and item.get("kind") in ("goal", "constraint", "exclusion"))
         date = item.get("occurred_on") or max((sources[refs[ref][0]][1] or sources[refs[ref][0]][2] or ""
                                              for ref in item["citations"]), default="")
-        ranks.append((overlap, background, date, index))
+        ranks.append((critical, overlap, active, date, index))
     groups = sorted(_prior_groups(items), key=lambda group: max(ranks[i] for i in group), reverse=True)
     reduced = {**candidate, "prior_item_columns": columns, "prior_items": [], "prior_citations": [],
                "prior_sources": [], "prior_items_omitted": len(items)}
@@ -185,7 +187,7 @@ def _select_prior_context(candidate, columns, rows, query, budget):
     reduced["prior_items_omitted"] -= len(included)
     return _model_json(reduced), {"total_items": len(items), "sent_items": len(included),
         "omitted_items": reduced["prior_items_omitted"], "omitted_citations": len(refs) - len(citation_ids),
-        "selection": "current_material_overlap_then_project_background_then_recency",
+        "selection": "active_scope_and_conflicts_then_material_overlap_then_recency",
         "corrections_and_contradictions_grouped": True}
 
 

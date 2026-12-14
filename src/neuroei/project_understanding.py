@@ -17,7 +17,7 @@ from .models import SourceBlock
 from .quote_locations import contains_quote, quote_start
 
 TZ = ZoneInfo("Asia/Shanghai")
-POLICY = "project-understanding-v1.6.14"
+POLICY = "project-understanding-v1.6.15"
 QUOTE_RESOLUTION_POLICY = "unique-source-span-nbsp-space-v1"
 MANUAL_SELECTION_POLICY = "feishu-manual-lines-v1"
 MAX_UNDERSTANDING_INPUT_CHARS = 180_000
@@ -526,7 +526,13 @@ def _table_header_for_quote(text, quote, offset):
     return None
 
 
-def _still_supported(ref, text):
+def _still_supported(ref, block):
+    if block is None:
+        return False
+    locator = ref.get("locator") or {}
+    if "section" in locator and (locator["section"] or "").split() != (block.section or "").split():
+        return False
+    text = block.text
     if not ref.get("table_header"):
         return contains_quote(ref["quote"], text)
     # Identical cells can mean different things after a column label changes.
@@ -541,9 +547,24 @@ def _still_supported(ref, text):
     return False
 
 
-def current_items(state):
+def _withdrawn_by_source(state, records):
+    """Mark removed or recontextualized evidence before it can guide this update."""
+    prior = {row["id"]: row for row in state["items"]}
+    withdrawn = {}
+    for record in records:
+        key = record.source_id
+        old = state.get("incomplete_sources", {}).get(key) or state["sources"].get(key)
+        if old:
+            blocks = {b.block_id: b for b in record.blocks}
+            withdrawn[key] = {iid for iid in old["item_ids"] if any(
+                ref["source_id"] == key and not _still_supported(ref, blocks.get(ref["block_id"]))
+                for ref in prior[iid]["source_refs"])}
+    return withdrawn
+
+
+def current_items(state, *, withdrawn=()):
     """Projection only: old snapshots/evidence are never rewritten or removed."""
-    superseded = set(state.get("superseded_ids", []))
+    superseded = set(state.get("superseded_ids", [])).union(withdrawn)
     # A withdrawn correction is not evidence reaffirming an older conclusion. Retain
     # historical retirement; only an explicit new sourced item can re-establish it.
     corrected = {target for item in state["items"] if item["epistemic"] == "recorded"
@@ -863,12 +884,14 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
                 return chunks[:processed] + [chunk for chunk in kept if chunk]
         return chunks
 
+    withdrawn_by_source = _withdrawn_by_source(state, eligible)
+    withdrawn = set().union(*withdrawn_by_source.values())
     plan_chunks = getattr(extractor, "plan_chunks", None)
     if not model_records:
         chunks = []
     elif plan_chunks is not None:
         try:
-            chunks = plan_chunks(model_records, current_items(state), chunk_chars)
+            chunks = plan_chunks(model_records, current_items(state, withdrawn=withdrawn), chunk_chars)
         except UnderstandingContextBudgetExceeded as exc:
             return {**base, "status": "failed", "reason": "model_context_budget_exceeded", "validation_error": str(exc)}
         except ValueError as exc:
@@ -899,9 +922,7 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
             "batch_signature": batch_signature, "bootstrap": bootstrap}, immutable=True)
     new_state = json.loads(json.dumps(state))
     originals = {r.source_id: r for r in eligible}
-    questions, queries, constraints, all_reviews = [], [], [], []
-    evidence_refs, need_details = {}, []
-    query_question_ids = {}
+    proposed_needs, all_reviews = [], []
     may_request = not bootstrap
     index = 0
     client = getattr(extractor, "client", None)
@@ -929,7 +950,7 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
                 stopped = "model_budget_insufficient"
                 break
             records = chunks[index]
-            prior_items = current_items(new_state)
+            prior_items = current_items(new_state, withdrawn=withdrawn)
             if index and plan_chunks is not None:
                 try:
                     replanned = plan_chunks(records, prior_items, chunk_chars)
@@ -1074,41 +1095,7 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
             mapped = {item.id: f"{run}:{index}:{item.id}" for item in extraction.items}
             new_state["items"].extend(packed)
             for need in extraction.needs:
-                refs = [ref for i in packed if i["id"] in {mapped[k] for k in need.change_item_ids}
-                        for ref in i["source_refs"]]
-                ref_ids = []
-                for ref in refs:
-                    ref_id = "understanding-evidence-" + identity([scope, ref])
-                    if ref_id not in evidence_refs:
-                        body = {"user_id": user, "project_id": project, **ref}
-                        store.put("understanding_evidence", ref_id, body, immutable=True)
-                        evidence_refs[ref_id] = body
-                    if ref_id not in ref_ids:
-                        ref_ids.append(ref_id)
-                description = "研究问题：" + need.description
-                if need.method_needed:
-                    description += "；所需方法：" + need.method_needed
-                description += "；下一步决策（建议）：" + need.next_decision
-                need_details.append({"question_id": need.question_id, "research_question": need.description,
-                    "method_needed": need.method_needed or None, "next_decision": need.next_decision,
-                    "constraints": need.constraints, "source_refs": ref_ids,
-                    "epistemic": "inference", "producer_audit_ref": audit_ref})
-                questions.append(ResearchQuestion(id=need.question_id,
-                    description=description,
-                    priority={"high": 3, "medium": 2, "low": 1}[need.priority], source_refs=ref_ids))
-                queries.extend(need.queries)
-                for query in need.queries:
-                    question_ids = query_question_ids.setdefault(query, [])
-                    if need.question_id not in question_ids:
-                        question_ids.append(need.question_id)
-                if need.evidence_concept_groups is not None:
-                    need_details[-1]["evidence_gate_proposal"] = {
-                        "status": "unverified_necessity", "automatic_gate": False,
-                        "source_refs": list(dict.fromkeys(ref_ids)),
-                        "query_refs": list(dict.fromkeys(need.queries)),
-                        "all_of": [{"any_of": group} for group in need.evidence_concept_groups]}
-                    base["warnings"].append("unverified_evidence_gate_proposal:" + need.question_id)
-                constraints.extend(need.constraints)
+                proposed_needs.append((need, [mapped[k] for k in need.change_item_ids], audit_ref))
             all_reviews.extend(r.model_dump() for r in extraction.reviews)
             base["warnings"].extend(extraction.warnings)
             for record in records:
@@ -1143,24 +1130,10 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
                   "run_id": run, "audit_ref": getattr(extractor, "audit_ref", None)}
         store.put("understanding_run", run, result, immutable=True)
         return result
-    # Duplicate stable questions across chunks combine sources rather than changing their identity.
-    merged = {}
-    descriptions = {}
-    for q in questions:
-        descriptions.setdefault(q.id, []).append(q.description)
-        if q.id in merged:
-            existing = merged[q.id]
-            existing.source_refs = list(dict.fromkeys([*existing.source_refs, *q.source_refs]))
-            existing.priority = max(existing.priority, q.priority)
-        else:
-            merged[q.id] = q
-    for q in merged.values():
-        q.description = "；".join(dict.fromkeys(descriptions[q.id]))
     if deferred_images:
         eligible = [record for record in eligible if record.source_id not in deferred_images]
         base['warnings'].append(f'feishu_image_analysis_pending:{len(deferred_images)}')
     source_records = []
-    prior_items_by_id = {i["id"]: i for i in state["items"]}
     for record in eligible:
         source_id = record.source_id
         incomplete = incomplete_sources.get(source_id, {})
@@ -1179,13 +1152,10 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
         source_items = [i["id"] for i in new_state["items"][len(state["items"]):] if any(
             c["source_id"] == record.source_id for c in i["source_refs"])]
         if old:
-            # Preserve whitespace edits. A no-change review cannot keep a deleted
-            # quotation or make a previous number part of a different result.
-            retained = [iid for iid in old["item_ids"] if all(
-                _still_supported(ref, current_text.get(ref["block_id"], ""))
-                for ref in prior_items_by_id[iid]["source_refs"] if ref["source_id"] == source_id)]
+            retired = withdrawn_by_source[source_id]
+            retained = [iid for iid in old["item_ids"] if iid not in retired]
             source_items = list(dict.fromkeys([*retained, *source_items]))
-            new_state["superseded_ids"].extend(iid for iid in old["item_ids"] if iid not in retained)
+            new_state["superseded_ids"].extend(retired)
         saved_source = {"version": record.content_version, "item_ids": source_items, "record": record.model_dump(mode="json")}
         if deferred := deferred_dated_blocks.get(source_id):
             saved_source["deferred_dated_blocks"] = deferred
@@ -1206,6 +1176,61 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
     missing = [kind for kind, ids in new_state["coverage"].items() if not ids]
     if missing:
         base["warnings"].append("no_sourced_items_for:" + ",".join(missing))
+    # Later chunks can correct earlier results. Only build searches from surviving evidence.
+    active = {item["id"]: item for item in projection if item["state_status"] != "superseded"}
+    questions, queries, constraints = [], [], []
+    evidence_refs, need_details, query_question_ids = {}, [], {}
+    for need, item_ids, audit_ref in proposed_needs:
+        refs = [ref for iid in item_ids if iid in active for ref in active[iid]["source_refs"]]
+        if not refs:
+            base["warnings"].append("need_superseded:" + need.question_id)
+            continue
+        ref_ids = []
+        for ref in refs:
+            ref_id = "understanding-evidence-" + identity([scope, ref])
+            if ref_id not in evidence_refs:
+                body = {"user_id": user, "project_id": project, **ref}
+                store.put("understanding_evidence", ref_id, body, immutable=True)
+                evidence_refs[ref_id] = body
+            if ref_id not in ref_ids:
+                ref_ids.append(ref_id)
+        description = "研究问题：" + need.description
+        if need.method_needed:
+            description += "；所需方法：" + need.method_needed
+        description += "；下一步决策（建议）：" + need.next_decision
+        need_details.append({"question_id": need.question_id, "research_question": need.description,
+            "method_needed": need.method_needed or None, "next_decision": need.next_decision,
+            "constraints": need.constraints, "source_refs": ref_ids,
+            "epistemic": "inference", "producer_audit_ref": audit_ref})
+        questions.append(ResearchQuestion(id=need.question_id,
+            description=description,
+            priority={"high": 3, "medium": 2, "low": 1}[need.priority], source_refs=ref_ids))
+        queries.extend(need.queries)
+        for query in need.queries:
+            question_ids = query_question_ids.setdefault(query, [])
+            if need.question_id not in question_ids:
+                question_ids.append(need.question_id)
+        if need.evidence_concept_groups is not None:
+            need_details[-1]["evidence_gate_proposal"] = {
+                "status": "unverified_necessity", "automatic_gate": False,
+                "source_refs": list(dict.fromkeys(ref_ids)),
+                "query_refs": list(dict.fromkeys(need.queries)),
+                "all_of": [{"any_of": group} for group in need.evidence_concept_groups]}
+            base["warnings"].append("unverified_evidence_gate_proposal:" + need.question_id)
+        constraints.extend(need.constraints)
+    # Duplicate stable questions across chunks combine sources rather than changing their identity.
+    merged = {}
+    descriptions = {}
+    for q in questions:
+        descriptions.setdefault(q.id, []).append(q.description)
+        if q.id in merged:
+            existing = merged[q.id]
+            existing.source_refs = list(dict.fromkeys([*existing.source_refs, *q.source_refs]))
+            existing.priority = max(existing.priority, q.priority)
+        else:
+            merged[q.id] = q
+    for q in merged.values():
+        q.description = "；".join(dict.fromkeys(descriptions[q.id]))
     request = None
     if merged and may_request and stopped != "canceled_by_user":
         request = RecommendationRequest(request_id="progress-" + run, user_id=user, project_id=project,

@@ -480,3 +480,64 @@ def test_invalid_or_failed_selection_stops_at_budget_and_preserves_status(failur
     with pytest.raises(spans.ModelFailure if failure else ValueError):
         reader.extract({'prior_items': []})
     assert len(calls) == 1 and reader.provider_audit['status'] == status
+
+
+def test_revised_source_is_rechecked_before_the_model_sees_active_claims(tmp_path):
+    entry = record('方法 A 胜率 85%\n保持条件不变')
+    entry.blocks[0].section = '离线回放'
+    replay(tmp_path, [entry], lambda _: draft(item('a', '方法 A 胜率 85%'), item('b', '保持条件不变')))
+    prior = []
+
+    def review(payload):
+        prior.extend(i['state_status'] for i in payload['prior_items'])
+        return draft(review='no_research_change')
+
+    entry.blocks[0].text = '方法 A 胜率 58%\n保持条件不变'
+    replay(tmp_path, [entry], review)
+    assert prior == ['superseded', 'recorded_candidate']
+    prior.clear()
+    entry.blocks[0].section = '线上试验'
+    result = replay(tmp_path, [entry], review)
+    assert prior == ['superseded', 'superseded']
+    with closing(Store(tmp_path)) as store:
+        assert not store.get('understanding_state', result['run_id'])['coverage']['result']
+
+
+@pytest.mark.parametrize('replacement', [True, False])
+def test_corrected_findings_cannot_drive_a_search_from_an_earlier_chunk(tmp_path, replacement):
+    entry = record('初步判断' + '。' * 329 + '修正结论')
+
+    def extract(payload):
+        prior = payload['prior_items']
+        quote = '修正结论' if prior else '初步判断'
+        need = {'question_id': 'q', 'description': quote, 'priority': 'low' if prior else 'high',
+                'change_item_ids': ['a'], 'queries': [quote], 'constraints': [quote], 'next_decision': quote}
+        relation = {'relation': 'corrects', 'target_ids': [prior[0]['id']]} if prior else {}
+        return draft(item('a', quote, **relation), needs=[need] if replacement or not prior else [])
+
+    result = replay(tmp_path, [entry], extract, chunk_chars=999)
+    assert 'need_superseded:q' in result['warnings']
+    if not replacement:
+        assert not result['request'] and not result['dispatch_recommendation'] and not result['source_refs']
+        return
+    request = result['request']
+    question, = request['research_questions']
+    assert question['priority'] == 1 and '初步判断' not in question['description']
+    assert request['queries'] == request['constraints']['experimental_conditions'] == ['修正结论']
+    assert request['constraints']['query_question_ids'] == {'修正结论': ['q']}
+    assert len(result['source_refs']) == len(result['need_details']) == 1
+
+
+def test_frequent_topic_mentions_do_not_hide_project_goals_or_unresolved_conflicts(monkeypatch):
+    monkeypatch.setattr(spans, 'MAX_UNDERSTANDING_INPUT_CHARS', 1550)
+    prior = [item(str(i), 'calibration update', relation='add', target_ids=[]) for i in range(30)]
+    prior[0].update(text='project scope', kind='goal')
+    prior[1].update(text='earlier result', state_status='contested')
+    prior[2].update(text='disputed result', state_status='contested', relation='contradicts', target_ids=['1'])
+    for row in prior:
+        row['citations'][0].update(source_id=row['id'], record_date=STAMP[:10], source_modified_at=None)
+    encoded, _, audit = spans._fit_model_input({'prior_items': prior}, history_query=['calibration'])
+    payload = json.loads(encoded)
+    assert audit['item_selection']['omitted_items'] > 0
+    assert len(encoded) <= 1550
+    assert {'0', '1', '2', '29'} <= {row[payload['prior_item_columns'].index('id')] for row in payload['prior_items']}
