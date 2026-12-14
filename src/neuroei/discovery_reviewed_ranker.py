@@ -1,6 +1,8 @@
 """Evidence review of a bounded PaperFlow score shortlist."""
 import hashlib
 import json
+import re
+from difflib import SequenceMatcher
 
 from rank_bm25 import BM25Okapi
 
@@ -16,7 +18,7 @@ from .llm import ModelFailure
 from .quote_locations import quote_start
 from .research import tokenize
 
-REVIEWED_SHORTLIST_POLICY = 'paperflow-reviewed-score-shortlist-v8'
+REVIEWED_SHORTLIST_POLICY = 'paperflow-reviewed-score-shortlist-v9'
 
 
 def order_reviewed_matches(request, rows, papers):
@@ -25,9 +27,21 @@ def order_reviewed_matches(request, rows, papers):
         return rows
     ordered = _fuse_query_ranks(request, rows, papers)
 
+    # Break a tie between reviewed core answers using an explicitly requested
+    # focus. Never infer priority from the order of generated search queries.
+    focus = None
+    if len(request.research_questions) == 1:
+        focus = re.search(r'(?<![不优])(?:优先(?:找|看|关注)|先找)([^，。；！？\n]+)',
+                          request.research_questions[0].description)
+
     def core(row):
         review = row.get('applicability_review') or {}
-        return review.get('applicability') == 'direct' and review.get('coverage') == 'core'
+        if review.get('applicability') != 'direct' or review.get('coverage') != 'core':
+            return 0
+        finding = review.get('applicability_reason') or ''
+        if focus and SequenceMatcher(None, focus[1], finding).find_longest_match().size >= 3:
+            return 2
+        return 1
 
     return sorted(ordered, key=core, reverse=True)
 

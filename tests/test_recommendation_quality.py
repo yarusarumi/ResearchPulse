@@ -72,6 +72,18 @@ def test_limited_recommendations_cover_more_reviewed_questions_without_promoting
     assert select_recommendations(req, rows[1:2]) == [rows[1]]
 
 
+@pytest.mark.parametrize('last_links', [['q3'], ['q2', 'q3']])
+def test_last_slot_prefers_broader_coverage_then_question_priority(last_links):
+    raw = request()
+    first = raw['research_questions'][0]
+    raw['research_questions'].extend(dict(first, id=qid, priority=priority)
+                                     for qid, priority in [('q2', 2), ('q3', 5)])
+    req = RecommendationRequest.model_validate({**raw, 'max_recommendations': 2})
+    rows = [{'paper_id': str(i), 'question_ids': ids, 'applicability_review': {'applicability': 'direct'}}
+            for i, ids in enumerate([['q1'], ['q2'], last_links])]
+    assert select_recommendations(req, rows) == [rows[0], rows[2]]
+
+
 def test_bootstrap_survey_counts_towards_method_coverage():
     req = SimpleNamespace(mode='direction_bootstrap', max_recommendations=2)
     rows = [{'paper_id': str(i), 'method_routes': [{'id': route}], 'review_like': i == 0}
@@ -226,3 +238,88 @@ def test_invalid_day_counts_cannot_silently_shorten_a_search(days):
         'constraints': {'window_policy': 'recent_90d', 'window_days': days}})
     with pytest.raises(ValueError, match='window_days'):
         window(req)
+
+
+@pytest.mark.parametrize(('description', 'fallback'), [
+    ('只接受同一数据集上的联合消融，能分离主效应吗？', False),
+    ('在同一批样本下直接比较增强方案，必须报告均值和方差。', False),
+    ('要求同时干预噪声与规模，测量交互作用。', False),
+    ('有没有在同一批次直接比较方法的实测？必须给出配对差值。', False),
+    ('这次不接受间接证据。', False),
+    ('在同一个测试集直接比较，不是必须报告准确率。', True),
+    ('同一训练配置直接比较，必须报告不确定性。分开测也可以。', True),
+    ('只接受同一语言的论文，请提供实现参考。', True),
+    ('只接受直接证据，不考虑方法迁移。', False),
+    ('Only accept a joint experiment with both controls.', False),
+    ('不要求同时干预噪声和规模。', True),
+    ('不要求联合实验，可用双方分别报告的结果。', True),
+    ('只接受联合消融，不可分别举证。', False),
+    ('不要求同测，两组可分别举证，必须报告各自预算。', True),
+    ('优先看联合对照，单独评测也可参考。', True),
+    ('每篇论文必须报告运行时间。', True),
+    ('We do not require a joint experiment.', True),
+    ('We do not only accept direct evidence.', True),
+    ('只接受有独立重复的多因素实验。', False),
+    ('分开测两个因素不算，需要有交互项。', False),
+    ('分开测不算坏事，分别报告也可。', True),
+    ('只接受双因素实验作主结论，背景也可参考。', True),
+    ('仅接受同一篇文章报告两因素对照。', False),
+])
+def test_reference_fallback_respects_explicit_joint_evidence_requests(description, fallback):
+    raw = request()
+    raw['research_questions'][0]['description'] = description
+    req = RecommendationRequest.model_validate(raw)
+    ref = {'paper_id': 'one-factor', 'question_ids': ['q1'], 'applicability_review': {
+        'applicability': 'reference', 'coverage': None}}
+    assert select_recommendations(req, [ref]) == ([ref] if fallback else [])
+    direct = {**ref, 'paper_id': 'tested', 'applicability_review': {'applicability': 'direct', 'coverage': 'core'}}
+    assert select_recommendations(req, [ref, direct]) == [direct]
+
+
+def test_rejected_single_factor_reference_reports_an_evidence_gap():
+    from neuroei.discovery import discover
+    from neuroei.discovery_demo import FixtureSource
+
+    raw = request()
+    raw['queries'] = ['controlled comparison']
+    raw['research_questions'][0]['description'] = '只接受两个因素的联合实验。'
+
+    def rank(_, papers):
+        return [{'paper_id': papers[0].paper_id, 'question_ids': ['q1'], 'reason': '只测了单因素',
+                 'basis': 'title', 'applicability_review': {'applicability': 'reference'}}]
+
+    result = discover(raw, FixtureSource(), ranker=rank, source_names=('arxiv',))
+    assert not result.recommendations and result.status == 'completed'
+    assert result.decisions == [{'paper_id': result.candidates[0].paper_id, 'reason': 'question_evidence_insufficient'}]
+
+
+def test_joint_requirement_does_not_erase_a_reference_for_an_open_question():
+    raw = request()
+    first = raw['research_questions'][0]
+    first['description'] = '仅接受同一预算下的联合实验。'
+    raw['research_questions'].append(dict(first, id='q2', description='还可以借鉴哪些评测方法？'))
+    req = RecommendationRequest.model_validate(raw)
+    refs = {'q1': ['A'], 'q2': ['B']}
+    shared = {'paper_id': 'transfer', 'question_ids': list(refs), 'source_refs': refs,
+              'applicability_review': {'applicability': 'reference', 'question_ids': list(refs)}}
+    [result] = select_recommendations(req, [shared])
+    assert result['question_ids'] == result['applicability_review']['question_ids'] == ['q2']
+    assert result['source_refs'] == {'q2': ['B']}
+    assert shared['question_ids'] == list(refs)
+
+
+def test_explicit_focus_breaks_ties_only_for_direct_core_evidence():
+    raw = request()
+    raw['research_questions'][0]['description'] = '优先找验证标注偏差的方法，另外考察样本量。'
+    req = RecommendationRequest.model_validate(raw)
+    rows = [{'paper_id': str(i), 'question_ids': ['q1'], 'applicability_review': {
+        'applicability': kind, 'coverage': coverage, 'applicability_reason': reason}}
+        for i, (kind, coverage, reason) in enumerate([
+            ('direct', 'core', '研究不同样本量的影响。'), ('reference', 'complementary', '验证标注偏差。'),
+            ('direct', 'partial', '验证标注偏差。'), ('direct', 'core', '在同一数据上量化标注偏差。')])]
+    ordered = order_reviewed_matches(req, rows, {})
+    assert ordered[:2] == [rows[3], rows[0]]
+    assert select_recommendations(req, ordered) == [rows[3]]
+    for text in ('既比较标注偏差，也考察样本量。', '不优先找标注偏差的方法。'):
+        req.research_questions[0].description = text
+        assert order_reviewed_matches(req, rows, {})[:2] == [rows[0], rows[3]]

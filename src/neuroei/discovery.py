@@ -17,7 +17,7 @@ from .discovery_sources import publication_basis
 from .sources import normalize_doi
 
 TZ = ZoneInfo('Asia/Shanghai')
-POLICY = 'discovery-v1.12-distinct-media-leads'
+POLICY = 'discovery-v1.13-direct-evidence-scope'
 
 
 def keys(paper):
@@ -221,11 +221,39 @@ def complementary_reference(primary, rows):
     return None
 
 
+def _requires_direct_evidence(description):
+    """Respect explicit direct-only requests; asking about a comparison alone is not a veto."""
+    if re.search(r'(?<!不)可(?:以)?分别|不(?:要求|必|需要)(?:同时|同测|同一|联合)|也可(?:以)?参考|分开测也可', description):
+        return False
+    return bool(re.search(
+        r'(?<![不非])(?:只|仅)接受[^。！？\n]*(?:直接证据|联合|交叉|因子实验|[两二双多2]因素(?:实验|试验|对照))'
+        r'|(?:分开|分别|单独)(?:测|验证|实验)[^，。！？；\n]{0,16}(?:不算|不够|不接受)(?=[，。！？；\s]|$)'
+        r'|不接受(?:间接证据|旁证|替代证据)'
+        r'|(?<![不无])要求同时(?:干预|操纵|改变|检验)'
+        r'|同一[^。！？\n]*直接比较[^。\n]*(?<!不是)(?<!并非)(?<!不)必须(?:报告|给出|提供)'
+        r"|(?<!not )(?<!n't )\bonly accept (?:a )?(?:joint experiment|direct evidence)\b", description, re.IGNORECASE))
+
+
+def _scope_references(request, rows):
+    restricted = {q.id for q in request.research_questions if _requires_direct_evidence(q.description)}
+    for row in rows:
+        review = row.get('applicability_review') or {}
+        if review.get('applicability') != 'reference' or not restricted.intersection(row['question_ids']):
+            yield row
+            continue
+        # Keep the evidence for other questions without claiming a link to the restricted one.
+        ids = [qid for qid in row['question_ids'] if qid not in restricted]
+        if ids:
+            yield {**row, 'question_ids': ids, 'applicability_review': {**review, 'question_ids': ids},
+                   'source_refs': {qid: refs for qid, refs in row.get('source_refs', {}).items() if qid in ids}}
+
+
 def select_recommendations(request, rows):
     """PaperFlow order remains the tie-breaker; bootstrap first covers evidenced routes."""
     limit = request.max_recommendations
     if request.mode != 'direction_bootstrap':
-        primary = [row for row in rows if row.get('applicability_review', {}).get('applicability') != 'reference']
+        rows = list(_scope_references(request, rows))
+        primary = [row for row in rows if (row.get('applicability_review') or {}).get('applicability') != 'reference']
         if not primary:
             return rows[:min(1, limit)]
         # Add a measured comparison only where a narrower answer is still missing.
@@ -234,18 +262,26 @@ def select_recommendations(request, rows):
             return [*primary, comparison] if comparison else primary
         if len(primary) == limit or limit <= 1 or len(request.research_questions) == 1:
             return primary[:limit]
-        # Keep the top result. Prefer the next direct match covering a new question,
-        # then fill in the original order. Do not infer relevance from keywords.
-        chosen = [primary[0]]
+        # Keep the top match, then cover the most unaddressed questions. Use
+        # explicit priorities to break ties and leave the rest in ranking order.
+        chosen, remaining = [primary[0]], primary[1:]
         covered = set(primary[0]['question_ids'])
-        for row in primary[1:]:
-            if (row.get('applicability_review', {}).get('applicability') == 'direct'
-                    and set(row['question_ids']) - covered):
-                chosen.append(row)
-                covered.update(row['question_ids'])
-                if len(chosen) == limit:
-                    return chosen
-        return (chosen + [row for row in primary if row not in chosen])[:limit]
+        priorities = {q.id: q.priority for q in request.research_questions}
+
+        def gain(row):
+            if (row.get('applicability_review') or {}).get('applicability') != 'direct':
+                return 0, 0
+            new = set(row['question_ids']) - covered
+            return len(new), sum(priorities[qid] for qid in new)
+
+        while len(chosen) < limit:
+            best = max(remaining, key=gain)
+            if not gain(best)[0]:
+                break
+            chosen.append(best)
+            covered.update(best['question_ids'])
+            remaining.remove(best)
+        return (chosen + remaining)[:limit]
     remaining, ordered, covered = list(rows), [], set()
     # First recommendations should orient the user: keep one evidenced survey/review
     # ahead of the diversity fill when the pool contains one.
@@ -603,6 +639,7 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
                                    for row in select_recommendations(req, rows)]
                 selected = {r['paper_id'] for r in recommendations}
                 decisions.extend({'paper_id': p.paper_id, 'reason': 'selected' if p.paper_id in selected
+                                  else 'question_evidence_insufficient' if p.paper_id in seen and not selected
                                   else 'ranking_cutoff' if p.paper_id in seen else 'relevance_insufficient'}
                                  for p in eligible)
                 for decision in decisions:
