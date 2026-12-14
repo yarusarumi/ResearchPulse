@@ -1241,62 +1241,6 @@ wheels = [
 ]
 
 [[package]]
-name = "researchpulse"
-version = "0.3.0"
-source = { editable = "." }
-dependencies = [
-    { name = "cryptography" },
-    { name = "httpx" },
-    { name = "jinja2" },
-    { name = "paramiko" },
-    { name = "pydantic" },
-    { name = "pypdf" },
-    { name = "rank-bm25" },
-    { name = "tzdata" },
-]
-
-[package.optional-dependencies]
-orchestration = [
-    { name = "prefect" },
-]
-paperflow = [
-    { name = "paperflow" },
-]
-supplements = [
-    { name = "pypdf" },
-]
-
-[package.dev-dependencies]
-dev = [
-    { name = "pypdf" },
-    { name = "pytest" },
-    { name = "ruff" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "cryptography", specifier = ">=43,<51" },
-    { name = "httpx", specifier = ">=0.28,<1" },
-    { name = "jinja2", specifier = ">=3.1,<4" },
-    { name = "paperflow", marker = "extra == 'paperflow'", git = "https://github.com/OpenRaiser/PaperFlow?rev=4a835e737490785b3ce51025c85b630cd224318c" },
-    { name = "paramiko", specifier = ">=3.4,<5" },
-    { name = "prefect", marker = "extra == 'orchestration'", specifier = ">=3,<4" },
-    { name = "pydantic", specifier = ">=2.10,<3" },
-    { name = "pypdf", specifier = "==6.10.0" },
-    { name = "pypdf", marker = "extra == 'supplements'", specifier = "==6.10.0" },
-    { name = "rank-bm25", specifier = ">=0.2.2,<1" },
-    { name = "tzdata", specifier = ">=2024.1" },
-]
-provides-extras = ["paperflow", "supplements", "orchestration"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "pypdf", specifier = "==6.10.0" },
-    { name = "pytest", specifier = ">=8,<10" },
-    { name = "ruff", specifier = ">=0.14" },
-]
-
-[[package]]
 name = "numpy"
 version = "2.4.6"
 source = { registry = "https://pypi.org/simple" }
@@ -2389,6 +2333,65 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/42/f2/05f29bc3913aea15eb670be136045bf5c5bbf4b99ecb839da9b422bb2c85/requests-oauthlib-2.0.0.tar.gz", hash = "sha256:b3dffaebd884d8cd778494369603a9e7b58d29111bf6b41bdc2dcd87203af4e9", size = 55650, upload-time = "2024-03-22T20:32:29.939Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/3b/5d/63d4ae3b9daea098d5d6f5da83984853c1bbacd5dc826764b249fe119d24/requests_oauthlib-2.0.0-py2.py3-none-any.whl", hash = "sha256:7dd8a5c40426b779b0868c404bdef9768deccf22749cde15852df527e6269b36", size = 24179, upload-time = "2024-03-22T20:32:28.055Z" },
+]
+
+[[package]]
+name = "researchpulse"
+version = "0.4.0"
+source = { editable = "." }
+dependencies = [
+    { name = "cryptography" },
+    { name = "httpx" },
+    { name = "jinja2" },
+    { name = "paramiko" },
+    { name = "pydantic" },
+    { name = "pypdf" },
+    { name = "rank-bm25" },
+    { name = "tzdata" },
+]
+
+[package.optional-dependencies]
+orchestration = [
+    { name = "prefect" },
+]
+paperflow = [
+    { name = "paperflow" },
+]
+supplements = [
+    { name = "pypdf" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.4", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "pypdf" },
+    { name = "pytest" },
+    { name = "ruff" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "cryptography", specifier = ">=43,<51" },
+    { name = "httpx", specifier = ">=0.28,<1" },
+    { name = "jinja2", specifier = ">=3.1,<4" },
+    { name = "paperflow", marker = "extra == 'paperflow'", git = "https://github.com/OpenRaiser/PaperFlow?rev=4a835e737490785b3ce51025c85b630cd224318c" },
+    { name = "paramiko", specifier = ">=3.4,<5" },
+    { name = "prefect", marker = "extra == 'orchestration'", specifier = ">=3,<4" },
+    { name = "pydantic", specifier = ">=2.10,<3" },
+    { name = "pypdf", specifier = "==6.10.0" },
+    { name = "pypdf", marker = "extra == 'supplements'", specifier = "==6.10.0" },
+    { name = "rank-bm25", specifier = ">=0.2.2,<1" },
+    { name = "tzdata", specifier = ">=2024.1" },
+]
+provides-extras = ["paperflow", "supplements", "orchestration"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "numpy", specifier = ">=1.24,<3" },
+    { name = "pypdf", specifier = "==6.10.0" },
+    { name = "pytest", specifier = ">=8,<10" },
+    { name = "ruff", specifier = ">=0.14" },
 ]
 
 [[package]]
