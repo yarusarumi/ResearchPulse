@@ -1,10 +1,13 @@
 """Scope-checked local fulltexts; paid reading requires an explicit per-job call cap."""
 import json
+import os
 import re
+from datetime import UTC, datetime
 from hashlib import md5, sha256
 from io import BytesIO
 from itertools import islice
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import quote
 
 import httpx
@@ -351,9 +354,12 @@ def resolve_crossref_aircc_pdf(store, paper, request, *, transport=None):
     with httpx.Client(timeout=12, follow_redirects=False, transport=transport) as client:
         response = client.get('https://api.crossref.org/works/'+quote(doi, safe='/'))
         response.raise_for_status()
-        metadata = response.json().get('message', {})
-    if (str(metadata.get('DOI', '')).casefold() != doi or
-            ((metadata.get('resource') or {}).get('primary') or {}).get('URL') != expected):
+        try:
+            metadata = response.json()['message']
+            declared = metadata['resource']['primary']['URL']
+        except (KeyError, TypeError) as exc:
+            raise ValueError('Crossref AIRCC metadata incomplete') from exc
+    if str(metadata.get('DOI', '')).casefold() != doi or declared != expected:
         raise ValueError('Crossref does not declare the expected AIRCC PDF')
     data = download_official_pdf(expected, transport=transport)
     verify_pdf_front_page(data, paper)
@@ -468,9 +474,9 @@ def official_fulltext(store, paper, request, *, transport=None, cached_only=Fals
         saved = store.get('fulltext_document', key)
     except ValueError:
         saved = None
-    if saved:
-        if any(saved[k] != v for k, v in identity.items()):
-            raise ValueError('Fulltext identity mismatch')
+    if saved and any(saved.get(k) != v for k, v in identity.items()):
+        raise ValueError('Fulltext identity mismatch')
+    if saved and path.is_file():
         with path.open('rb') as stream:
             if path.stat().st_size != saved['bytes'] or stream.read(5) != b'%PDF-':
                 raise ValueError('Cached fulltext incomplete')
@@ -503,15 +509,15 @@ def download_official_pdf(url, *, transport=None, accept='application/pdf', max_
         response.raise_for_status()  # No redirect can silently substitute an unversioned document.
         if response.status_code != 200 or 'content-range' in response.headers:
             raise ValueError('Full PDF response required')
-        expected = int(response.headers.get('content-length', '0'))
-        if expected > max_bytes:
+        expected = int(response.headers['content-length']) if 'content-length' in response.headers else None
+        if expected is not None and expected > max_bytes:
             raise ValueError('Fulltext exceeds size budget')
         data = bytearray()
         for chunk in response.iter_bytes():
             data.extend(chunk)
             if len(data) > max_bytes:
                 raise ValueError('Fulltext exceeds size budget')
-    if not data.startswith(b'%PDF-') or b'%%EOF' not in data[-8192:] or (expected and len(data) != expected):
+    if not data.startswith(b'%PDF-') or b'%%EOF' not in data[-8192:] or (expected is not None and len(data) != expected):
         raise ValueError('Incomplete or non-PDF fulltext')
     return bytes(data)
 
@@ -522,15 +528,31 @@ def save_official_pdf(store, paper, request, url, data):
     key = sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     path = store.root/'authorized-fulltexts'/(key+'.pdf')
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists():
-        if path.read_bytes() != data:
-            raise ValueError('Existing fulltext differs from acquired version')
+    try:
         saved = store.get('fulltext_document', key)
-        if any(saved[k] != v for k, v in identity.items()) or saved['bytes'] != len(data):
-            raise ValueError('Existing fulltext identity mismatch')
-        return path
-    with path.open('xb') as stream:
-        stream.write(data)
-    store.put('fulltext_document', key, {**identity, 'path': str(path), 'bytes': len(data),
-                                       'fetched_at': now()}, immutable=True)
+    except ValueError:
+        saved = None
+    if path.exists() and path.read_bytes() != data:
+        raise ValueError('Existing fulltext differs from acquired version')
+    if saved and (any(saved.get(k) != v for k, v in identity.items()) or saved.get('bytes') != len(data)):
+        raise ValueError('Existing fulltext identity mismatch')
+    # A crash may leave either the file or its receipt. Restore only the missing half.
+    if not path.exists():
+        pending = None
+        try:
+            with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+                pending = Path(stream.name)
+                stream.write(data)
+            os.link(pending, path)
+        except FileExistsError:
+            if path.read_bytes() != data:
+                raise ValueError('Existing fulltext differs from acquired version') from None
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
+    if not saved:
+        # Concurrent writers must record the same publication time for the winning file.
+        published = datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat()
+        store.put('fulltext_document', key, {**identity, 'path': str(path), 'bytes': len(data),
+                                           'fetched_at': published}, immutable=True)
     return path

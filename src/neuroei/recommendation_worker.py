@@ -77,25 +77,25 @@ class RequestRanker:
                                          max_candidates=self.policy['max_candidates'],
                                          max_input_characters=self.policy['max_input_characters'])
         client = fulltext_client = None
-        if self.review_calls:
-            from .discovery_review_provider import FlashAbstractReviewer
-            from .discovery_reviewed_ranker import ReviewedPaperFlowRanker
-            client = ai_backend.text_client(discovery_review_config(), self.store,
-                                            'discovery-review:' + self.audit_ref, backend=ai_backend.selected())
-            client.should_stop = self.should_stop
-            reviewer = FlashAbstractReviewer(client, max_calls=1,
-                                             max_input_characters=self.policy['review']['max_input_characters'],
-                                             max_tokens=client.config.max_tokens)
-            fulltext_review = None
-            if self.fulltext_rescue and request.mode == 'progress':
-                from .discovery_fulltext_review import FulltextCandidateReviewer, review_config
-
-                fulltext_client = ai_backend.text_client(review_config(), self.store,
-                    'discovery-fulltext-review:' + self.audit_ref, backend='sol-high')
-                fulltext_client.should_stop = self.should_stop
-                fulltext_review = FulltextCandidateReviewer(self.store, fulltext_client, should_stop=self.should_stop)
-            ranker = ReviewedPaperFlowRanker(ranker, reviewer, max_candidates=40, fulltext_review=fulltext_review)
         try:
+            if self.review_calls:
+                from .discovery_review_provider import FlashAbstractReviewer
+                from .discovery_reviewed_ranker import ReviewedPaperFlowRanker
+                client = ai_backend.text_client(discovery_review_config(), self.store,
+                                                'discovery-review:' + self.audit_ref, backend=ai_backend.selected())
+                client.should_stop = self.should_stop
+                reviewer = FlashAbstractReviewer(client, max_calls=1,
+                                                 max_input_characters=self.policy['review']['max_input_characters'],
+                                                 max_tokens=client.config.max_tokens)
+                fulltext_review = None
+                if self.fulltext_rescue and request.mode == 'progress':
+                    from .discovery_fulltext_review import FulltextCandidateReviewer, review_config
+
+                    fulltext_client = ai_backend.text_client(review_config(), self.store,
+                        'discovery-fulltext-review:' + self.audit_ref, backend='sol-high')
+                    fulltext_client.should_stop = self.should_stop
+                    fulltext_review = FulltextCandidateReviewer(self.store, fulltext_client, should_stop=self.should_stop)
+                ranker = ReviewedPaperFlowRanker(ranker, reviewer, max_candidates=40, fulltext_review=fulltext_review)
             return ranker(request, papers)
         finally:
             self.model_calls = ranker.model_calls
@@ -182,14 +182,15 @@ def execution(store, *, sources, ranker_factory, analyze=None, reader_factory=No
             previous_selection = previous['discovery'].get('audit', {}).get('source_overrides', {}) if retry_discovery else {}
             web = (web_factory(job, previous['input'])
                    if web_factory and retry_discovery and previous_selection.get('web-fallback', True) else None)
-            codex_recovery = (source_recovery_factory(job) if source_recovery_factory and retry_discovery
-                              and previous_selection.get('web-fallback', True) else None)
-            if web is not None and hasattr(web, 'should_stop'):
-                web.should_stop = stop_requested
+            codex_recovery = None
             def report_reading(done, total):
                 save_job_progress(store, job, 'reading' if done < total else 'finalizing',
                                   15 + 80 * done // total, done=done, total=total)
             try:
+                if source_recovery_factory and retry_discovery and previous_selection.get('web-fallback', True):
+                    codex_recovery = source_recovery_factory(job)
+                if web is not None and hasattr(web, 'should_stop'):
+                    web.should_stop = stop_requested
                 return recover_readings(store, snapshot['event_id'], account['user_id'],
                                         reader_factory=reader_factory, discover=retry_discovery, report=report_reading,
                                         should_stop=stop_requested)
@@ -463,7 +464,7 @@ def execute_understanding(store, job, account, *, max_calls, should_stop=None):
                 'reason': 'manual_selection_empty', 'understanding_phase': 'incremental'}
     if ((snapshot.get('feishu') or not background_record) and not batch.records
             and not source_failed and not background_changed):
-        if snapshot.get('feishu_attachment_failures'):
+        if snapshot.get('feishu_attachment_failures') or snapshot.get('feishu_attachments_pending'):
             return {'user_id': account['user_id'], 'event_id': None, 'status': 'partial',
                     'reason': 'feishu_attachments_pending', 'understanding_phase': 'incremental'}
         reason = 'no_update' if snapshot.get('analysis_mode') == 'daily' else 'no_imported_update'
@@ -682,7 +683,8 @@ def main(argv=None, *, shutdown=None):
     desktop = os.environ.get('NEUROEI_DESKTOP') == '1'
     if bool(args.model_path) != bool(args.model_revision) or (not desktop and args.model_path is None):
         parser.error('--model-path and --model-revision are required for paper recommendations')
-    if not args.model_path and (args.fetch_fulltexts or args.max_model_calls or args.max_discovery_review_calls):
+    if not args.model_path and (args.fetch_fulltexts or args.max_model_calls or args.max_discovery_review_calls
+                                or args.recover_discovery_event):
         parser.error('Install the local reading assets before enabling paper recommendations')
     if args.wechat_sources and not args.web_fallback:
         parser.error('--wechat-sources requires the budgeted Search/Fetch provider')
@@ -707,7 +709,8 @@ def main(argv=None, *, shutdown=None):
         torch.set_num_threads(2)
         encoder = bge_cpu(str(args.model_path.resolve(strict=True)))
         encoder.max_seq_length = 1024
-    aliases = json.loads(args.aliases.read_text(encoding='utf-8')) if args.aliases else None
+    aliases = json.loads(args.aliases.read_text(encoding='utf-8-sig')) if args.aliases else None
+    manifest = json.loads(args.fulltext_manifest.read_text(encoding='utf-8-sig')) if args.fulltext_manifest else {}
     store = Store(args.store)
     sources = DiscoverySources(max_results=10, max_pages=1)
     from .discovery_official_plan import plan_official_sources
@@ -722,7 +725,6 @@ def main(argv=None, *, shutdown=None):
         return RequestRanker(store, encoder, aliases=aliases, revision=args.model_revision, audit_ref='job:'+job_id,
                              review_calls=args.max_discovery_review_calls,
                              fulltext_rescue=args.fetch_fulltexts and not job_id.endswith(':adaptive'))
-    manifest = json.loads(args.fulltext_manifest.read_text(encoding='utf-8')) if args.fulltext_manifest else {}
     def reader_factory(job):
         return ConfiguredReader(store, job, manifest, artifacts_path=args.artifacts_path,
                                 embedding_model_path=str(args.model_path.resolve(strict=True)) if args.model_path else None,
