@@ -189,9 +189,12 @@ async function checkQuestionOverview(page) {
     const project = {project_id:'question-overview', title:'机械臂操控研究', initialized:true, summary:[], journals:[]};
     const paper = {paper_id:'arxiv:2611.01234', paper_version:'v1', versions:['v1'], title:'Paired hidden-state controls',
         authors:['Lin Chen','Maya Patel'], arxiv_id:'2611.01234', published_at:'2026-11-18',
+        doi:'10.8888/demo', abstract:'We compare matched observations in two settings.',
         fulltext_links:['https://arxiv.org/pdf/2611.01234v1']};
-    const abstractOnly = {paper_id:'arxiv:2611.01235', paper_version:'v1', title:'Scoring delayed commands', authors:[]};
-    const recommendation = {paper_id:paper.paper_id, question_ids:['state'], basis:'fulltext', reason:'按配对场景测试'},
+    const abstractOnly = {paper_id:'arxiv:2611.01235', paper_version:'v1', title:'Scoring delayed commands', authors:[],
+        abstract:'A counterfactual selection <test> with a delayed instruction.'};
+    const recommendation = {paper_id:paper.paper_id, question_ids:['state'], basis:'fulltext', reason:'按配对场景测试',
+        applicability_review:{applicability:'direct'}},
         scoreRecommendation = {paper_id:abstractOnly.paper_id, question_ids:['scoring'], basis:'abstract',
             reason:'基于原摘要；可单独记录选格正确率；未读全文。',
             matched_evidence:[{scope:'abstract',text:'We score the first selection.'}]};
@@ -245,6 +248,9 @@ async function checkQuestionOverview(page) {
         await carousel.getByRole('button',{name:'下一篇',exact:true}).click();
         await carousel.getByRole('heading',{name:abstractOnly.title,exact:true}).waitFor();
         const abstractCard = carousel.locator('.paper-card').filter({visible:true});
+        await abstractCard.getByText('论文原摘要',{exact:true}).click();
+        await abstractCard.getByText(abstractOnly.abstract,{exact:true}).waitFor();
+        assert.equal(await abstractCard.getByRole('link',{name:/打开 PDF/}).count(),0);
         assert.equal(await abstractCard.locator('.paper-facts').count(),0);
         const quote = abstractCard.getByText('推荐依据原文',{exact:true});
         await quote.click();
@@ -257,6 +263,9 @@ async function checkQuestionOverview(page) {
         await facts.getByText('Lin Chen、Maya Patel',{exact:true}).waitFor();
         await facts.getByText('2026-11-18',{exact:true}).waitFor();
         await facts.getByText('arXiv · 预印本',{exact:true}).waitFor();
+        assert.equal(await facts.getByRole('link',{name:paper.doi}).getAttribute('href'),'https://doi.org/'+paper.doi);
+        await carousel.getByText('直接相关',{exact:true}).waitFor();
+        assert.equal(await carousel.getByRole('link',{name:/打开 PDF/}).getAttribute('href'),paper.fulltext_links[0]);
         assert.equal(await facts.getByText(/期刊影响因子|仅日期/).count(),0);
         await captureLayouts(page, 'paper-recommendation', carousel.locator('.paper-recommendation').filter({visible:true}));
         await carousel.getByText('查看研究问题与建议',{exact:true}).first().click();
@@ -278,6 +287,9 @@ async function checkQuestionOverview(page) {
         await state.getByRole('link',{name:'打开论文深读'}).click();
         await page.getByRole('heading',{name:'与本项目有关的结论与建议'}).waitFor();
         const reading = page.locator('.deep-reading-body');
+        assert.equal(await page.locator('.reading-toolbar').getByRole('link',{name:/打开 PDF/}).getAttribute('href'),paper.fulltext_links[0]);
+        await page.locator('.reading-identity').getByText('论文原摘要',{exact:true}).click();
+        await page.locator('.reading-identity').getByText(paper.abstract,{exact:true}).waitFor();
         const result = reading.getByText('已取得全文 · 有 2 条结论可查原文',{exact:true});
         await result.waitFor();
         await reading.locator('[data-reading-jump="evidence"]').click();
@@ -309,6 +321,9 @@ async function checkQuestionOverview(page) {
         for (let i=0;i<7;i++) saved.unshift({event_id:'recent-'+i, mode:'progress', status:'skipped',
             date:'2026-10-31', reason:'no_update', project_id:project.project_id, input:{}, analyses:[]});
         saved[0].input = {journal_input:{deferred:true,records:[{source_id:'sample', record_date:'2026-10-30'}]}};
+        event.discovery.candidates.push({paper_id:'extra',title:'Extra comparison'});
+        event.discovery.recommendations.push({paper_id:'extra',basis:'abstract',question_ids:['scoring'],
+            applicability_review:{applicability:'reference'},reason:'仅供参考'});
         await page.route('**/api/recommendation-events?journal=recent-6&index=0', route =>
             route.fulfill({json:{blocks:[{text:'原始日报片段',block_id:'line1'}]}}), {times:1});
         await page.reload();
@@ -322,11 +337,26 @@ async function checkQuestionOverview(page) {
         await archive.getByText('本次运行详情', {exact:true}).click();
         await archive.locator('[data-journal-event] summary').click();
         await archive.getByText('原始日报片段', {exact:false}).first().waitFor();
-        for (const term of ['Maya Patel','怎样排除当前画面','实验只覆盖两种','先做配对观察']) {
+        for (const term of ['Maya Patel','怎样排除当前画面','实验只覆盖两种','先做配对观察','https://doi.org/10.8888/DEMO']) {
             await page.locator('#query').fill(term);
             await page.getByText('共 1 条结果 · 当前显示 1 条',{exact:true}).waitFor();
         }
+        await page.locator('#query').fill('counterfactual');
+        const matched = page.locator('#rows [data-paper-carousel]');
+        await matched.getByRole('heading',{name:abstractOnly.title,exact:true}).waitFor();
+        const jump=matched.getByLabel('跳到第几篇');
+        assert.equal(await jump.inputValue(),'1');
+        await jump.selectOption({value:'2'});
+        await page.locator('#mode').selectOption('progress');
+        assert.equal(await jump.inputValue(),'2');
+        await matched.getByText('方法借鉴 · 条件有差异',{exact:true}).waitFor();
+        assert.equal(await matched.evaluate(el=>el.scrollWidth<=el.clientWidth),true);
         await page.locator('#clear-filters').click();
+        await page.locator('#query').fill('counterfactual');
+        assert.equal(await jump.inputValue(),'1');
+        await page.locator('#clear-filters').click();
+        event.discovery.candidates.pop();
+        event.discovery.recommendations.pop();
         await page.getByText('共 8 条结果 · 当前显示 6 条',{exact:true}).waitFor();
         await page.locator('nav [data-page="today"]').click();
         saved.splice(0,7);
@@ -590,6 +620,7 @@ async function run() {
         await page.getByRole('button', {name:'重新登录或切换账号', exact:true}).click();
         await page.getByRole('button', {name:'刷新模型列表', exact:true}).click();
         await page.getByText('account-2@example.test', {exact:true}).waitFor();
+        await page.getByText('只读取到部分 Codex 模型，请刷新列表。', {exact:true}).waitFor();
         await page.getByRole('link', {name:'返回研究台'}).click();
         await page.getByRole('link', {name:'邮件设置', exact:true}).click();
         await page.getByLabel('邮箱地址').fill('owner@example.invalid');

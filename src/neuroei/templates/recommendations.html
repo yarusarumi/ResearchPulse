@@ -72,10 +72,12 @@ button.primary:hover:not(:disabled){background:#115852}
     .task-progress[data-state="running"] .task-progress-track::before{animation:none;transform:translateX(117%)}
 }
 .paper-card-top h3{font-size:1.08rem;line-height:1.45;overflow-wrap:anywhere}
-.paper-facts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:12px 20px;background:#f4f8f7;border-radius:8px;padding:13px 16px;margin:12px 0;overflow-wrap:anywhere}
+.paper-facts{display:flex;flex-wrap:wrap;gap:6px 22px;margin:10px 0;overflow-wrap:anywhere}
+.paper-facts>div{min-width:0;display:flex;gap:7px;align-items:baseline}
 .paper-facts dt{font-size:12px;color:var(--muted)}
 .paper-facts dd{margin:2px 0 0;font-size:14px}
-.paper-facts .paper-authors{grid-column:1/-1}
+.paper-facts dt{flex:none}
+.paper-facts .paper-authors{flex:1 1 210px}
 .paper-authors details{margin:3px 0 0;padding:0;border:0}
 .paper-decision{display:grid;gap:12px;margin-top:12px;overflow-wrap:anywhere}
 .paper-decision h4{font-size:13px;margin:0 0 4px}
@@ -257,6 +259,8 @@ summary{font-size:14px;line-height:1.5}
 .paper-scroll::-webkit-scrollbar-thumb:hover{background:#9fb3b9}
 .paper-scroll:focus-visible{outline:2px solid var(--accent);outline-offset:4px}
 .paper-carousel{border:1px solid var(--line);border-radius:12px;overflow:hidden;margin:14px 0;background:var(--surface);touch-action:pan-y}
+.paper-carousel-controls select{width:auto;min-width:56px;min-height:36px;padding:4px 8px;font-variant-numeric:tabular-nums}
+.paper-carousel-controls label{display:flex;align-items:center;gap:5px;margin:0;color:var(--muted);font-size:13px}
 .paper-carousel-controls{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 14px;border-bottom:1px solid var(--line);background:#fbfcfc}
 .paper-carousel-controls button{min-height:40px;padding:6px 12px}
 .paper-carousel-status{min-width:0;flex:1;text-align:center;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -322,7 +326,25 @@ input,select,textarea{background:#fff}input:focus,select:focus,textarea:focus{bo
 .event>h2{font-size:20px;line-height:1.45;padding-right:116px}.event-meta{color:var(--muted)}.event>section{border-top-color:var(--line)}
 .paper-scroll-wrap{border-color:var(--line);border-radius:12px}.paper-scroll-head{background:#f7faf9;color:var(--muted)}.paper-scroll{padding:14px}
 .paper-card{border-color:var(--line);border-radius:12px}.paper-card-top{display:flex;align-items:flex-start;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:12px}.evidence-badge{display:inline-flex;align-items:center;min-height:24px;padding:2px 8px;border-radius:6px;background:#e1f5ee;color:#085041;font-size:12px}.evidence-badge.status-partial,.evidence-badge.status-unavailable,.evidence-badge.status-pending{background:#faeeda;color:#854f0b}.evidence-badge.status-failed{background:#fcebeb;color:#a32d2d}
-.paper-card-top h3{font-size:18px;line-height:1.5;font-weight:600;color:#20333d;margin:0;flex:1 1 15rem}.paper-facts{background:#f7faf9;border:1px solid #edf2f2;border-radius:8px;padding:12px 14px}.paper-facts dt{font-size:12px}.paper-facts dd{line-height:1.55}
+.paper-card-top h3{font-size:19px;line-height:1.45;font-weight:600;color:#20333d;margin:0;flex:1 1 15rem}
+.paper-facts dd{line-height:1.5;margin:0;min-width:0}
+.paper-abstract p{white-space:pre-line;overflow-wrap:anywhere;line-height:1.75;max-width:78ch}
+.paper-decision .paper-recommendation{margin:2px 0 0}
+.paper-recommendation h4{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.paper-fit{font-size:12px;font-weight:500;color:#075b49;padding:2px 8px;background:#d8efe7;border-radius:5px}
+.paper-fit.transfer{background:#fff1cc;color:#794800}
+.paper-decision>details{margin:0;padding:8px 0 0}
+.paper-card .paper-context{align-items:center}
+.reading-toolbar .paper-link:first-of-type{margin-left:auto}
+@media(max-width:520px){
+    .paper-card-top h3{font-size:17px;flex-basis:100%}
+    .paper-facts{gap:5px 14px}
+    .paper-facts dd{font-size:13px}
+    .paper-facts .paper-authors{flex-basis:100%}
+    .paper-carousel .paper-carousel-controls{gap:4px;padding:7px}
+    .paper-carousel .paper-carousel-controls button{padding:6px}
+    .paper-carousel-controls select{min-width:44px;padding:3px}
+}
 .paper-recommendation{margin:14px 0;padding:12px 0 0;border-top:1px solid var(--line)}.paper-recommendation>h4{margin:0 0 8px}
 .paper-card .paper-recommendation{padding:13px 15px;border-top:0;border-left:3px solid var(--accent);border-radius:0 8px 8px 0;background:#f3f8f6}
 .paper-card .paper-recommendation>h4{color:var(--accent-strong)}.paper-recommendation .paper-reason{color:var(--ink)}
@@ -915,11 +937,10 @@ function directionVersion(config) {
 function currentDirectionRows(config) {
     return events.filter(event => event.direction_id===config.direction_id && event.input?.trigger?.version===directionVersion(config));
 }
-function evidencePDF(paper, evidence, pages) {
-    if (!paper || !evidence || evidence.paper_id!==paper.paper_id || evidence.paper_version!==paper.paper_version) return '';
-    if (pages.length!==1 || !Number.isInteger(pages[0]) || pages[0]<1) return '';
+function versionPDF(paper) {
+    if (!paper) return '';
     const id = /^arxiv:(\d{4}\.\d{4,5})$/.exec(paper.paper_id)?.[1];
-    const version = evidence.paper_version;
+    const version = paper.paper_version;
     let url;
     if (id && /^v[1-9]\d*$/.test(version)) {
         url = 'https://arxiv.org/pdf/'+id+version;
@@ -933,7 +954,13 @@ function evidencePDF(paper, evidence, pages) {
         url = source==='official-pdf-acquisition' ? receipt.metadata_verification?.pdf_url : receipt.url;
     }
     if (!url?.startsWith('https://') || !paper.fulltext_links?.includes(url)) return '';
-    return ` <a href="${escape(url.split('#')[0])}#page=${pages[0]}" target="_blank" rel="noreferrer">打开原文第 ${pages[0]} 页</a>`;
+    return url.split('#')[0];
+}
+function evidencePDF(paper, evidence, pages) {
+    if (!paper || !evidence || evidence.paper_id!==paper.paper_id || evidence.paper_version!==paper.paper_version) return '';
+    if (pages.length!==1 || !Number.isInteger(pages[0]) || pages[0]<1) return '';
+    const url = versionPDF(paper);
+    return url ? ` <a href="${escape(url)}#page=${pages[0]}" target="_blank" rel="noreferrer">打开原文第 ${pages[0]} 页</a>` : '';
 }
 function evidenceQuoteHTML(value) {
     const quote = String(value ?? '');
@@ -1395,6 +1422,7 @@ function paperCardHTML(recommendation, paper, analysis, input, versionUnresolved
     const fromIndex = origins.some(o=>String(o.source||'').startsWith('crossref:')) ? 'Crossref 收录，发表待核实' : '';
     const channel = verifiedVenue ? venue : proceedings || (preprint ? 'arXiv · 预印本' : fromIndex);
     const date = paper?.published_at?.slice(0,10);
+    const doi = /^10\.\d{4,9}\/\S+$/i.test(paper?.doi) ? paper.doi : '';
     const authors = (paper?.authors || []).filter(name=>name.trim());
     const authorText = authors.slice(0,4).map(escape).join('、');
     const authorMore = authors.length>4
@@ -1402,25 +1430,31 @@ function paperCardHTML(recommendation, paper, analysis, input, versionUnresolved
     const link = safeURL(official?.url || origins.find(s=>s.selected_document)?.url || paper?.original_links?.[0]);
     const openCopy = origins.find(entry=>entry.source==='open-access-pdf' &&
         entry.paper_version===paper?.paper_version && paper.fulltext_links?.includes(entry.url));
-    const openCopyLink = safeURL(openCopy?.url);
+    const openCopyLink = safeURL(versionPDF(paper));
     const copyLabel = {submittedVersion:'arXiv 预印本', acceptedVersion:'作者接受稿',
-        publishedVersion:'出版版'}[openCopy?.metadata_verification?.version_kind] || '公开版本';
+        publishedVersion:'出版版'}[openCopy?.metadata_verification?.version_kind] ||
+        (paper?.arxiv_id && /^v[1-9]\d*$/.test(paper.paper_version) ? 'arXiv '+paper.paper_version : '公开版本');
+    const fit = recommendation.applicability_review?.applicability;
+    const fitLabel = fit==='reference' ? '<span class="paper-fit transfer">方法借鉴 · 条件有差异</span>' :
+        fit==='direct' ? '<span class="paper-fit">直接相关</span>' : '';
     const questions = linkedPaperQuestions(recommendation,analysis,input);
     const readingStatus = analysis ? readingStatusLabel(analysis) :
         versionUnresolved ? '全文版本待核实' : '尚未分析';
     const readingStatusClass = hasReadingResults(analysis) ? 'completed' : analysis?.status || 'pending';
     return `<section class="paper-card" data-paper-id="${escape(recommendation.paper_id)}">
         <div class="paper-card-top"><h3>${escape(paper?.title || '论文标题暂无记录')}</h3><span class="evidence-badge status-${escape(readingStatusClass)}">${escape(readingStatus)}</span></div>
-        ${channel || date || authors.length ? `<dl class="paper-facts">
+        ${channel || date || authors.length || doi ? `<dl class="paper-facts">
             ${channel ? `<div><dt>发表渠道</dt><dd>${escape(channel)}</dd></div>` : ''}
             ${date ? `<div><dt>公开日期</dt><dd>${escape(date)}</dd></div>` : ''}
+            ${doi ? `<div><dt>DOI</dt><dd><a href="https://doi.org/${escape(encodeURI(doi).replaceAll('#','%23').replaceAll('?','%3F'))}" target="_blank" rel="noreferrer">${escape(doi)}</a></dd></div>` : ''}
             ${authors.length ? `<div class="paper-authors"><dt>作者</dt><dd>${authorText}${authorMore}</dd></div>` : ''}
         </dl>` : ''}
         <div class="paper-context">${eventId?`<a class="deepread-link" href="${escape(readingURL(eventId,recommendation.paper_id))}" data-open-deepread="${escape(eventId)}" data-deepread-paper="${escape(recommendation.paper_id)}">进入论文深读</a>`:''}
             ${link==='#' ? '' : `<a class="paper-link" href="${escape(link)}" target="_blank" rel="noreferrer">查看论文页面 ↗</a>`}
             ${openCopyLink==='#' ? '' : `<a class="paper-link" href="${escape(openCopyLink)}" target="_blank" rel="noreferrer">打开 PDF（${escape(copyLabel)}）↗</a>`}</div>
         <div class="paper-decision">
-            <div class="paper-recommendation"><h4>推荐理由</h4>${paperReasonHTML(recommendation,analysis)}</div>
+            <div class="paper-recommendation"><h4>推荐理由${fitLabel}</h4>${paperReasonHTML(recommendation,analysis)}</div>
+            ${paper?.abstract?.trim() ? `<details class="paper-abstract"><summary>论文原摘要</summary><p>${escape(paper.abstract.trim())}</p></details>` : ''}
             ${questions.length ? `<details><summary>查看研究问题与建议</summary>${paperQuestionContextHTML(questions,paper,analysis,journalSources)}</details>` : ''}
             ${recommendationEvidenceHTML(recommendation,paper)}
         </div>
@@ -1433,6 +1467,7 @@ function paperCardHTML(recommendation, paper, analysis, input, versionUnresolved
     </section>`;
 }
 const paperCarouselState = new Map();
+const historySearches = new Map();
 function paperCarouselHTML(event, discovery, analyses, input, isSnapshot) {
     const recommendations = discovery?.recommendations || [];
     if (!recommendations.length) return '';
@@ -1445,7 +1480,13 @@ function paperCarouselHTML(event, discovery, analyses, input, isSnapshot) {
     }).join('');
     const overview = questionOverviewHTML(recommendations,discovery.candidates || [],analyses,input,event.event_id,isSnapshot);
     return `${overview}<div class="paper-carousel" data-paper-carousel data-carousel-key="${escape(key)}" tabindex="0" role="region" aria-roledescription="carousel" aria-label="推荐论文">
-        ${recommendations.length > 1 ? `<div class="paper-carousel-controls"><button type="button" data-carousel-prev aria-label="上一篇" disabled>← 上一篇</button><span class="paper-carousel-status" data-carousel-status aria-live="polite">第 1 / ${recommendations.length} 篇</span><button type="button" data-carousel-next aria-label="下一篇">下一篇 →</button></div>` : ''}
+        ${recommendations.length > 1 ? `<div class="paper-carousel-controls">
+            <button type="button" data-carousel-prev aria-label="上一篇" disabled>← 上一篇</button>
+            ${recommendations.length > 2 ? `<label>第<select data-carousel-jump aria-label="跳到第几篇">
+                ${recommendations.map((_,i)=>`<option value="${i}">${i+1}</option>`).join('')}
+                </select> / ${recommendations.length} 篇</label>` :
+                '<span class="paper-carousel-status" data-carousel-status aria-live="polite">第 1 / 2 篇</span>'}
+            <button type="button" data-carousel-next aria-label="下一篇">下一篇 →</button></div>` : ''}
         <div class="paper-carousel-viewport">${event.status === 'processing' ? '<p class="reading-scope candidate-note">正在逐篇深读。</p>' : ''}${slides}</div>
     </div>`;
 }
@@ -1463,6 +1504,8 @@ function setPaperCarouselIndex(carousel, nextIndex) {
     });
     const title = slides[index].querySelector('h3')?.textContent?.trim() || '论文标题暂无记录';
     const status = carousel.querySelector('[data-carousel-status]');
+    const jump = carousel.querySelector('[data-carousel-jump]');
+    if (jump) jump.value = String(index);
     if (status) status.textContent = `第 ${index + 1} / ${slides.length} 篇`;
     slides[index].setAttribute('aria-label', title);
     const previous = carousel.querySelector('[data-carousel-prev]');
@@ -1616,13 +1659,18 @@ function eventStatusLabel(event) {
     return eventOutcome(event).label;
 }
 const historyIndex = new WeakMap();
-function historyText(event) {
+function historyEntry(event) {
     if (historyIndex.has(event)) return historyIndex.get(event);
     const discovery = event.discovery || {};
-    const papers = (discovery.recommendations || []).flatMap(recommendation => {
+    const papers = (discovery.recommendations || []).map(recommendation => {
         const paper = (discovery.candidates || []).find(row => row.paper_id === recommendation.paper_id);
-        return [recommendation.paper_id, paper?.title, paper?.venue, paper?.doi, ...(paper?.authors || []),
-            recommendation.reason, recommendation.applicability_review?.applicability_reason];
+        const reading = (event.analyses || []).find(row=>row.paper_id===recommendation.paper_id);
+        return [recommendation.paper_id, paper?.title, paper?.venue, paper?.doi, paper?.arxiv_id, paper?.abstract,
+            ...(paper?.authors || []), ...(paper?.original_links || []), recommendation.reason,
+            recommendation.applicability_review?.applicability_reason,
+            ...(reading?.claims || []).map(p=>p.text), ...(reading?.research_suggestions || []).map(p=>p.text),
+            ...(event.input?.research_questions || []).filter(q=>recommendation.question_ids?.includes(q.id))
+                .map(q=>q.description)].filter(Boolean).join('\n').toLocaleLowerCase('zh-CN');
     });
     const outcome = eventOutcome(event);
     const questions = (event.input?.research_questions || []).map(row => row.description);
@@ -1630,9 +1678,10 @@ function historyText(event) {
         [...(row.claims || []), ...(row.research_suggestions || [])].map(point => point.text));
     const synthesis = (event.synthesis?.insights || []).map(row => row.text);
     const text = [event.date, event.reason, modes[event.mode], outcome.label, outcome.note, scopeLabel(event),
-        ...papers, ...questions, ...readings, ...synthesis].filter(Boolean).join(' ').toLocaleLowerCase('zh-CN');
-    historyIndex.set(event, text);
-    return text;
+        ...questions, ...readings, ...synthesis].filter(Boolean).join('\n').toLocaleLowerCase('zh-CN');
+    const entry = {text,papers};
+    historyIndex.set(event, entry);
+    return entry;
 }
 let readingData=null, readingError='', readingRequest=0, readingNotice='', readingSaving=false;
 const readingDrafts=new Map();
@@ -1733,12 +1782,13 @@ function renderReading(out){
     $('title').textContent=paper.title||'论文深读';document.title=(paper.title||'论文深读')+' · ResearchPulse';
     const template=document.createElement('template');template.innerHTML=paperCardHTML(recommendation,paper,analysis,input,false,'',journal_sources);
     const card=template.content.firstElementChild;
-    out.innerHTML=`<div class="reading-toolbar">${back}${card.querySelector('.paper-link')?.outerHTML||''}</div>
+    out.innerHTML=`<div class="reading-toolbar">${back}${[...card.querySelectorAll('.paper-context .paper-link')].map(a=>a.outerHTML).join('')}</div>
         ${readingError?`<p role="alert">更新未完成，保留已读取内容。${escape(readingError)}</p>`:''}
         <section class="panel reading-identity" aria-label="论文信息">
             <p class="reading-scope">${escape(modes[data.context.mode])} · ${escape(data.context.date)} · 论文版本 ${escape(paperVersionLabel(paper.paper_version))}</p>
             ${questionOverviewHTML([recommendation],[paper],analysis ? [analysis] : [],input || {})}
             ${card.querySelector('.paper-facts')?.outerHTML || ''}${card.querySelector('.paper-recommendation').outerHTML}
+            ${card.querySelector('.paper-abstract')?.outerHTML || ''}
             ${questions.length ? `<details><summary>查看完整的研究问题与依据</summary>
                 ${card.querySelector('.paper-question-context')?.outerHTML || ''}</details>` : ''}
             ${recommendationEvidenceHTML(recommendation,paper)}
@@ -1822,7 +1872,7 @@ if(page==='history'){renderHistory(out);return;}
 renderSources(out);}
 function renderHistory(out) {
     out.innerHTML = `<div class="filters" aria-label="历史筛选">
-        <label class="filter-search">搜索历史推送<input type="search" id="query" placeholder="论文、作者、研究问题、结论或建议" autocomplete="off"></label>
+        <label class="filter-search">搜索历史推送<input type="search" id="query" placeholder="标题、作者、DOI、摘要、研究问题或结论" autocomplete="off"></label>
         <label>流程<select id="mode"><option value="">全部</option><option value="progress">今日推荐</option><option value="direction">关注方向</option></select></label>
         <label>项目或方向<select id="scope"><option value="">全部</option>${scopeOptions()}</select></label>
         <label>日期<input type="date" id="date"></label>
@@ -1834,13 +1884,21 @@ function renderHistory(out) {
         <div id="rows"></div><button class="history-more" id="history-more" type="button">显示更多</button>
         <p class="legacy-links">历史资料：<a href="/legacy#reports">报告归档</a> · <a href="/legacy#papers">论文归档</a> · <a href="/legacy#project">项目依据</a></p>`;
     const filter = () => {
-        const query = $('query').value.trim().toLocaleLowerCase('zh-CN');
+        const query = $('query').value.trim().toLocaleLowerCase('zh-CN')
+            .replace(/^(?:https?:\/\/(?:dx\.)?doi\.org\/|doi:\s*)(?=10\.)/,'');
+        const hits = new Map();
+        function matches(event) {
+            const entry = historyEntry(event);
+            const index = entry.papers.findIndex(paper=>paper.includes(query));
+            if (index>=0) hits.set(event,index);
+            return index>=0 || entry.text.includes(query);
+        }
         const filtered = events.filter(event =>
             (!$('mode').value || ($('mode').value==='direction' ? event.mode!=='progress' : event.mode==='progress')) &&
             (!$('scope').value || [event.project_id,event.direction_id].includes($('scope').value)) &&
             (!$('date').value || event.date===$('date').value) &&
             (!$('status').value || eventOutcome(event).state===$('status').value) &&
-            (!query || historyText(event).includes(query)));
+            (!query || matches(event)));
         if (historyEvent) {
             const index = filtered.findIndex(event => event.event_id === historyEvent);
             if (index >= historyVisible) historyVisible = index + 1;
@@ -1848,6 +1906,14 @@ function renderHistory(out) {
         $('clear-filters').hidden = !fields.some(id => $(id).value);
         const shown = filtered.slice(0,historyVisible);
         $('rows').innerHTML = shown.map(event=>detail(event)).join('') || emptyState('没有匹配的推送','试试其他关键词、日期、方向或运行状态。');
+        initPaperCarousels($('rows'));
+        shown.forEach((event,i)=>{
+            if (!hits.has(event)) return;
+            const carousel = $('rows').children[i].querySelector('[data-paper-carousel]');
+            if (!carousel || historySearches.get(carousel.dataset.carouselKey) === query) return;
+            historySearches.set(carousel.dataset.carouselKey, query);
+            setPaperCarouselIndex(carousel, hits.get(event));
+        });
         $('history-count').textContent = `共 ${filtered.length} 条结果 · 当前显示 ${shown.length} 条`;
         $('history-more').hidden = filtered.length===0;
         $('history-more').disabled = shown.length>=filtered.length;
@@ -1855,11 +1921,15 @@ function renderHistory(out) {
     };
     const fields = ['query','mode','scope','date','status'];
     for (const id of fields) $(id).oninput = event => {
-        if (event?.isTrusted) historyVisible = 6;
+        if (event?.isTrusted) {
+            historyVisible = 6;
+            if (id==='query') historySearches.clear();
+        }
         filter();
     };
     $('clear-filters').onclick = () => {
         for (const id of fields) $(id).value = '';
+        historySearches.clear();
         historyVisible = 6;
         filter();
         $('query').focus();
@@ -3544,6 +3614,11 @@ function renderPreservingReading() {
     window.scrollTo(window.scrollX, scrollY);
 }
 let paperSwipeStart = null;
+document.addEventListener('change', event => {
+    if (event.target.matches('[data-carousel-jump]')) {
+        setPaperCarouselIndex(event.target.closest('[data-paper-carousel]'), Number(event.target.value));
+    }
+});
 document.addEventListener('click', event => {
     const previous = event.target.closest('[data-carousel-prev]');
     const next = event.target.closest('[data-carousel-next]');

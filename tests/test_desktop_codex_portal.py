@@ -31,6 +31,7 @@ def codex_portal(tmp_path, monkeypatch):
     def catalog(profile):
         assert profile == desktop.profile
         return {'installed': True, 'signed_in': bool(launch_calls),
+                'models_incomplete': len(launch_calls) == 2, 'message': '只读取到部分 Codex 模型，请刷新列表。',
                 'account_label': f'account-{len(launch_calls)}@example.test' if launch_calls else '',
                 'quota': {'five_hour': {'remaining_percent': 80, 'resets_at': 1795100000},
                           'weekly': {'remaining_percent': 62.5, 'resets_at': None}},
@@ -175,3 +176,82 @@ def test_workbench_only_loads_authorized_journal_text_on_request(codex_portal):
         for key, index in [('other', 0), ('mine', -1), ('mine', 1)]:
             assert client.get(endpoint, params={'journal': key, 'index': index}).status_code == 404
         assert client.get(endpoint).json()['events'][0]['input'] == event['input']
+
+
+@pytest.fixture
+def workbench(codex_portal):
+    origin, browser_url, _, _, store = codex_portal
+    with httpx.Client(base_url=origin, headers={'Origin': origin}, trust_env=False) as client:
+        client.post('/api/desktop/open', json={'token': browser_url.split('#')[1]}).raise_for_status()
+        page = client.get('/desktop/settings').raise_for_status()
+        client.headers['X-Review-Token'] = re.search(r'<script nonce="([^"]+)"', page.text)[1]
+        yield client, store
+
+
+def test_workbench_keeps_displayed_papers_without_shipping_the_whole_pool(workbench):
+    from neuroei import accounts
+
+    client, store = workbench
+    owner = accounts.by_login(store, 'local-researcher')
+    candidates = [{'paper_id': 'chosen', 'abstract': 'Selected abstract', 'versions': ['v1'], 'paper_version': 'v1'},
+                  {'paper_id': 'recovered', 'sources': [{'source': 'pubmed-exact:Example'}]},
+                  {'paper_id': 'checking'}, {'paper_id': 'unfinished'}]
+    candidates.extend({'paper_id': str(i), 'abstract': 'Unused text. ' * 100} for i in range(80))
+    event = {'event_id': 'latest', 'user_id': owner['user_id'], 'project_id': None, 'mode': 'progress',
+             'date': '2026-12-12', 'status': 'partial', 'analyses': [], 'input': {},
+             'version_checks': [{'paper_id': 'checking'}], 'errors': [{'paper_id': 'unfinished'}],
+             'discovery': {'recommendations': [{'paper_id': 'chosen'}], 'candidates': candidates,
+                           'decisions': [{'paper_id': 'recovered', 'reason': 'ranking_cutoff'}]}}
+    store.put('recommendation_event', 'latest', {**event, 'before_recovery': event})
+    endpoint = '/api/recommendation-events'
+    lean = client.get(endpoint, params={'view': 'workbench'}).raise_for_status()
+    full = client.get(endpoint).raise_for_status()
+    row, = lean.json()['events']
+    for snapshot in (row, row['before_recovery']):
+        assert snapshot['discovery']['candidates'] == candidates[:4]
+        assert snapshot['discovery']['decisions'] == event['discovery']['decisions']
+    assert full.json()['events'][0]['discovery']['candidates'] == candidates
+    assert len(lean.content) < len(full.content) / 10
+
+
+def test_desktop_project_edits_automation_and_journal_validation(workbench, monkeypatch):
+    client, _ = workbench
+    monkeypatch.setattr('neuroei.desktop_daily._windows_task', lambda *_: {'status': 'not_configured'})
+    project = client.post('/api/research-project', json={'title': 'Tracking'}).raise_for_status().json()
+    scope = {'project_id': project['project_id']}
+    original = client.get('/api/research-project', params=scope).json()
+    edit = {**original, 'background': 'Compare delayed observations'}
+    client.post('/api/research-project-edit', json=edit).raise_for_status()
+    assert client.post('/api/research-project-edit', json={**original, 'title': 'Other'}).status_code == 409
+    automation = '/api/research-project-automation'
+    assert client.post(automation, json={**scope, 'enabled': True}).json()['automation']['daily_start_date']
+    monkeypatch.setattr('neuroei.desktop_mail.settings', lambda profile: {'configured': False})
+    assert client.post(automation, json={**scope, 'email_enabled': True}).status_code == 400
+    assert client.post(automation, json={**scope, 'email_enabled': 'true'}).status_code == 400
+    journal = {**scope, 'title': 'Lab notes', 'record_date': '2025-11-08', 'text': 'Control group'}
+    client.post('/api/research-journal', json=journal).raise_for_status()
+    future = client.post('/api/research-journal', json={**journal, 'record_date': '2099-12-31'})
+    assert future.status_code == 400 and '日报日期' in future.json()['error'] and '今天' in future.json()['error']
+    updated, = client.get('/api/research-workspace').json()['projects']
+    assert updated['title'] == 'Tracking' and len(updated['journals']) == 1
+    assert not updated['automation'].get('email_enabled')
+    assert client.post('/api/recommendation-job', json=[]).status_code == 400
+    manual = client.post('/api/recommendation-job', json={'auto_email': True})
+    assert manual.status_code == 400 and '项目设置' in manual.json()['error']
+
+
+def test_desktop_direction_media_and_saved_report(workbench):
+    client, _ = workbench
+    data = {'title': '轨迹跟踪', 'questions': ['如何评估跟踪误差？'], 'public_queries': ['robot tracking'],
+            'query_question_links': {'robot tracking': [1]}}
+    client.post('/api/direction', json=data).raise_for_status()
+    row, = client.get('/api/directions').json()['directions']
+    assert row['query_question_links'] == data['query_question_links']
+    article = {'direction_id': row['direction_id'], 'platform': 'wechat', 'kind': 'article', 'title': 'Control notes',
+               'url': 'https://mp.weixin.qq.com/s/demo', 'content_scope': 'article_text', 'text': 'Observation'}
+    result = client.post('/api/media', json=article).raise_for_status().json()
+    assert client.post('/api/media', json=article).json()['reused']
+    params = {'direction': row['direction_id']}
+    assert 'Control notes' in client.get('/api/media-report', params=params).json()['content']
+    version = client.get('/api/media-item', params={**params, 'id': result['version_id']}).raise_for_status()
+    assert version.json()['text'] == article['text']

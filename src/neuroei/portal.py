@@ -4,6 +4,7 @@ import os
 import secrets
 import threading
 import time
+from datetime import datetime
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib.resources import files
@@ -226,7 +227,7 @@ def portal_state(store, project=None, workflow_id=None, allowed=None, only_user=
         raise ValueError(f"Missing active_profile: {project}")
     profile = profile_display(store, project, current['key'], current['version'])
     workflows = sorted([w for w in store.list('workflow') if w['project_id'] == project],
-                       key=lambda w: w['started_at'], reverse=True)
+                       key=lambda w: datetime.fromisoformat(w['started_at']).timestamp(), reverse=True)
     standard = [w for w in workflows if not w.get('experimental')]
     selected = next((w for w in workflows if w['run_id'] == workflow_id), None) if workflow_id else next(iter(standard or workflows), None)
     if workflow_id and selected is None:
@@ -769,8 +770,9 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                             return
                         self.reply(200, {'blocks': records[index]['blocks']})
                         return
-                    rows = [member_event(event) for event in events]
-                    if query.get('view') == 'workbench':
+                    workbench = query.get('view') == 'workbench'
+                    rows = [member_event(event, workbench=workbench) for event in events]
+                    if workbench:
                         for row in rows:
                             if journal := row['input'].get('journal_input'):
                                 row['input']['journal_input'] = {**journal, 'deferred': True, 'records': [
@@ -1057,7 +1059,8 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                 else:
                     body = self.read_json_body(size)
                 if not isinstance(body, dict):
-                    raise TypeError('Object request required')
+                    self.reject_post(400, '请求内容格式有误，请刷新页面后重试。')
+                    return
                 user = account['display_name']
                 if self.path == '/api/literature-preferences':
                     from . import ai_backend
@@ -1202,7 +1205,7 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                 elif self.path == '/api/recommendation-job':
                     from .recommendation_jobs import enqueue, member_job, worker_status
                     if desktop and body.get('auto_email'):
-                        self.reply(400, {'error': '本机版自动检测只在研究台保存结果。'})
+                        self.reply(400, {'error': '手动任务不会自动发信。请在项目设置中开启自动日报邮件。'})
                         return
                     if desktop and not desktop.model_configured():
                         self.reply(409, {'error': '请先在「模型设置」接通一个模型。'})
@@ -1306,10 +1309,11 @@ def make_server(store, port=8768, *, legacy_execution_enabled=True, desktop=None
                     self.reject_post(400, '自动检测设置未保存，请刷新项目后重试。')
                 elif self.path in ('/api/research-project', '/api/research-journal', '/api/research-project-feishu'):
                     from .feishu_folders import FolderUnavailable
+                    from .research_workspace import FutureJournal
 
                     message = ('飞书日报来源未保存，请核对项目、链接和所选日报。'
                                if self.path == '/api/research-project-feishu' else '资料未保存，请核对名称、正文和日报日期。')
-                    self.reject_post(400, str(exc) if isinstance(exc, FolderUnavailable) else message)
+                    self.reject_post(400, str(exc) if isinstance(exc, (FolderUnavailable, FutureJournal)) else message)
                 elif self.path == '/api/recommendation-job' and body.get('action') in ('project_understanding', 'project_understanding_retry'):
                     if body.get('analysis_mode') == 'manual' and isinstance(exc, ValueError):
                         self.reject_post(409 if '更新' in str(exc) else 400, str(exc))

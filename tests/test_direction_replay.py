@@ -100,3 +100,33 @@ def test_project_does_not_rank_candidates_from_a_future_window(workspace):
     assert resumed['status'] == 'completed' and resumed['pool_id'] == 'empty'
     assert 'error_type' not in resumed and 'error_detail' not in resumed
     assert not calls
+
+
+def test_archive_uses_real_time_and_feedback_stays_on_the_selected_version(workspace, monkeypatch):
+    from neuroei.portal import paper_analysis, portal_state, save_feedback
+
+    store, _, pid, _ = workspace
+    monkeypatch.setattr(workflow, 'fetch_arxiv_html', lambda *_: None)
+    report = workflow.run_daily(Config(), pid, DAY, pool_id='snapshot')
+    key = report['run_id']
+    store.put('workflow', key, {**report, 'started_at': '2026-11-08T01:00:00+00:00'})
+    store.put('workflow', 'earlier', {**report, 'run_id': 'earlier', 'started_at': '2026-11-08T08:00:00+08:00'})
+    state = portal_state(store, pid, allowed=[pid])
+    assert state['workflow']['run_id'] == key
+    assert workflow.run_daily(Config(), pid, DAY)['run_id'] == key
+    card, = state['cards']
+    paper = card['paper']
+    assert paper['version'] == 'v10' and not paper_analysis(store, key, paper['paper_id'])['available']
+    data = {'event_id': '13b28b53-897e-41f7-961f-b24fe06e5af7', 'workflow_id': key,
+            'paper_id': paper['paper_id'], 'paper_version': paper['version'], 'profile_version': report['profile_version'],
+            'report_id': report['report_id'], 'action': 'relevant'}
+    first = save_feedback(store, data, user='reader', allowed=[pid])
+    assert save_feedback(store, data, user='reader', allowed=[pid]) == first
+    with pytest.raises(ValueError, match='different action'):
+        save_feedback(store, {**data, 'action': 'known'}, user='reader', allowed=[pid])
+    with pytest.raises(ValueError, match='context changed'):
+        save_feedback(store, {**data, 'paper_version': 'v2'}, user='reader', allowed=[pid])
+    with pytest.raises(PermissionError):
+        save_feedback(store, data, user='reader', allowed=[])
+    assert len(portal_state(store, pid, only_user='reader')['feedback']) == 1
+    assert not portal_state(store, pid, only_user='another')['feedback']

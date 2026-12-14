@@ -6,7 +6,7 @@ from typing import Annotated
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from pydantic import Field, StringConstraints, field_validator
+from pydantic import Field, StrictBool, StringConstraints, field_validator
 
 from . import accounts
 from .config import StrictModel
@@ -62,13 +62,17 @@ class ProjectBriefUpdate(StrictModel):
 
 class ProjectAutomationUpdate(StrictModel):
     project_id: str
-    enabled: bool | None = None
-    email_enabled: bool | None = None
+    enabled: StrictBool | None = None
+    email_enabled: StrictBool | None = None
 
 
 class ProjectFeishuInput(FeishuSourceInput):
     project_id: str
     feishu_folder: str = Field(min_length=1, max_length=1000)
+
+
+class FutureJournal(ValueError):
+    pass
 
 
 class JournalInput(StrictModel):
@@ -219,7 +223,7 @@ def import_journal(store, account, payload):
     data = JournalInput.model_validate(payload)
     project_for(store, account, data.project_id)
     if data.record_date > datetime.now(TZ).date():
-        raise ValueError('日报日期不能晚于今天。')
+        raise FutureJournal('日报日期不能晚于今天，请按北京时间选择日期。')
     source_id = 'journal:'+identity([data.project_id, account['user_id'], str(data.record_date), data.title])
     body = record(account['user_id'], data.project_id, source_id, data.text, data.record_date.isoformat(), now())
     checked = JournalBatch.model_validate({'records': [body], 'source_runs': [{'source_id': source_id, 'status': 'read'}]})

@@ -23,24 +23,30 @@
 | 本机登录、配置、凭据跨进程读取、模型选择 | `test_desktop.py`、`test_desktop_models.py`、`test_desktop_codex.py` |
 | 模型调用、额度切换、取消与结构化输出 | `test_ai_backend.py`、`test_codex_model_client.py` |
 | 飞书授权、目录分页、跨年日报、异常文件和图片缓存 | `test_feishu_user_auth.py`、`test_feishu_folders.py`、`test_feishu_image_progress.py` |
-| 项目背景生成、批次续跑和精确引用 | `test_project_brief.py`、`test_project_understanding_resume.py` |
+| 项目背景生成、批次续跑、问题合并、图片与正文证据 | `test_project_brief.py`、`test_project_understanding_resume.py`、`test_journal_evidence.py` |
 | 项目编辑、导入修订、方向停启和排程、删除保护及历史 | `test_workspace_replay.py` |
 | Markdown、手工媒体、公众号正文、视频字幕及版本关联 | `test_import_replay.py` |
 | 方向生成、检索词缓存、日报日期、手动选段和图片转写 | `test_workflow_replay.py` |
 | 来源设置、检索补查、论文身份与全文版本 | `test_literature_preferences.py`、`test_discovery_adaptive.py`、`test_discovery_codex.py`、`test_openalex_pdf.py` |
 | 内置期刊与会议索引、arXiv、PubMed 精确补查 | `test_source_replay.py` |
 | 独立索引验证、重查、来源身份、限流和停机 | `test_source_fallback.py` |
+| 网页检索范围、订阅解析、出版版本和论文标识核对 | `test_web_replay.py`、`test_metadata_replay.py` |
+| 同文去重、摘要审查隔离、多问题推荐与综述覆盖 | `test_recommendation_quality.py` |
 | 引文与数字边界、表格编号和跨版本证据 | `test_reading_integrity.py`、`test_cached_selection.py` |
 | 本地读取和排序的派发、输入校验及超时 | `test_local_inference.py` |
 | 扩展检索词、一跳引文补查、阅读缓存身份和预算 | `test_search_replay.py` |
 | 摘要审查、模型异常、长文选段、PDF 页码、跨论文综合 | `test_model_replay.py` |
 | HTML 表格、PMC、补充材料、证据溯源与数字核验 | `test_readers_replay.py` |
+| 深读选段、阅读缓存、图表定位与实验建议 | `test_deep_reading_replay.py`、`test_visual_proposal_replay.py` |
+| 跨论文综合的版本和数字边界、评测标签 | `test_quality_evaluation.py` |
+| 任务取消、重新提交、补读中断与历史时间窗 | `test_job_lifecycle.py` |
 | 推荐快照、补读、综合、引文显示与反馈版本 | `test_recommendation_events.py` |
 | 每日调度、邮件格式、失败补发和并发去重 | `test_project_daily_automation.py` |
+| 邮件投递确认、验证链接和网页账号流程 | `test_email_replay.py` |
 | 方向周报的日期范围、内容复用、迟到日报与反馈 | `test_weekly_replay.py` |
 | 命令行方向日报、项目报告、候选池版本和失败恢复 | `test_direction_replay.py` |
 | 命令行项目导入、事实变更、审批和反馈隔离 | `test_profile_replay.py` |
-| 命令行日期统计、补跑识别与中断处理 | `test_cli_replay.py` |
+| 命令行日期统计、补跑识别、启动配置与候选池检查 | `test_cli_replay.py`、`test_cli_inspection.py` |
 | 工作台接口与浏览器、历史检索、原文加载和窄屏操作 | `test_desktop_codex_portal.py` 及同名 `.cjs` |
 | 飞书首次配置与本机回调 | `test_feishu_onboarding.py` 和 `feishu_onboarding.cjs` |
 | 便携更新、备份、出错回滚和用户数据保留 | `test_desktop_update.py` |
