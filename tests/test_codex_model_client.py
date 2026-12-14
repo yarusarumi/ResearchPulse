@@ -1,6 +1,8 @@
 import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 from pydantic import BaseModel
@@ -122,6 +124,26 @@ def test_structured_uses_chosen_model_and_sandbox_and_audits_usage(setup, monkey
     assert audit["status"] == "ok" and audit["auth"] == "same_host_chatgpt"
     assert "日报正文" not in json.dumps(audit, ensure_ascii=False)
     assert "可靠标题" not in json.dumps(audit, ensure_ascii=False)
+
+
+def test_json_trailing_comma_recovery_preserves_quoted_evidence(setup, monkeypatch):
+    runner, _ = setup
+    store = FakeStore()
+    client = codex.CodexModelClient(LLMConfig(), store, "json", runner=runner)
+    raw = '{"papers":[{"quote":"literal ,} and ,] preserved",\n},]}'
+    monkeypatch.setattr(client, "_run", lambda *args: (raw, {}))
+    result = client.complete("query", system="review", json_mode=True)
+    assert json.loads(result) == {"papers": [{"quote": "literal ,} and ,] preserved"}]}
+    assert client.calls == 1 and store.rows[-1][1]["removed_trailing_commas"] == 2
+
+
+@pytest.mark.parametrize("raw", ['{"a":1,,}', '{"a":[,]}', '{"a":1,', '{"a":,}', '{"a":"unfinished,}'])
+def test_broken_json_still_fails(setup, monkeypatch, raw):
+    runner, _ = setup
+    client = codex.CodexModelClient(LLMConfig(), FakeStore(), "json", runner=runner)
+    monkeypatch.setattr(client, "_run", lambda *args: (raw, {}))
+    with pytest.raises(ModelFailure):
+        client.complete("query", system="review", json_mode=True)
 
 
 def test_complete_preserves_messages_and_rejects_non_object_json(setup, monkeypatch):
@@ -283,3 +305,109 @@ def test_failed_turn_does_not_return_a_prior_message_or_leak_failure_text():
         codex._read_turn(b"\n".join(failed), 1)
     assert error.value.reason == "model_input_too_large"
     assert "private" not in str(error.value)
+
+
+@pytest.mark.parametrize(("output", "reason"), [
+    (b'{"type":"turn.failed","error":"invalid_json_schema"}', "model_invalid_schema"),
+    (b'{"type":"turn.failed","error":"model_not_found"}', "model_not_configured"),
+    (turn_output(" \n"), "model_empty_content"),
+    (b'{"type":"item.completed",', "model_invalid_output"),
+    (turn_output("first")+b'\n{"type":"turn.completed"}', "model_invalid_output"),
+    (turn_output("first")+b'\n{"type":"item.completed","item":{"type":"agent_message","text":"stray"}}',
+     "model_invalid_output"),
+])
+def test_unusable_turn_does_not_return_an_unverified_answer(output, reason):
+    with pytest.raises(ModelFailure) as failure:
+        codex._read_turn(output, 0)
+    assert failure.value.reason == reason
+
+
+def test_live_search_requires_successful_search_before_answer():
+    def searched(status):
+        event = {"type": "item.completed", "item": {"type": "web_search", "status": status}}
+        return json.dumps(event).encode()+b"\n"
+
+    output = turn_output("verified", {"input_tokens": 3, "cached_input_tokens": False, "output_tokens": -1})
+    with pytest.raises(ModelFailure) as error:
+        codex._read_turn(searched("failed")+output, 0, require_web=True)
+    assert error.value.reason == "web_search_not_used"
+    answer, usage = codex._read_turn(b"notice\n"+searched("completed")+output, 0, require_web=True)
+    assert answer == "verified" and usage == {"input_tokens": 3, "prompt_tokens": 3}
+
+
+def test_nonfinite_json_values_are_rejected_without_damaging_literal_text(setup, monkeypatch):
+    runner, _ = setup
+    client = codex.CodexModelClient(LLMConfig(), FakeStore(), "numbers", runner=runner)
+    replies = iter(['{"confidence":NaN}', '{"quote":"NaN"}'])
+    monkeypatch.setattr(client, "_run", lambda *args: (next(replies), {}))
+    with pytest.raises(ModelFailure) as error:
+        client.complete("input", system="review", json_mode=True)
+    assert error.value.reason == "model_invalid_output"
+    assert json.loads(client.complete("input", system="review", json_mode=True)) == {"quote": "NaN"}
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_retry_sleep_is_interruptible_and_cannot_duplicate_a_paid_attempt(setup, monkeypatch, cancel):
+    runner, _ = setup
+    store = FakeStore()
+    client = codex.CodexModelClient(LLMConfig(request_attempts=2), store, "retry", runner=runner)
+    elapsed = 0
+
+    def sleep(seconds):
+        nonlocal elapsed
+        elapsed += seconds
+        if cancel:
+            client.close()
+
+    def run(*args):
+        if client.calls == 1:
+            raise ModelFailure("temporary", reason="model_rate_limited")
+        return "answer", {}
+
+    monkeypatch.setattr(codex, "time", SimpleNamespace(monotonic=lambda: elapsed, sleep=sleep))
+    monkeypatch.setattr(client, "_run", run)
+    if cancel:
+        with pytest.raises(ModelUnavailable) as error:
+            client.complete("query", system="role")
+        assert error.value.reason == "canceled_by_user" and 0 < elapsed < 1
+    else:
+        assert client.complete("query", system="role") == "answer"
+        assert elapsed == 1
+    assert client.calls == len(store.rows) == (1 if cancel else 2)
+    assert store.rows[0][1]["reason"] == "model_rate_limited"
+
+
+def test_cancel_during_polling_discards_the_final_response(setup, monkeypatch):
+    runner, _ = setup
+    store = FakeStore()
+    client = codex.CodexModelClient(LLMConfig(), store, "stop", runner=runner)
+    process = Mock()
+    process.poll.return_value = 0
+    replies = iter(("wait", "finished"))
+
+    def communicate(timeout):
+        if next(replies) == "wait":
+            raise subprocess.TimeoutExpired("offline", timeout)
+        client.close()
+        return turn_output("late answer"), None
+
+    process.communicate.side_effect = communicate
+    monkeypatch.setattr(codex.subprocess, "Popen", lambda *args, **kwargs: process)
+    with pytest.raises(ModelUnavailable) as error:
+        client.complete("placeholder", system="role")
+    assert error.value.reason == "canceled_by_user" and client.last_finish_reason is None
+    assert store.rows[0][1]["reason"] == error.value.reason and client.calls == 1
+    process.kill.assert_not_called()
+
+
+def test_output_limit_audited_without_schema_repair_or_retry(setup, monkeypatch):
+    runner, _ = setup
+    store = FakeStore()
+    client = codex.CodexModelClient(LLMConfig(schema_repair_attempts=1), store, "limit", runner=runner)
+    run = Mock(side_effect=ModelFailure("size cap", reason="output_truncated"))
+    monkeypatch.setattr(client, "_run", run)
+    with pytest.raises(ModelFailure) as error:
+        client.structured("prompt", Record, "daily")
+    assert error.value.reason == "output_truncated"
+    assert store.rows[0][1]["finish_reason"] == client.last_finish_reason == "length"
+    run.assert_called_once()

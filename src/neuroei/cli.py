@@ -329,7 +329,7 @@ def run(args, config):
                 emit({"approved": args.version, "reviewer": args.reviewer})
             elif args.action == "import":
                 # Explicit local export import for a document already authorized by the user.
-                snapshot = json.loads(Path(args.file).read_text(encoding="utf-8"))
+                snapshot = json.loads(Path(args.file).read_text(encoding="utf-8-sig"))
                 if any(b["document_id"] not in config.feishu.allowed_document_ids for b in snapshot["blocks"]):
                     raise ValueError("Export contains documents outside allowlist")
                 emit(import_project(store, client, args.project, snapshot).model_dump())
@@ -397,7 +397,7 @@ def run(args, config):
                 emit(result)
         elif args.command == "analyze":
             profile = load_profile(store, args.project, approved=not args.preview)
-            payload = json.loads(Path(args.evidence).read_text(encoding="utf-8"))
+            payload = json.loads(Path(args.evidence).read_text(encoding="utf-8-sig"))
             paper = PaperRecord.model_validate(payload["paper"])
             evidence = [EvidenceRecord.model_validate(e) for e in payload["evidence"]]
             result = analyze(client, profile, paper, evidence)

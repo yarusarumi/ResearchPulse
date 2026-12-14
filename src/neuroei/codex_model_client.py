@@ -46,6 +46,29 @@ def codex_login_ready(runner: str | Path | None) -> bool:
     return login.returncode == 0 and any(line.strip() == b"Logged in using ChatGPT" for line in lines)
 
 
+def _json_object(answer, meta):
+    """Remove only a final separator at a decoder-confirmed container boundary."""
+    def reject_constant(value):
+        raise ValueError(f"Invalid JSON number: {value}")
+
+    for count in range(41):
+        try:
+            value = json.loads(answer, parse_constant=reject_constant)
+        except json.JSONDecodeError as error:
+            left = answer[:error.pos].rstrip()
+            if (answer[error.pos:error.pos+1] not in ("]", "}") or not left.endswith(",")
+                    or left[:-1].rstrip().endswith(("[", "{", ","))):
+                raise
+            answer = left[:-1] + answer[error.pos:]
+            continue
+        if not isinstance(value, dict):
+            raise TypeError("JSON response must be an object")
+        if count:
+            meta["removed_trailing_commas"] = count
+        return answer
+    raise ValueError("Too many malformed JSON separators")
+
+
 def _read_turn(output: bytes, returncode: int, *, require_web=False):
     answer = None
     usage = None
@@ -65,10 +88,12 @@ def _read_turn(output: bytes, returncode: int, *, require_web=False):
             errors.append(str(detail).lower())
             failed |= kind == "turn.failed"
         if kind == "item.completed":
-            item = event["item"]
+            item = event.get("item")
+            if usage is not None or not isinstance(item, dict):
+                raise ModelFailure("Unexpected Codex item", reason="model_invalid_output")
             if item.get("type") == "agent_message":
                 answer = item.get("text")
-            if item.get("type") == "web_search":
+            if item.get("type") == "web_search" and item.get("status", "completed") == "completed":
                 searched = True
         if kind == "turn.completed":
             if usage is not None:
@@ -295,8 +320,8 @@ class CodexModelClient:
                     meta.update(usage=usage, finish_reason="stop")
                     if schema is not None:
                         answer = schema.model_validate_json(answer)
-                    elif json_mode and not isinstance(json.loads(answer), dict):
-                        raise ValueError("JSON response must be an object")
+                    elif json_mode:
+                        answer = _json_object(answer, meta)
                     meta["status"] = "ok"
                     return answer
                 except (ValueError, KeyError, TypeError, AttributeError):
