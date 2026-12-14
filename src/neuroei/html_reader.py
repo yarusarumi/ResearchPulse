@@ -22,13 +22,17 @@ class ArxivHTML(HTMLParser):
         self.headings = []
         self.heading = None
         self.context = {}
-        self.table_cells = {}
+        self.data_tables = set()
+        self.cell_start = None
+        self.hidden = False
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
         void = tag in {"img", "br", "hr", "meta", "link", "input", "wbr", "source"}
         if not void:
             self.depth += 1
+        if tag in ("script", "style"):
+            self.hidden = True
         classes = attrs.get("class", "").split()
         if re.fullmatch(r"h[1-6]", tag):
             self.heading = (int(tag[1]), [])
@@ -44,8 +48,9 @@ class ArxivHTML(HTMLParser):
                 self.parts.append(" " + attrs.get("alttext", "[equation not transcribed]") + " ")
                 self.math_depth = self.depth
             elif tag in ("td", "th"):
-                self.table_cells[self.anchor] = self.table_cells.get(self.anchor, 0) + 1
                 self.parts.append(" | ")
+                if tag == "td":
+                    self.cell_start = len(self.parts)
             elif tag in ("tr", "p", "br"):
                 self.parts.append("\n")
 
@@ -53,8 +58,17 @@ class ArxivHTML(HTMLParser):
         # Most self-closing markup on arXiv is MathML; let its enclosing math alttext stand.
         if tag in ("br", "img"):
             self.handle_starttag(tag, attrs)
+        elif tag == "math":
+            self.handle_starttag(tag, attrs)
+            self.handle_endtag(tag)
 
     def handle_endtag(self, tag):
+        if tag in ("script", "style"):
+            self.hidden = False
+        if tag == "td" and self.cell_start is not None:
+            if any(part.strip() for part in self.parts[self.cell_start:]):
+                self.data_tables.add(self.anchor)
+            self.cell_start = None
         if self.heading and tag == "h" + str(self.heading[0]):
             level, parts = self.heading
             self.headings = [(old_level, text) for old_level, text in self.headings if old_level < level]
@@ -72,10 +86,18 @@ class ArxivHTML(HTMLParser):
         self.depth = max(0, self.depth - 1)
 
     def handle_data(self, data):
+        if self.hidden:
+            return
         if self.heading:
             self.heading[1].append(data)
         if self.capture_depth is not None and self.math_depth is None:
             self.parts.append(data)
+
+
+def _arxiv_url(paper, kind):
+    if not re.fullmatch(r"arxiv:\d{4}\.\d{4,5}", paper.paper_id) or not re.fullmatch(r"v[1-9]\d*", paper.version):
+        raise ValueError("Explicit modern arXiv ID and version required")
+    return f"https://arxiv.org/{kind}/{paper.paper_id[6:]}{paper.version}"
 
 
 def fetch_arxiv_pdf_text(paper, transport=None):
@@ -83,19 +105,10 @@ def fetch_arxiv_pdf_text(paper, transport=None):
     from pypdf import PdfReader
     from pypdf.errors import PyPdfError
 
-    url = "https://arxiv.org/pdf/" + paper.paper_id.split(":", 1)[1] + paper.version
-    with (httpx.Client(timeout=45, follow_redirects=True, transport=transport) as client,
-          client.stream("GET", url) as response):
-        response.raise_for_status()
-        if response.url.host != "arxiv.org":
-            raise ValueError("No official arXiv PDF available")
-        data = bytearray()
-        for chunk in response.iter_bytes():
-            data.extend(chunk)
-            if len(data) > 20_000_000:
-                raise ValueError("PDF exceeds text-reader size limit")
-    if not data.startswith(b"%PDF-"):
-        raise ValueError("Official response is not PDF")
+    from .recommendation_reader import download_official_pdf
+
+    url = _arxiv_url(paper, "pdf")
+    data = download_official_pdf(url, transport=transport)
     try:
         reader = PdfReader(BytesIO(data))
         evidence = []
@@ -110,13 +123,14 @@ def fetch_arxiv_pdf_text(paper, transport=None):
             except (OSError, subprocess.SubprocessError, UnicodeError):
                 layout_pages = None
         for number, page in enumerate(reader.pages, 1):
-            text = layout_pages[number-1] if layout_pages is not None else page.extract_text(extraction_mode="layout") or ""
+            layout = layout_pages[number-1] if layout_pages else ""
+            text = layout if layout.strip() else page.extract_text(extraction_mode="layout") or ""
             if text.strip():
                 evidence.append(EvidenceRecord(
                     evidence_id=f"{paper.paper_id}:{paper.version}:pdf:page:{number}",
                     paper_id=paper.paper_id, paper_version=paper.version, file=url,
                     page=number, block_id=f"page:{number}", section=f"PDF page {number}",
-                    text=text, parser_version="poppler-page-layout-v1" if layout_pages is not None
+                    text=text, parser_version="poppler-page-layout-v1" if layout.strip()
                     else "pypdf-page-layout-v2").model_dump())
         if not evidence:
             raise ValueError("PDF has no extractable text; OCR not performed")
@@ -126,9 +140,7 @@ def fetch_arxiv_pdf_text(paper, transport=None):
 
 
 def fetch_arxiv_html(paper, transport=None):
-    if not re.fullmatch(r"arxiv:\d{4}\.\d{4,5}", paper.paper_id) or not re.fullmatch(r"v\d+", paper.version):
-        raise ValueError("Explicit modern arXiv ID and version required")
-    url = "https://arxiv.org/html/" + paper.paper_id.split(":", 1)[1] + paper.version
+    url = _arxiv_url(paper, "html")
     network_route = "environment"
     try:
         with httpx.Client(timeout=30, follow_redirects=True, transport=transport) as client:
@@ -141,7 +153,8 @@ def fetch_arxiv_html(paper, transport=None):
             response = client.get(url)
         network_route = "direct_tls_after_connection_failure"
     response.raise_for_status()
-    if response.url.host != "arxiv.org" or not response.headers.get("content-type", "").startswith("text/html"):
+    if (response.status_code != 200 or "content-range" in response.headers or response.url != url
+            or response.headers.get("content-type", "").split(";")[0].strip().lower() != "text/html"):
         raise ValueError("No official arXiv HTML available")
     if len(response.content) > 5_000_000:
         raise ValueError("HTML document exceeds pilot size limit")
@@ -152,11 +165,11 @@ def fetch_arxiv_html(paper, transport=None):
     evidence = [EvidenceRecord(evidence_id=f"{paper.paper_id}:{paper.version}:html:{anchor}",
         paper_id=paper.paper_id, paper_version=paper.version, file=url,
         block_id=anchor, page=None, section="#" + anchor, text=text,
-        parser_version="arxiv-html-located-v2") for anchor, text in parser.records]
+        parser_version="arxiv-html-located-v3") for anchor, text in parser.records]
     if len({e.evidence_id for e in evidence}) != len(evidence):
         raise ValueError("Duplicate HTML anchors")
     incomplete_tables = [anchor for anchor, context in parser.context.items()
-                         if context["kind"] == "table" and not parser.table_cells.get(anchor)]
+                         if context["kind"] == "table" and anchor not in parser.data_tables]
     limitations = ["HTML text only; figures not interpreted", "separate supplementary files not fetched",
                    "not PaperQA/Docling compatibility acceptance"]
     integrity = {"status": "not_independently_verified", "format": "html"}
@@ -170,6 +183,7 @@ def fetch_arxiv_html(paper, transport=None):
         else:
             limitations[0] = "PDF text only; figures and table row/column alignment not verified"
             evidence = [EvidenceRecord.model_validate(row) for row in pdf_evidence]
+            url = evidence[0].file
             integrity.update(status="pdf_text_fallback", format="pdf", total_pages=pages,
                              extracted_pages=len(evidence))
             limitations.append(f"已改读官方 PDF：提取 {len(evidence)}/{pages} 页文本；未做 OCR、图像或表格行列核验。")
