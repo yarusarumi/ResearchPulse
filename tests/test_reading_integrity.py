@@ -223,3 +223,30 @@ def test_leading_decimal_and_sign_survive_claim_and_suggestion_validation(source
     assert 'suggestion_numbers_not_in_supporting_quotes' in sections['rejected_suggestions'][0]['reasons']
     reading.claims[0].text = inflated
     assert not check_reading(reading, records, ['q1'])[0]
+
+
+@pytest.mark.parametrize('actual, valid', [('0.61', True), ('0.82', False)])
+def test_method_quote_cannot_disable_table_column_check(actual, valid):
+    table = '| Model | recall | precision |\n| --- | --- | --- |\n| A | 0.61 | 0.82 |'
+    setup = 'Measured on held-out samples.'
+    records = [{'evidence_id': 'e1', 'text': table}, {'evidence_id': 'e2', 'text': setup}]
+    output = provider(table)
+    claim = output.claims[0]
+    claim.text = 'recall = ' + actual
+    claim.conditions.training = setup
+    claim.condition_supports['training'] = [claim.supports[0].model_copy(update={'quote': setup, 'evidence_id': 'e2'})]
+    accepted, rejected, sections = check_reading(output.as_reading(['q1']), records, ['q1'])
+    assert bool(accepted) == bool(sections['research_suggestions']) == valid
+    if not valid:
+        assert rejected[0]['reasons'] == ['claim_value_in_wrong_table_column']
+
+
+def test_attached_conditions_cannot_borrow_the_default_seed_count_for_an_exception():
+    quote = 'We used five training seeds per benchmark, except for two random seeds for Arcade.'
+    output = provider(quote)
+    output.claims[0].conditions.training = 'Arcade 使用 5 个训练种子。'
+    records = [{'evidence_id': 'e1', 'text': quote}]
+    checked, failures = check_condition_supports(output, [], records)
+    assert not checked.claims and failures[0]['errors'] == [{'field': 'training', 'reason': 'seed_count_scope_conflict'}]
+    output.claims[0].conditions.training = 'Arcade 使用 2 个种子。'
+    assert check_condition_supports(output, [], records)[0].claims

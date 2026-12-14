@@ -296,6 +296,8 @@ def review_pdf_tables(path, evidence, reviewer, *, render=_render_pdf_region):
         page = provenance[0].get('page_no')
         if type(page) is not int or page < 1:
             continue
+        if any(report['page_no'] == page and report['bbox'] == box for report in reports):
+            continue
         location = {key: row[key] for key in ('evidence_id', 'paper_id', 'paper_version', 'document_id', 'block_id')}
         location.update(page_no=page, bbox=box, policy=getattr(reviewer, 'policy', POLICY))
         try:

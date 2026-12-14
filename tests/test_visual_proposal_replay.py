@@ -219,3 +219,63 @@ def test_unusable_visual_replies_do_not_create_citable_details(failure):
     report, = visual.review_pdf_regions('a.pdf', [row], [], client, render=render)
     assert report['status'] == 'unavailable' and 'details' not in report
     assert calls == ([] if failure == 'render' else [(b'crop',)])
+
+
+def test_repeated_ocr_table_does_not_exhaust_review_budget_or_replace_other_pages():
+    rows = []
+    for i in (1, 1, 2, 3):
+        row = region(i, 'OCR')
+        row.update(text='A | B | C\n 1 | 2', quality={'status': 'needs_visual_review'},
+                   provenance=[{'page_no': i, 'bbox': row['bbox']}])
+        rows.append(row)
+    assert visual.suspicious_ocr(rows[0]['text']) and visual.suspicious_ocr(' ')
+    labels = []
+
+    def render(path, page, box):
+        labels.append(page)
+        if page == 2:
+            raise ValueError('damaged page')
+        return b'rendered'
+
+    def review(*_):
+        return {'cells': [], 'legend': ['A'], 'gaps': []}
+
+    assert not visual.review_pdf_tables('notes.html', rows, review, render=render)
+    candidates = [dict(rows[0], label='paragraph'), dict(rows[0], provenance=[]), *rows]
+    reports = visual.review_pdf_tables('a.pdf', candidates, review, render=render)
+    assert labels == [1, 2]
+    assert [(r['evidence_id'], r['status']) for r in reports] == [
+        ('e1', 'needs_human_verification'), ('e2', 'unavailable')]
+
+
+def test_visual_runner_uses_only_the_selected_login_and_excludes_api_keys(monkeypatch):
+    from neuroei import ai_backend, codex_model_client, daily_scope_backend
+
+    configure = visual.CodexVisionReviewer.configured
+    monkeypatch.setattr(ai_backend, 'selected', lambda: 'astra-high')
+    monkeypatch.setattr(ai_backend, 'runner', lambda: 'fixture')
+    monkeypatch.setattr(daily_scope_backend, 'runner_environment', lambda: {'PATH': 'local'})
+    monkeypatch.setattr(codex_model_client, 'codex_login_ready', lambda _: False)
+    assert configure() is None
+    monkeypatch.setattr(codex_model_client, 'codex_login_ready', lambda exe: exe == 'fixture')
+    selected = configure()
+    assert (selected.model, selected.effort) == codex_model_client.CODEX_BACKENDS['astra-high']
+    assert selected.environment == {'PATH': 'local'}
+    monkeypatch.setattr(ai_backend, 'selected', lambda: 'flash')
+    monkeypatch.setattr(visual.shutil, 'which', lambda _: None)
+    assert configure() is None
+    monkeypatch.setattr(visual.shutil, 'which', lambda _: 'offline')
+    monkeypatch.setenv('OPENAI_API_KEY', 'never-forward')
+    replies = iter([None, b'Not logged in', b'Logged in using ChatGPT'])
+
+    def status(cmd, **opts):
+        assert cmd == ['offline', 'login', 'status'] and 'OPENAI_API_KEY' not in opts['env']
+        output = next(replies)
+        if output is None:
+            raise OSError
+        return SimpleNamespace(returncode=0, stdout=b'', stderr=output)
+
+    monkeypatch.setattr(visual.subprocess, 'run', status)
+    assert configure() is None
+    assert configure() is None
+    assert configure().executable == 'offline'

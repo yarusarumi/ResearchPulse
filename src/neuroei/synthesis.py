@@ -95,10 +95,16 @@ def synthesize(client, profile, entries, period, *, context_kind='project', comp
         accepted = []
         for item in a['accepted_claims']:
             ids = set(item['claim'].get('evidence_ids', []))
-            spans = item.get('grounding', {}).get('supports', [])
-            if (ids and ids <= by_id.keys() and item['verification'].get('support', 'supported') == 'supported'
-                    and all(span.get('evidence_id') in ids and contains_quote(
-                        span.get('quote', ''), by_id[span['evidence_id']].get('text', '')) for span in spans)):
+            spans = (item.get('grounding') or {}).get('supports') or []
+            if not ids or not ids <= by_id.keys() or any(by_id[eid].get('quality_flags') for eid in ids):
+                continue
+            # Early direction archives saved a verbatim claim without span or verdict fields.
+            legacy = ('grounding' not in item and 'support' not in item['verification'] and len(ids) == 1
+                      and contains_quote(item['claim']['text'], by_id[next(iter(ids))].get('text', '')))
+            if legacy or (item['verification'].get('support') == 'supported'
+                          and {span.get('evidence_id') for span in spans} == ids
+                          and all(contains_quote(span.get('quote', ''), by_id[span['evidence_id']].get('text', ''))
+                                  for span in spans)):
                 accepted.append(item)
         if not accepted:
             continue
@@ -242,7 +248,9 @@ def _valid_challenge_basis(item, hypotheses, claim_lookup):
     ref = basis['paper_fact_ref']
     if ref not in item.get('claim_refs', []):
         return False
-    return claim_lookup.get(ref, {}).get('claim', {}).get('kind') == 'paper_fact'
+    fact = claim_lookup.get(ref, {}).get('claim', {})
+    return (fact.get('kind') == 'paper_fact'
+            and numeric_literals(basis['counter_result']) <= numeric_literals(fact.get('text', '')))
 
 
 def gate_synthesis(result,profile):

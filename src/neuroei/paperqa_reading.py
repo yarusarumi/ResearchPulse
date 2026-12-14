@@ -310,6 +310,8 @@ async def retrieve(records, questions, *, top_k=4, embedding_model_path=None):
         raise ValueError("Retrieval requires at least one question and top_k 1..4")
     if len({(r.get("paper_id"), r.get("paper_version"), r["document_id"]) for r in records}) != 1:
         raise ValueError("Single-paper retrieval cannot mix papers, versions or documents")
+    if len({r["evidence_id"] for r in records}) != len(records):
+        raise ValueError("Retrieval requires unique evidence IDs")
     if embedding_model_path:
         path = Path(embedding_model_path).resolve(strict=True)
         os.environ["CUDA_VISIBLE_DEVICES"] = ""

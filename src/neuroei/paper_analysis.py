@@ -66,7 +66,8 @@ def unit_conflict(text, quotes):
 # Narrow check for explicitly reported seed exceptions. Free-text result semantics
 # still require review, especially for equations, derived values and table cells.
 _SEED_VALUE = r"[0-9]{1,3}|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve"
-_SEED_COUNT = re.compile(rf"(?<!\w)({_SEED_VALUE})\s+(?:training\s+|random\s+)?seeds?\b", re.IGNORECASE)
+_SEED_PHRASE = rf"({_SEED_VALUE})\s+(?:training\s+|random\s+)?seeds?\b"
+_SEED_COUNT = re.compile(rf"(?<!\w){_SEED_PHRASE}", re.IGNORECASE)
 _SEED_EXCEPTIONS = re.compile(r"\b(?:with the exception of|except(?: for)?)\b", re.IGNORECASE)
 _SEED_DEFAULT = re.compile(
     rf"(?:通常|一般|默认|常规)\s*(?:每个[^，,；;。]{0,14}?)?\s*(?:用|使用|跑|采用|为)?\s*"
@@ -96,8 +97,8 @@ def seed_exception_conflict(text, quotes):
             defaults.update(numeric_literals(base_counts[0]))
             # Match an explicitly named benchmark, then compare only a count
             # attributed to it. Each exception is scoped to its own clause.
-            for item in re.split(r"\band\s+(?=(?:" + _SEED_VALUE + r")\s+seeds?\b)|;", exceptions, flags=re.IGNORECASE):
-                row = re.match(rf"\s*({_SEED_VALUE})\s+seeds?\s+for\s+([A-Z][A-Za-z0-9_-]*)\b(?=\s*(?:[,.;]|$|as\b|to\b))", item)
+            for item in re.split(r"\band\b|;", exceptions, flags=re.IGNORECASE):
+                row = re.match(rf"\s*(?i:{_SEED_PHRASE}\s+for)\s+([A-Z][A-Za-z0-9_-]*)\b(?=\s*(?:[,.;]|$|as\b|to\b))", item)
                 if not row:
                     continue
                 by_benchmark.setdefault(row[2].casefold(), set()).update(numeric_literals(row[1]))
@@ -613,7 +614,8 @@ def check_reading(reading, records, question_ids):
         if numeric_values(claim.text) - source_numbers:
             errors.append("claim_number_not_in_bound_quotes")
         reported = "\n".join([claim.text, *filter(None, claim.conditions.values())])
-        if len(quotes) == 1 and "|" in quotes[0] and column_conflict(reported, quotes[0]):
+        table_quotes = [quote for quote in quotes if "|" in quote]
+        if len(table_quotes) == 1 and column_conflict(reported, table_quotes[0]):
             errors.append("claim_value_in_wrong_table_column")
         if unit_conflict(reported, "\n".join(quotes)):
             errors.append("claim_unit_conflicts_with_bound_quotes")
@@ -692,7 +694,7 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
     visual_policy = pdf_visual_policy(client) if is_pdf else None
     directory = Path(cache_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    config = {"reader": "paper-analysis-v7.9", "gate_version": "literal-units-and-seed-scope-v10",
+    config = {"reader": "paper-analysis-v7.9", "gate_version": "literal-units-and-seed-scope-v11",
               "reading": "paperqa-experiment-controls-v6",
               "citation_gate": "native-scope-unique-exact-numeric-v6",
               "provider_schema": "atomic-provider-claims-v2",

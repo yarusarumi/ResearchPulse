@@ -21,7 +21,7 @@ _ZH_SEED = re.compile(r"([0-9]+|[一二两三四五六七八九十])\s*个?\s*(?
 _EN_SINGLE = re.compile(r"\b(?:one|single|a single|only one|just one)\s+"
                         r"(?:random\s+|training\s+|independent\s+)?seed\b|"
                         r"\btrained?\s+(?:with|on|using)\s+(?:one|a single)\s+seed\b", re.IGNORECASE)
-_ZH_SINGLE = re.compile(r"(?:单(?:一|个|独)?|一个|1\s*个|仅\s*(?:用|使用|采用)?\s*(?:了)?\s*"
+_ZH_SINGLE = re.compile(r"(?<![\d一二两三四五六七八九十])(?:单(?:一|个|独)?|一个|1\s*个|仅\s*(?:用|使用|采用)?\s*(?:了)?\s*"
                         r"(?:一个|1\s*个))\s*(?:的)?\s*(?:随机)?\s*(?:训练)?\s*种子")
 _MEAN_SE = re.compile(r"(?:mean|average)[^.;\n]{0,80}standard\s+error|"
                       r"standard\s+error[^.;\n]{0,80}(?:mean|average)|"
@@ -73,19 +73,19 @@ def _seed_numbers(text):
 def _scope(text):
     """Literal seed/statistic scope stated by one evidence text; no inference."""
     text = text or ""
-    numbers = []
+    numbers = set()
     for sentence in _sentences(text):
         if _BOOTSTRAP_TASKS.search(sentence) and not _TRAINING_SEED_PHRASE.search(sentence):
             continue
-        numbers.extend(_seed_numbers(sentence))
-    single = bool(_EN_SINGLE.search(text) or _ZH_SINGLE.search(text))
-    count = max(numbers) if numbers else None
-    if single and (count is None or count == 1):
-        count = 1
+        numbers.update(_seed_numbers(sentence))
+        if _EN_SINGLE.search(sentence) or _ZH_SINGLE.search(sentence):
+            numbers.add(1)
+    # One paragraph may describe several experiments. Never assign its largest count to all of them.
+    count = next(iter(numbers)) if len(numbers) == 1 else None
     statements = [sentence for sentence in _sentences(text) if _SCOPE_WORDS.search(sentence)]
     return {
         "training_seed_count": count,
-        "single_training_seed": single or count == 1,
+        "single_training_seed": count == 1,
         "mean_and_standard_error": bool(_MEAN_SE.search(text)),
         "bootstrap_over_tasks": bool(_BOOTSTRAP_TASKS.search(text)),
         "scope_statements": statements[:8],
@@ -182,7 +182,7 @@ def _multi_claim(text):
             continue
         numbers.extend(number for number in _seed_numbers(sentence) if number > 1)
     if numbers:
-        return {"n": max(numbers)}
+        return {"n": numbers[0] if len(set(numbers)) == 1 else None}
     if _GENERIC_MULTI.search(text) and not _NO_MULTI.search(text):
         return {"n": None}
     return None
@@ -211,6 +211,13 @@ def audit_scope(text, contexts):
         for evidence_id, scope in multi_sources:
             reasons.append(f"evidence {evidence_id}: source reports {_describe_seeds(scope)}, "
                            "but the text claims one training seed")
+    # Compare exact counts only when neither side mixes protocols.
+    if multi and multi['n'] and not single_mentioned and multi_sources and not single_sources:
+        counts = {scope['training_seed_count'] for _, scope in multi_sources}
+        if len(counts) == 1 and multi['n'] not in counts:
+            for evidence_id, scope in multi_sources:
+                reasons.append(f"evidence {evidence_id}: source reports {_describe_seeds(scope)}, "
+                               f"but the text claims {multi['n']} training seeds")
     # Mixed single/multi-table evidence stays unverified instead of guessing which table a claim means.
     if multi and not single_mentioned and single_sources and not multi_sources:
         claim = f"{multi['n']} training seeds" if multi.get("n") else "multiple training seeds"

@@ -122,13 +122,14 @@ def _normalize_heading(text):
 
 
 def _related_to_focus(headings, focus_headings):
-    """Same section or an adjacent subsections/parent of a focus heading."""
+    """Match a heading or its subsections without confusing Study 1 with Study 10."""
     for heading in headings:
         normalized = _normalize_heading(heading)
         if not normalized:
             continue
         for target in focus_headings:
-            if normalized == target or normalized.startswith(target) or target.startswith(normalized):
+            short, long = sorted((normalized, target), key=len)
+            if long.startswith(short) and not long[len(short):len(short) + 1].isalnum():
                 return True
     return False
 

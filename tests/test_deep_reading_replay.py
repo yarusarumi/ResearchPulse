@@ -598,3 +598,21 @@ def test_truncated_grounded_reading_reserves_at_least_one_verification_call(save
         with pytest.raises(ModelFailure, match='Truncated'):
             grounded.analyze_grounded(client, profile, paper, [evidence], '训练设置')
     assert len(calls) == expected_calls
+
+
+def test_paperqa_retrieval_requires_unambiguous_source_ids_and_links_whole_tables(paperqa):
+    records = [{'evidence_id': key, 'label': label, 'text': text, 'document_id': 'd'} for key, label, text in [
+        ('title', 'section_header', 'Protocol'), ('p', 'text', 'Test settings.'),
+        ('caption', 'caption', 'Table 7. Scores'), ('t', 'table', 'Table 7. Scores | 0.75 |')]]
+    questions = [{'id': 'q1', 'description': 'Table 7'}]
+    run = paper_analysis.asyncio.run
+    result = run(paperqa_reading.retrieve(records, questions))
+    assert [c['source_ids'] for c in result['chunks']] == [['title', 'p'], ['t']]
+    linked, = [r for r in result['queries'] if r.get('selection_basis') == 'explicit_table_reference']
+    assert linked['chunks'] == [result['chunks'][1]['name']]
+    for invalid, query, reason in [
+            (records, [], 'at least one question'),
+            ([*records, dict(records[1], document_id='other')], questions, 'cannot mix'),
+            ([*records, dict(records[1], text='Different experiment.')], questions, 'evidence')]:
+        with pytest.raises(ValueError, match=reason):
+            run(paperqa_reading.retrieve(invalid, query))

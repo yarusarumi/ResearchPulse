@@ -7,10 +7,11 @@ from model_samples import replay_client
 from recommendation_samples import request, sample_analysis
 
 from neuroei.evaluation import evaluate_benchmark
-from neuroei.models import PaperRecord, ProjectProfile
+from neuroei.models import PaperRecord, ProjectFact, ProjectProfile
 from neuroei.recommendation_synthesis import synthesize_recommendations
 from neuroei.store import Store
 from neuroei.synthesis import gate_synthesis, render_synthesis, synthesize
+from neuroei.synthesis_audit import audit_scope, evidence_context
 
 
 @pytest.fixture
@@ -75,7 +76,9 @@ def reading(key):
                                         'accepted_claims': [claim], 'evidence': [evidence]}}
 
 
-@pytest.mark.parametrize('problem', ['different_version', 'partial_number', 'uncited_block', 'invalid_page'])
+@pytest.mark.parametrize('problem', ['different_version', 'partial_number', 'uncited_block', 'invalid_page',
+                                     'empty_spans', 'unbound_block', 'wrong_profile', 'missing_verdict',
+                                     'legacy_mismatch', 'flagged_table'])
 def test_stale_or_misquoted_source_is_rejected_before_model_call(profile, problem):
     entry = reading('a')
     support = entry['analysis']['accepted_claims'][0]['grounding']['supports'][0]
@@ -85,6 +88,21 @@ def test_stale_or_misquoted_source_is_rejected_before_model_call(profile, proble
         support['quote'] = '5 trials.'
     elif problem == 'invalid_page':
         entry['analysis']['evidence'][0]['page'] = 0
+    elif problem == 'legacy_mismatch':
+        item = entry['analysis']['accepted_claims'][0]
+        item.pop('grounding')
+        item['verification'].pop('support')
+    elif problem == 'flagged_table':
+        entry['analysis']['evidence'][0]['quality_flags'] = ['columns_misaligned']
+    elif problem == 'empty_spans':
+        entry['analysis']['accepted_claims'][0]['grounding']['supports'] = []
+    elif problem == 'unbound_block':
+        entry['analysis']['evidence'].append(dict(entry['analysis']['evidence'][0], evidence_id='other'))
+        entry['analysis']['accepted_claims'][0]['claim']['evidence_ids'].append('other')
+    elif problem == 'wrong_profile':
+        entry['analysis']['profile_version'] = 'p2'
+    elif problem == 'missing_verdict':
+        entry['analysis']['accepted_claims'][0]['verification'].pop('support')
     else:
         support['evidence_id'] = 'unrelated'
     result = synthesize(None, profile, [entry], 'weekly')
@@ -98,11 +116,11 @@ def test_single_experiment_never_borrows_another_papers_result_or_unsupported_nu
         result = {'category': 'conditional_result', 'claim_refs': ['a#claim-0'], 'question_ids': ['q'],
                   'conditions_and_limits': '未独立复现', 'experiment_scope': scope, 'text': '共观察了15次。'}
         return {'insights': [result, dict(result, claim_refs=['a#claim-0', 'b#claim-0']),
-                             dict(result, text='共观察了5次。')], 'evidence_gaps': []}
+                             dict(result, text='共观察了5次。'), dict(result, experiment_scope={})], 'evidence_gaps': []}
 
     with closing(Store(tmp_path)) as store, closing(replay_client(store, respond, calls=1)) as client:
         result = synthesize(client, profile, [reading('a'), reading('b')], 'weekly')
-    assert len(result['insights']) == 1 and len(result['excluded_insights']) == 2
+    assert len(result['insights']) == 1 and len(result['excluded_insights']) == 3
     report = render_synthesis(result)
     assert 'a.pdf#page=3' in report and 'Article b' not in report
     assert report.count('### claim-') == 1 and '查看证据 1' in report
@@ -161,3 +179,56 @@ def test_desktop_summary_ignores_stale_or_unbound_analyses_without_losing_valid_
     with closing(Store(tmp_path)) as store, closing(replay_client(store, respond, calls=1)) as client:
         result = synthesize_recommendations(req, [stale, invalid, *valid], client)
         assert result['status'] == 'completed' and client.calls == 1
+
+
+def test_seed_scope_compares_only_unambiguous_training_counts():
+    contexts = evidence_context({'evidence': [
+        {'evidence_id': 'a', 'block_id': 'T2', 'text': 'Mean and standard error over five random seeds.'},
+        {'evidence_id': 'b', 'text': 'One training seed. Bootstrap across tasks.'},
+        {'evidence_id': 'c', 'text': 'Maze uses three seeds. Grid uses five seeds.'},
+        {'text': 'Not a citable record.'}]})
+    multi = {'a': contexts['a']}
+    for text in ['没有多种子实验', '仅采用一个训练种子', '进行了3个随机种子的训练']:
+        issues = audit_scope(text, multi)
+        assert len(issues) == 1 and 'mean and standard error over 5 seeds' in issues[0]
+    for text in ['用了多个种子', '用了11个种子']:
+        assert audit_scope(text, [contexts['b']])
+    assert not audit_scope('使用五个种子', multi)
+    assert not audit_scope('使用3个种子', [contexts['c']])
+    assert not audit_scope('使用3个种子', [contexts['a'], contexts['b']])
+
+
+def test_hypothesis_challenge_needs_a_cited_fact_supporting_the_counter_result(profile):
+    profile.facts.append(ProjectFact(id='h', kind='hypothesis', text='观察不足十次', source_blocks=['b']))
+    basis = {'hypothesis_id': 'h', 'hypothesis_prediction': '少于十次', 'paper_fact_ref': 'a',
+             'counter_result': '共观察了15次。', 'comparable_conditions': '同一观察窗'}
+    valid = {'category': 'hypothesis_challenge', 'claim_refs': ['a'], 'hypothesis_ids': ['h'],
+             'challenge_basis': basis}
+    challenges = [valid, dict(valid, hypothesis_ids=['q']), dict(valid, claim_refs=['b']),
+                  dict(valid, challenge_basis=None)]
+    challenges.extend(dict(valid, challenge_basis={**basis, field: value}) for field, value in [
+        ('paper_fact_ref', 'other'), ('hypothesis_id', 'q'), ('comparable_conditions', ' '),
+        ('counter_result', '共观察了5次。')])
+    result = gate_synthesis({'insights': challenges, 'evidence_gaps': ['', '未复现', '未复现。'],
+                             'claim_lookup': {'a': {'claim': {'kind': 'paper_fact', 'text': '共观察了15次。'}},
+                                              'b': {'claim': {'kind': 'analogy'}}}}, profile)
+    assert result['insights'] == [valid]
+    assert len(result['excluded_insights']) == len(challenges) - 1
+    assert len(result['evidence_gaps']) == 4 and result['evidence_gaps'][0] == '未复现'
+
+
+def test_synthesis_methods_and_limitations_must_agree_before_rendering(tmp_path, profile):
+    def respond(system, payload):
+        method = {'category': 'transferable_method', 'claim_refs': ['a#claim-0'], 'question_ids': ['q'],
+                  'conditions_and_limits': '仅限本任务；标准差未知', 'text': '使用LRC',
+                  'method_steps': ['同一动作序列下比较观测编码和预测', '按时域计算潜坐标的 R² 并按方差加权']}
+        return {'insights': [method, dict(method, method_steps=['只计算误差']),
+                             dict(method, text='拟合高斯', method_steps=['标准差设为5']),
+                             dict(method, text='论文未报告不确定性')], 'evidence_gaps': []}
+
+    with closing(Store(tmp_path)) as store, closing(replay_client(store, respond, calls=1)) as client:
+        result = synthesize(client, profile, [reading('a')], 'weekly')
+    assert [i['text'] for i in result['insights']] == ['使用LRC']
+    report = render_synthesis(result, context_kind='direction', profile=profile)
+    assert '方差加权' in report and '拟合高斯' not in report and '关注问题：如何评估' in report
+    assert len(result['excluded_insights']) == 3
