@@ -93,6 +93,8 @@ def recovery(tmp_path, monkeypatch):
 
             def reply(payload, schema, system):
                 assert not stop and schema is Leads
+                assert 'one live web search pass' in system
+                assert ('official_article_host' in system) == any(s.startswith('wechat:') for s in scopes[:4])
                 assert [x['source'] for x in json.loads(payload)] == list(dict.fromkeys(scopes))[:4]
                 if isinstance(leads, Exception):
                     raise leads

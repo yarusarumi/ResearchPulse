@@ -446,6 +446,19 @@ def test_single_interrupted_text_file_is_retried_without_poisoning_the_batch(fol
     assert not restored.blocked and restored.records[0].blocks[0].text == '重试恢复'
 
 
+@pytest.mark.parametrize('status,expected', [
+    (403, 'feishu_documents_unavailable'), (429, 'feishu_folder_rate_limited'), (503, 'feishu_folder_service')
+])
+def test_only_transient_failures_retry_an_entirely_unreadable_batch(folder, status, expected):
+    files, (store, account, binding) = folder
+    files['a'] = ('2026-12-13.md', 'file', httpx.Response(status))
+    manifest = folders.freeze_folder(store, account, binding, STAMP, 'daily')
+    result = folders.folder_batch(store, account, 'p', binding, manifest, STAMP)
+    assert result.pop('document_failures')
+    batch = JournalBatch.model_validate(result)
+    assert batch.blocked and batch.source_runs[0].error == expected
+
+
 @pytest.mark.parametrize('bad_page', [
     {'items': [{'block_id': 'a', 'children': ['missing']}]},
     {'items': [{'block_id': 'a'}], 'has_more': True},
@@ -698,18 +711,52 @@ def test_empty_manifest_is_distinct_from_failed_listing_and_future_edits(illustr
     assert JournalBatch.model_validate(folders.folder_batch(*args[:4], None, STAMP)).blocked
 
 
-@pytest.mark.parametrize('failure,reason', [
-    (httpx.Response(200, json={'code': 99991672}), '缺少云空间'),
-    (httpx.Response(502), 'HTTP 502'),
-    (httpx.Response(200, html='login'), '飞书读取失败'),
-    (httpx.Response(200, json={'code': 12}), '飞书拒绝'),
-    (httpx.Response(200, json={'code': 0, 'data': {'files': [{}], 'has_more': False}}), '文件夹读取失败'),
+def test_missed_daily_uses_only_the_target_sections_of_a_later_revision(illustrated_folder, monkeypatch):
+    (store, account, project, binding, *_), state = illustrated_folder
+    state['modified'] = '1797519600'  # December 17, after the missed December 13 check.
+    stamp = '2026-12-13T05:00:00+08:00'
+    observed = '2026-12-19T12:00:00+08:00'
+    monkeypatch.setattr(folders, 'now', lambda: observed)
+    args = store, account, binding, stamp, 'daily'
+    assert folders.freeze_folder(*args) == []
+    rows = folders.freeze_folder(*args, catch_up=True)
+    assert len(rows) == 1 and rows[0]['modified_at'].startswith('2026-12-17')
+    day = date(2026, 12, 12)
+    batch = folders.folder_batch(store, account, project, binding, rows, observed,
+                                 image_reader=lambda _: '曲线', image_day=day)
+    records = JournalBatch.model_validate(batch).records
+    assert state['downloads'] == ['prior']
+    selected, unknown, pending, _ = folders.daily_model_records(records, {}, day, rows, catch_up=True)
+    assert not unknown and pending == {'feishu:doc': ['date', 'result']}
+    assert [b.block_id for r in selected for b in r.blocks] == ['earlier', 'older']
+    prior = {r.source_id: {'version': r.content_version, 'record': r.model_dump(mode='json'),
+                           'deferred_dated_blocks': ['earlier', 'date']} for r in records}
+    selected, _, pending, _ = folders.daily_model_records(records, prior, day, rows, catch_up=True)
+    assert pending == {'feishu:doc': ['date']}
+    assert [b.block_id for r in selected for b in r.blocks] == ['earlier', 'older']
+    state['modified'] = '1900000000'
+    assert folders.freeze_folder(*args, catch_up=True) == []
+
+
+@pytest.mark.parametrize('failure,reason,code', [
+    (httpx.Response(200, json={'code': 99991672}), '缺少云空间', 'permission'),
+    (httpx.Response(403, html='private'), '拒绝读取文件夹', 'permission'),
+    (httpx.Response(502), 'HTTP 502', 'service'),
+    (httpx.Response(200, html='login'), '飞书读取失败', 'service'),
+    (httpx.Response(200, json={'code': 12}), '飞书拒绝', 'unknown'),
+    (httpx.Response(200, json={'code': 0, 'data': {'files': [{}], 'has_more': False}}), '文件夹读取失败', 'service'),
 ])
-def test_interrupted_child_listing_refuses_to_publish_parent_files(nested_folder, failure, reason):
+def test_interrupted_child_listing_refuses_to_publish_parent_files(nested_folder, failure, reason, code):
     pages, _, args = nested_folder
+    manifest = folders.freeze_folder(*args, STAMP, 'daily')
     pages['old', ''] = failure
-    with pytest.raises(folders.FolderUnavailable, match=reason):
+    with pytest.raises(folders.FolderUnavailable, match=reason) as error:
         folders.browse(*args[:2], args[2]['url'])
+    assert error.value.code == code
+    batch = folders.folder_batch(*args[:2], 'p', args[2], manifest, STAMP)
+    suffix = 'unavailable' if code == 'unknown' else code
+    assert batch['source_runs'][0]['error'] == 'feishu_folder_' + suffix
+    assert not batch['records']
 
 
 def test_text_delta_selects_only_unique_edits_and_preserves_ambiguous_lines_for_retry(folder):

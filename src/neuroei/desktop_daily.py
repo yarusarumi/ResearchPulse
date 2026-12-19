@@ -3,7 +3,7 @@ import json
 import os
 import subprocess
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
 
@@ -51,6 +51,20 @@ def _windows_task(install, refresh_bucket):
         return {'status': 'unavailable'}
 
 
+def _failed_days(checks, start):
+    """Latest attempt per scheduled Beijing day, newest day first."""
+    previous = None
+    count = 0
+    for day, check in checks.items():
+        if check['status'] != 'failed' or (start and day.isoformat() < start):
+            break
+        if previous and previous - day != timedelta(days=1):
+            break
+        previous = day
+        count += 1
+    return count
+
+
 def workspace_daily_state(store, owner, profile, projects):
     pending = {project['project_id']: project for project in projects
                if project['initialized'] or project['automation'].get('daily_enabled')}
@@ -69,9 +83,13 @@ def workspace_daily_state(store, owner, profile, projects):
             LEFT JOIN objects AS mail ON mail.kind='auto_email_delivery' AND mail.id=job.id
             WHERE job.kind='recommendation_job' AND json_extract(job.body,'$.user_id')=?
               AND json_extract(job.body,'$.snapshot.scheduled_project_daily')=1
-            ORDER BY json_extract(job.body,'$.created_at') DESC, json_extract(job.body,'$.queued_at') DESC
+            ORDER BY julianday(json_extract(job.body,'$.created_at')) DESC,
+                     julianday(json_extract(job.body,'$.queued_at')) DESC, job.rowid DESC
         """, (owner['user_id'],)).fetchall()
-    checks, outcomes, deliveries = {}, {}, {}
+    waits = {key: {field: item.get(field) for field in ('day', 'reason', 'attempts', 'retry_at')}
+             for key, item in store.items('project_daily_wait')
+             if item.get('user_id') == owner['user_id'] and item.get('project_id') == key}
+    checks, outcomes, deliveries, last_sent = {}, {}, {}, {}
     for job_id, project_id, action, stamp, status, reason, auto_email, event, mail, mail_reason, started, folder_error, sent_at in rows:
         if project_id not in pending:
             continue
@@ -79,26 +97,36 @@ def workspace_daily_state(store, owner, profile, projects):
         if action == 'project_understanding':
             if folder_error:
                 job['folder_error'] = folder_error
-            checks.setdefault(project_id, job)
+            day = datetime.fromisoformat(stamp).astimezone(TZ).date()
+            checks.setdefault(project_id, {}).setdefault(day, job)
         if action != 'progress':
             continue
         outcomes.setdefault(project_id, job)
         if auto_email and (mail or status in ('queued', 'processing') or (event and status in ('completed', 'partial', 'skipped'))):
+            if mail == 'sent' and sent_at and (project_id not in last_sent or
+                    datetime.fromisoformat(sent_at) > datetime.fromisoformat(last_sent[project_id])):
+                last_sent[project_id] = sent_at
             deliveries.setdefault(project_id, {'job_id': job_id, 'at': stamp, 'sent_at': sent_at,
                                                 'event_id': event, 'status': mail or 'pending',
                                                 'reason': mail_reason, 'can_retry': mail == 'failed' and bool(event)})
     for project_id, project in pending.items():
         automation = project['automation']
+        enabled = automation.get('daily_enabled')
+        first = automation.get('daily_start_date')
         task = dict(system)
-        if upcoming := task.pop('next_run_at', None):
-            if automation.get('daily_enabled') and project.get('feishu'):
-                first = automation.get('daily_start_date')
-                task['next_check_at'] = max(upcoming, first + 'T05:00:00+08:00') if first else upcoming
-        check = checks.get(project_id)
+        upcoming = task.pop('next_run_at', None)
+        if upcoming and enabled and project.get('feishu'):
+            task['next_check_at'] = max(upcoming, first + 'T05:00:00+08:00') if first else upcoming
+        history = checks.get(project_id, {})
+        wait = waits.get(project_id) if enabled else None
+        check = next(iter(history.values()), None)
         outcome = outcomes.get(project_id)
         delivery = deliveries.get(project_id)
         if delivery:
-            delivery['can_retry'] &= bool(automation.get('daily_enabled') and automation.get('email_enabled'))
+            delivery['can_retry'] &= bool(enabled and automation.get('email_enabled'))
         project['desktop_daily'] = {**task, 'last_check': check,
+                                    'wait': wait if wait and (not first or wait['day'] >= first) else None,
+                                    'failed_days': _failed_days(history, first) if enabled else 0,
+                                    'last_sent_at': last_sent.get(project_id),
                                     'recommendation': outcome if check and outcome and check['at'] == outcome['at'] else None,
                                     'email': delivery}

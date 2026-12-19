@@ -126,11 +126,12 @@ def test_ocr_preserves_bgr_order_and_drops_invalid_confidence(monkeypatch):
     monkeypatch.setattr(ocr, '_thread', local())
     monkeypatch.setattr(ocr, '_rapidocr', ocr._rapidocr.__wrapped__)
     assert ocr.transcribe(b'pixels') == '曲线\n标签'
+    assert ocr.transcribe(b'paper-page', max_chars=None) == '曲线\n标签\n' + 'x' * 4000
     result.scores = None
     assert not ocr.transcribe(b'no scores')
     picture.width = ocr.MAX_IMAGE_PIXELS + 1
     assert not ocr.transcribe(b'too large')
-    assert reads == [[[[3, 2, 1]]]] * 2 and len(starts) == 1
+    assert reads == [[[[3, 2, 1]]]] * 3 and len(starts) == 1
 
 
 def test_image_model_receives_only_prepared_bytes_and_fixed_transcript_schema(monkeypatch):

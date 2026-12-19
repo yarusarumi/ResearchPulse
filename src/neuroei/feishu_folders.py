@@ -30,6 +30,7 @@ from .models import now
 TZ = ZoneInfo('Asia/Shanghai')
 TOKEN = re.compile(r'[A-Za-z0-9]{1,128}')
 READ_ERRORS = (httpx.HTTPError, ValueError, KeyError, TypeError, OverflowError, OSError)
+RETRYABLE_FOLDER_CODES = frozenset({'network', 'service', 'rate_limited'})
 IMAGE_WORKERS = 4
 IMAGE_PARALLEL_MIN = 8
 MAX_FOLDER_LIST_REQUESTS = 512
@@ -50,13 +51,20 @@ _MANUAL_PREVIEWS_LOCK = threading.Lock()
 class FolderUnavailable(ValueError):
     """Safe error to expose to users of the shared source."""
 
+    def __init__(self, message, *, code='unknown'):
+        super().__init__(message)
+        self.code = code
+        self.retryable = code in RETRYABLE_FOLDER_CODES
+
 
 class DocumentReadUnavailable(FolderUnavailable):
     """A provider failure confined to a single document request."""
 
 
-def _document_unavailable(status):
-    return status in (403, 404, 408, 429) or 500 <= status < 600
+def _read_failure_code(status):
+    if 500 <= status < 600:
+        return 'service'
+    return {403: 'permission', 404: 'unknown', 408: 'service', 429: 'rate_limited'}.get(status)
 
 
 class ManualSelectionError(FolderUnavailable):
@@ -127,26 +135,46 @@ def section_date(section, *, day=None, title=''):
     return None
 
 
-def daily_model_records(records, prior_sources, day, manifest, review=None):
+def daily_model_records(records, prior_sources, day, manifest, review=None, *, catch_up=False):
     """Project a verified Feishu snapshot down to the material for daily analysis."""
     paths = {'feishu:' + row['token']: row['path'] for row in manifest}
     selected, unverified, deferred, skipped = [], [], {}, []
     for record in records:
         parent_source = record.source_id.split(':attachment:', 1)[0]
         if parent_source not in paths:
-            selected.append(record)
+            if not catch_up or record.record_date == day:
+                selected.append(record)
             continue
         prior = prior_sources.get(record.source_id, {})
         previous = prior.get('record', {}).get('blocks', [])
         pending = set(prior.get('deferred_dated_blocks', []))
+        prefix = ' / '.join(paths[parent_source])
+        if catch_up:
+            # The saved version may contain days that have never reached the model.
+            # Read only dated target blocks. Preserve pending work without reopening reviewed later days.
+            old = {block['block_id']: block for block in previous}
+            target = []
+            for block in record.blocks:
+                heading = (block.section or '').removeprefix(prefix).removeprefix(' / ')
+                block_day = section_date(heading, day=day, title=prefix) or record.record_date
+                if block_day == day:
+                    target.append(block)
+                    continue
+                before = old.get(block.block_id, {})
+                changed = (before.get('text'), before.get('section')) != (block.text, block.section)
+                if block.block_id in pending or (block_day and block_day > day and changed):
+                    deferred.setdefault(record.source_id, []).append(block.block_id)
+            if target:
+                selected.append(record.model_copy(update={'blocks': target}))
+            else:
+                skipped.append(record.source_id)
+            continue
         incomplete = set(prior.get('pending_block_ids', []))
         pending &= {block.block_id for block in record.blocks}
         if previous and not (pending or incomplete) and prior.get('version') == record.content_version:
             continue
         old = {block['block_id']: block for block in previous
                if block['block_id'] not in pending}
-        path = paths[parent_source]
-        prefix = ' / '.join(path)
         edited_today = record.source_modified_at and record.source_modified_at.astimezone(TZ).date() > day
         retry_text = False
         changed = []
@@ -255,30 +283,31 @@ class SharedFolder(Feishu):
                 response = self.http.get(path, headers=auth, **kwargs)
             except httpx.TransportError as exc:
                 if not listing or attempt:
-                    raise DocumentReadUnavailable('飞书连接暂时不可用，请检查网络后重试。') from exc
+                    raise DocumentReadUnavailable('飞书连接失败，请检查网络或代理。', code='network') from exc
             else:
                 if not listing or attempt or response.status_code not in (408, 500, 502, 503, 504):
                     break
             time.sleep(1)
         if response.status_code == 401 and api_error_code(response) != 99991672:
             self._expired_grant(auth)
-        if listing and response.status_code == 429:
-            raise FolderUnavailable('飞书请求过于频繁，请稍后重试。')
-        if _document_unavailable(response.status_code) and not (listing and response.status_code == 403):
-            raise DocumentReadUnavailable(f'飞书 HTTP {response.status_code}')
+        code = _read_failure_code(response.status_code)
+        if code and not (listing and response.status_code == 403):
+            message = '飞书请求过于频繁，请稍后重试。' if code == 'rate_limited' else f'飞书 HTTP {response.status_code}'
+            raise DocumentReadUnavailable(message, code=code)
         try:
             body = response.json()
-        except ValueError as exc:
-            raise FolderUnavailable('飞书读取失败，请稍后重试。') from exc
+        except ValueError:
+            body = None
+        provider_code = body.get('code') if isinstance(body, dict) else None
+        if listing and provider_code == 99991672:
+            raise FolderUnavailable('飞书应用缺少云空间读取权限。请在飞书开发者后台开通权限、发布版本，再重新授权。', code='permission')
+        if listing and (response.status_code == 403 or provider_code == 1061004):
+            raise DocumentReadUnavailable('飞书拒绝读取文件夹（403）。请检查当前飞书账号的文件夹查看权限。', code='permission')
         if not isinstance(body, dict):
-            raise FolderUnavailable('飞书读取失败，请稍后重试。')
-        if listing and body.get('code') == 99991672:
-            raise FolderUnavailable('飞书应用缺少云空间读取权限。请在飞书开发者后台开通权限、发布版本，再重新授权。')
-        if listing and (response.status_code == 403 or body.get('code') == 1061004):
-            raise DocumentReadUnavailable('飞书拒绝读取文件夹（403）。请用刚授权的飞书账号打开同一个链接，确认能看到文件清单。如果无法浏览，请让文件夹所有者给该账号开通查看权限。')
-        if response.status_code == 200 and path.startswith('/docx/v1/documents/') and body.get('code') == 1770032:
-            raise DocumentReadUnavailable('飞书拒绝读取此文档。')
-        if response.status_code != 200 or body.get('code') != 0:
+            raise FolderUnavailable('飞书读取失败，请稍后重试。', code='service')
+        if response.status_code == 200 and path.startswith('/docx/v1/documents/') and provider_code == 1770032:
+            raise DocumentReadUnavailable('飞书拒绝读取此文档。', code='permission')
+        if response.status_code != 200 or provider_code != 0:
             raise FolderUnavailable('飞书拒绝了本次读取，请确认你本人仍有该文档的阅读与下载权限。')
         return body['data']
 
@@ -310,11 +339,11 @@ class SharedFolder(Feishu):
                     params['page_token'] = page_token
                 data = self._get('/drive/v1/files', params=params)
                 if not isinstance(data, dict) or not isinstance(data.get('files'), list) or type(data.get('has_more')) is not bool:
-                    raise FolderUnavailable('飞书未返回完整的文件清单，请重试。')
+                    raise FolderUnavailable('飞书未返回完整的文件清单，请重试。', code='service')
                 for item in data['files']:
                     key, kind, name = item['token'], item['type'], item['name']
                     if item.get('parent_token') != parent['token'] or not TOKEN.fullmatch(key) or key in seen_tokens:
-                        raise FolderUnavailable('飞书返回了不一致的目录结构，请重试。')
+                        raise FolderUnavailable('飞书返回了不一致的目录结构，请重试。', code='service')
                     seen_tokens.add(key)
                     stamp = item.get('modified_time')
                     modified = datetime.fromtimestamp(int(stamp), UTC).isoformat() if stamp else None
@@ -328,7 +357,7 @@ class SharedFolder(Feishu):
                     break
                 page_token = data.get('next_page_token', data.get('page_token'))
                 if not page_token or page_token in seen:
-                    raise FolderUnavailable('飞书未返回完整的文件清单，请重试。')
+                    raise FolderUnavailable('飞书未返回完整的文件清单，请重试。', code='service')
                 seen.add(page_token)
             children[parent['token']] = rows
             return rows
@@ -354,8 +383,10 @@ class SharedFolder(Feishu):
             return self.tree()
         except (FolderUnavailable, FeishuAuthorizationRequired, PermissionError):
             raise
+        except FeishuOAuthError as exc:
+            raise FolderUnavailable(str(exc), code=exc.code) from exc
         except READ_ERRORS as exc:
-            raise FolderUnavailable('飞书文件夹读取失败，请检查你的授权或稍后重试。') from exc
+            raise FolderUnavailable('飞书文件夹读取失败，目录响应不完整。', code='service') from exc
 
     def read_blocks(self, row, headers, *, read_images=None, image_day=None, image_coverage=None,
                     on_image_progress=None, include_images=False, only_image_ids=None, attachments=None,
@@ -635,7 +666,7 @@ def read_folder_images(store, account, project_id, document_id, *, limit=MAX_DOC
         client.close()
 
 
-def freeze_folder(store, account, binding, as_of, mode):
+def freeze_folder(store, account, binding, as_of, mode, *, catch_up=False):
     client = SharedFolder(store, account, binding['url'])
     try:
         rows = selected_rows(client.catalog(), binding['selection'])
@@ -644,10 +675,16 @@ def freeze_folder(store, account, binding, as_of, mode):
     clock = datetime.fromisoformat(as_of).astimezone(TZ)
     today = clock.date()
     yesterday = today - timedelta(days=1)
+    observed = datetime.fromisoformat(now()) if catch_up and mode == 'daily' else clock
     records = []
     for row in rows:
         recorded = _record_date(row, yesterday.year if mode == 'daily' else today.year)
         modified = datetime.fromisoformat(row['modified_at']).astimezone(TZ) if row['modified_at'] else None
+        if row['type'] == 'docx' and modified and clock < modified <= observed:
+            # A shared journal can have a newer revision than the missed check.
+            # daily_model_records selects only the target day's evidence from this revision.
+            records.append(row)
+            continue
         if (modified and modified > clock) or (recorded and recorded > today):
             continue
         if mode == 'daily' and not ((modified and (modified.date() == yesterday or
@@ -783,7 +820,7 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
 
     try:
         client = SharedFolder(store, account, binding['url'], grant_id=grant_id)
-        before = {row['token']: row for row in selected_rows(client.tree(), binding.get('selection') or [])}
+        before = {row['token']: row for row in selected_rows(client.catalog(), binding.get('selection') or [])}
         if any(before.get(row['token']) != row for row in manifest):
             raise FolderUnavailable('飞书文件在排队后发生变化，请重新检查。')
         size = 0
@@ -803,12 +840,19 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
                 if not attachments_only and not (blocks or images or attachments):
                     raise EmptyDocument
             except (EmptyDocument, DocumentReadUnavailable, httpx.TransportError, httpx.HTTPStatusError) as exc:
-                if isinstance(exc, httpx.HTTPStatusError) and not _document_unavailable(exc.response.status_code):
-                    raise
-                reason = (f'飞书 HTTP {exc.response.status_code}' if isinstance(exc, httpx.HTTPStatusError) else
-                          '飞书文档没有可读取的正文或图片文字。' if isinstance(exc, EmptyDocument) else
-                          str(exc) if isinstance(exc, DocumentReadUnavailable) else '飞书连接暂时不可用。')
-                batch.setdefault('document_failures', []).append({'token': row['token'], 'name': row['name'], 'reason': reason})
+                if isinstance(exc, httpx.HTTPStatusError):
+                    code = _read_failure_code(exc.response.status_code)
+                    if not code:
+                        raise
+                    reason = f'飞书 HTTP {exc.response.status_code}'
+                elif isinstance(exc, EmptyDocument):
+                    code, reason = 'empty', '飞书文档没有可读取的正文或图片文字。'
+                elif isinstance(exc, DocumentReadUnavailable):
+                    code, reason = exc.code, str(exc)
+                else:
+                    code, reason = 'network', '飞书连接失败，请检查网络或代理。'
+                batch.setdefault('document_failures', []).append({
+                    'token': row['token'], 'name': row['name'], 'reason': reason, 'code': code})
                 continue
             if attachments_only:
                 if attachments:
@@ -882,13 +926,21 @@ def folder_batch(store, account, project_id, binding, manifest, as_of, *, image_
                 missing_document = True
         if canceled():
             return batch
-        after = client.tree()
+        after = client.catalog()
         if any(after.get(row['token']) != row for row in manifest):
             raise FolderUnavailable('飞书文件在读取时发生变化，请重新检查。')
         if missing_document or batch.get('document_failures'):
             run.update(status='partial' if batch['records'] else 'failed', error='feishu_documents_unavailable')
+            if not batch['records']:
+                for failure in batch.get('document_failures', []):
+                    if failure['code'] in RETRYABLE_FOLDER_CODES:
+                        run['error'] = 'feishu_folder_' + failure['code']
+                        break
     except FeishuAuthorizationRequired:
         run.update(status='partial' if batch['records'] else 'failed', error='feishu_authorization_required')
+    except (FolderUnavailable, FeishuOAuthError) as exc:
+        code = 'unavailable' if exc.code == 'unknown' else exc.code
+        run.update(status='partial' if batch['records'] else 'failed', error=f'feishu_folder_{code}')
     except READ_ERRORS:
         run.update(status='partial' if batch['records'] else 'failed', error='feishu_folder_unavailable')
     finally:

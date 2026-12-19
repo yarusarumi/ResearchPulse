@@ -108,6 +108,20 @@ def test_legitimate_formula_kept_but_ocr_and_table_flags_cannot_create_facts_or_
         assert not evidence_gaps({'evidence': records})
 
 
+def test_scanned_page_cannot_supply_unverified_experimental_settings_through_a_method_claim():
+    quote = 'The controller uses a recurrent state. Sampling duration: 30 seconds.'
+    source = {'evidence_id': 'e1', 'text': quote, 'label': 'ocr_text'}
+    draft = provider(quote)
+    claim = draft.claims[0]
+    claim.experimental, claim.sections, claim.text = False, ['methods'], '控制器使用循环状态。'
+    claim.conditions.training = None
+    draft.research_suggestions[0].proposed_parameters = {'duration': '30 seconds'}
+    accepted, _, sections = check_reading(draft.as_reading(['q1']), [source], ['q1'])
+    assert len(accepted) == 1 and sections['methods'] == ['c1']
+    assert not sections['research_suggestions']
+    assert sections['rejected_suggestions'][0]['reasons'] == ['ocr_requires_visual_verification_for_results']
+
+
 @pytest.mark.parametrize(('how', 'reason'), [
     ('按论文的 20 秒窗口记录延迟。', 'suggestion_unit_conflicts_with_bound_quotes'),
     ('  ', 'empty_suggestion'),

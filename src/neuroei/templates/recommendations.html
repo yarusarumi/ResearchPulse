@@ -146,6 +146,8 @@ button.primary:hover:not(:disabled){background:#115852}
 .automation-setting{display:flex;align-items:flex-start;gap:8px;margin:12px 0 6px;padding:10px 12px;background:#f7faf9;border:1px solid var(--line);border-radius:8px;color:var(--ink);font-size:13px}
 .automation-setting input{width:auto;min-height:18px;margin-top:2px;flex:none}
 .automation-setting small{display:block;color:var(--muted);font-size:12px}
+.daily-alert{margin:10px 0;padding:10px 12px;background:#fff6e5;color:#764511;border-left:3px solid #b67417;font-size:14px;line-height:1.6;overflow-wrap:anywhere}
+.daily-alert button{margin:6px 0 0;display:block}
 
 #flow-card-dialog{width:min(980px,calc(100% - 32px));max-height:88dvh;padding:0;overflow:auto}
 #flow-card-dialog::backdrop{background:rgba(24,45,52,.28)}
@@ -1057,6 +1059,16 @@ function readingStatusLabel(analysis) {
     return {completed:'暂无可引用结论',partial:'暂无可引用结论',failed:'本次深读失败',unavailable:'全文暂不可用'}[analysis.status]
         || statuses[analysis.status] || '深读状态未知';
 }
+function scanSummaryHTML(scope) {
+    const ocr = scope.scan_ocr_coverage, visual = scope.scan_visual_coverage;
+    const pages = ocr?.pages ?? visual?.pages;
+    if (!pages) return scope.parser?.scan_fallback ?
+        '<p class="reading-scope">扫描版全文使用 OCR 转写。实验结果须核对原图。</p>' : '';
+    const parts = [`扫描件共 ${pages} 页`];
+    if (ocr) parts.push(ocr.transcribed ? `OCR 提取了 ${ocr.transcribed} 页文字` : '未识别出文字');
+    if (visual) parts.push(visual.reviewed ? `模型查看了 ${visual.reviewed} 页原图` : '模型未核看原图');
+    return `<p class="reading-scope scan-coverage">${escape(parts.join('，'))}。实验结果须核对原图。</p>`;
+}
 function readingSummary(analysis) {
     const acquired = analysis.reading_scope.fulltext_acquisition;
     const fulltext = acquired === 'available' || analysis.reading_scope.documents?.length ? '已取得全文' :
@@ -1064,7 +1076,7 @@ function readingSummary(analysis) {
     const parts = [fulltext, hasReadingResults(analysis) ? `有 ${analysis.claims.length} 条结论可查原文` : readingStatusLabel(analysis)];
     return parts.filter(Boolean).join(' · ');
 }
-function readingHTML(a,paper,input,questions=[]){const promoted=new Set(questions.flatMap(q=>q.suggestions));const remaining=a.research_suggestions.filter(s=>!promoted.has(s));const evidence=new Map(a.evidence.map(e=>[e.evidence_id,e])),claimText=new Map(a.claims.map(c=>[c.claim_id,annotatedClaim(c)])),claimLabels=new Map(a.claims.map((c,i)=>[c.claim_id,'结论'+(i+1)]));const section=(values,empty)=>values.length?'<ul class="reading-points">'+values.map(v=>'<li'+(claimText.has(v)?' data-reading-claim="'+escape(v)+'"':'')+'>'+(claimText.get(v)||escape(v))+'</li>').join('')+'</ul>':'<p class="muted">'+empty+'</p>',referenceText=text=>String(text??'').replace(/\bc\d+\b/g,id=>claimLabels.get(id)||id);return `<div class="reading-layout"><div class="reading-main"><p class="reading-scope">${escape(readingSummary(a))}</p>${a.warnings.some(w=>w.startsWith('model_reading_not_run;'))?'<p class="reading-scope">已完成解析与检索，尚未进行阅读分析。</p>':''}${a.reading_scope.agent_review?'<p class="reading-scope">此分析经辅助修订，尚待人工核验。</p>':''}${a.reading_scope.parser?.scan_fallback?'<p class="reading-scope">扫描版全文使用 OCR 转写。实验结果须核对原图。</p>':''}${readingQualityHTML(a)}${a.claims.length ? '<button class="reading-jump" data-reading-jump="evidence">跳到结论与原文依据</button>' : ''}<h4>方法</h4>${section(a.methods,'暂无通过校验的方法解读。')}<h4>主要发现</h4>${section(a.findings,'暂无通过校验的实验结果。')}<h4>适用限制</h4>${section(a.limitations,'暂无通过校验的适用限制。')}${evidenceGapsHTML(a,paper,input,claimLabels)}${remaining.length || !promoted.size ? `<h4>研究建议 <span class="inference-label">推断 · 待验证</span></h4>${remaining.map(r=>`<p>${escape(r.text)}</p><p class="reading-scope">${escape(referenceText(r.why))}</p>`).join('')||'<p class="muted">暂无建议。</p>'}` : ''}</div><div class="reading-evidence"><h4 tabindex="-1">结论与原文依据</h4>${a.claims.length ? '<button class="reading-jump" data-reading-jump="back">返回阅读概览</button>' : ''}${a.claims.length?a.claims.map((c,i)=>`<section data-claim-id="${escape(c.claim_id)}"><h4>结论${i+1}</h4><p>${annotatedClaim(c)}</p><details><summary>实验条件</summary><p>${escape(Object.entries(c.conditions||{}).map(([k,v])=>readingConditionLabels[k]+'：'+(v??'尚未核实')).join('；'))}</p></details>${(c.supports||[]).map(ref=>{const e=evidence.get(ref.evidence_id),pages=(e?.provenance||[]).map(p=>p.page_no??p.page);return `<blockquote data-evidence-id="${escape(ref.evidence_id)}">${evidenceQuoteHTML(ref.quote)}<footer>${escape(e?.label==='ocr_text'?'OCR 转写 · 请核对原图':e?.section||'章节未知')} · 论文 ${escape(paperVersionLabel(e?.paper_version))}${evidencePages(paper,e,pages)}<details><summary>查看原文定位</summary><p>文档：${escape(e?.document_id)}<br>段落：${escape(e?.block_id||'定位缺失')}<br>证据：${escape(ref.evidence_id)}</p></details></footer></blockquote>`}).join('')}</section>`).join(''):'<p class="muted">尚无通过引文校验的结论。</p>'}</div></div>`;}
+function readingHTML(a,paper,input,questions=[]){const promoted=new Set(questions.flatMap(q=>q.suggestions));const remaining=a.research_suggestions.filter(s=>!promoted.has(s));const evidence=new Map(a.evidence.map(e=>[e.evidence_id,e])),claimText=new Map(a.claims.map(c=>[c.claim_id,annotatedClaim(c)])),claimLabels=new Map(a.claims.map((c,i)=>[c.claim_id,'结论'+(i+1)]));const section=(values,empty)=>values.length?'<ul class="reading-points">'+values.map(v=>'<li'+(claimText.has(v)?' data-reading-claim="'+escape(v)+'"':'')+'>'+(claimText.get(v)||escape(v))+'</li>').join('')+'</ul>':'<p class="muted">'+empty+'</p>',referenceText=text=>String(text??'').replace(/\bc\d+\b/g,id=>claimLabels.get(id)||id);return `<div class="reading-layout"><div class="reading-main"><p class="reading-scope">${escape(readingSummary(a))}</p>${a.warnings.some(w=>w.startsWith('model_reading_not_run;'))?'<p class="reading-scope">已完成解析与检索，尚未进行阅读分析。</p>':''}${a.reading_scope.agent_review?'<p class="reading-scope">此分析经辅助修订，尚待人工核验。</p>':''}${scanSummaryHTML(a.reading_scope)}${readingQualityHTML(a)}${a.claims.length ? '<button class="reading-jump" data-reading-jump="evidence">跳到结论与原文依据</button>' : ''}<h4>方法</h4>${section(a.methods,'暂无通过校验的方法解读。')}<h4>主要发现</h4>${section(a.findings,'暂无通过校验的实验结果。')}<h4>适用限制</h4>${section(a.limitations,'暂无通过校验的适用限制。')}${evidenceGapsHTML(a,paper,input,claimLabels)}${remaining.length || !promoted.size ? `<h4>研究建议 <span class="inference-label">推断 · 待验证</span></h4>${remaining.map(r=>`<p>${escape(r.text)}</p><p class="reading-scope">${escape(referenceText(r.why))}</p>`).join('')||'<p class="muted">暂无建议。</p>'}` : ''}</div><div class="reading-evidence"><h4 tabindex="-1">结论与原文依据</h4>${a.claims.length ? '<button class="reading-jump" data-reading-jump="back">返回阅读概览</button>' : ''}${a.claims.length?a.claims.map((c,i)=>`<section data-claim-id="${escape(c.claim_id)}"><h4>结论${i+1}</h4><p>${annotatedClaim(c)}</p><details><summary>实验条件</summary><p>${escape(Object.entries(c.conditions||{}).map(([k,v])=>readingConditionLabels[k]+'：'+(v??'尚未核实')).join('；'))}</p></details>${(c.supports||[]).map(ref=>{const e=evidence.get(ref.evidence_id),pages=(e?.provenance||[]).map(p=>p.page_no??p.page);return `<blockquote data-evidence-id="${escape(ref.evidence_id)}">${evidenceQuoteHTML(ref.quote)}<footer>${escape(e?.label==='ocr_text'?'OCR 转写 · 请核对原图':e?.section||'章节未知')} · 论文 ${escape(paperVersionLabel(e?.paper_version))}${evidencePages(paper,e,pages)}<details><summary>查看原文定位</summary><p>文档：${escape(e?.document_id)}<br>段落：${escape(e?.block_id||'定位缺失')}<br>证据：${escape(ref.evidence_id)}</p></details></footer></blockquote>`}).join('')}</section>`).join(''):'<p class="muted">尚无通过引文校验的结论。</p>'}</div></div>`;}
 function journalBlocksHTML(blocks) {
     return blocks.map(block => `<blockquote>${evidenceQuoteHTML(block.text)}
         <footer>${escape(block.section || '章节未知')} · ${escape(block.block_id)}</footer></blockquote>`).join('');
@@ -2350,6 +2362,7 @@ function projectJobNextAction(job, project, ready) {
         return '<p class="flow-next-action">检查模型连接或额度后重试。<a href="/desktop/settings">打开模型设置</a></p>';
     }
     if (project.feishu && feishuFoldersEnabled && ['source_failed','feishu_documents_unavailable','access_denied'].includes(reason)) {
+        if (job.snapshot?.auto_dispatch && project.desktop_daily?.wait) return '';
         const hint = job.snapshot?.feishu_folder_error ? '' : '检查文件夹权限，必要时重新授权。';
         return '<p class="flow-next-action">'+hint+'<button type="button" data-research-action="feishu">检查飞书来源</button></p>';
     }
@@ -2491,6 +2504,9 @@ function renderToday(out) {
                     `<button class="delete-action" data-delete-kind="legacy_project" data-delete-id="${escape(chosen)}">从我的工作台移除</button>` : ''}` :
                 (worker.desktop && !researchProjects.length ? desktopSetupHTML(null) :
                     `<p>${researchProjects.length ? (chosen ? '选择具体项目后，可以连接飞书日报和查看分析进度。' : '选择一个项目查看背景与日报进度；下方汇总所有项目的今日运行。') : '新建研究项目后，就可以连接飞书日报。'}</p>`)}</section>`;
+        if (!chosen && worker.desktop) {
+            $('project-work').insertAdjacentHTML('beforeend', researchProjects.map(p=>dailyAlertHTML(p, true)).join(''));
+        }
         $('research-summary').innerHTML = project ? projectBackgroundHTML(project) : '';
         const review = deliveryHTML(chosen);
         $('todayDeliveries').innerHTML = review;
@@ -2762,6 +2778,25 @@ function projectWorkHTML(project, today, todayEvents, previous, reviewMarkup="",
         </section>
         </section>`;
 }
+function dailyAlertHTML(project, overview=false) {
+    const {wait, failed_days:days} = project.desktop_daily || {};
+    if (!project.automation?.daily_enabled || (!wait && !(days > 1))) return '';
+    const lines = [];
+    if (days > 1) lines.push(`自动检查连续 ${days} 天失败`);
+    if (wait) {
+        const reason = ({network:'等待网络或代理就绪', rate_limited:'飞书限制了请求频率',
+            service:'飞书服务暂不可用', authorization:'需要重新授权飞书',
+            permission:'请确认飞书账号有文件夹读取权限', refresh_uncertain:'飞书授权刷新结果未知，请检查连接'
+        })[wait.reason] || '飞书目录暂不可用，请检查来源';
+        lines.push((wait.day === beijingDate() ? '今日检查' : wait.day + ' 补检') + ' · ' + reason);
+        if (wait.attempts > 1) lines.push(`已尝试 ${wait.attempts} 次`);
+        lines.push(!wait.retry_at ? '暂停重试' : Date.parse(wait.retry_at) <= Date.now() ? '等待后台重试' :
+            `${beijingDate(wait.retry_at) === beijingDate() ? '' : beijingDate(wait.retry_at)+' '}${beijingTime(wait.retry_at)} 自动重试`);
+    }
+    const action = !overview && feishuFoldersEnabled && wait && !wait.retry_at;
+    return `<div class="daily-alert" role="status">${overview ? `<strong>${escape(project.title)}</strong><br>` : ''}
+        ${escape(lines.join(' · '))}${action ? `<button type="button" data-research-action="feishu">${wait.reason === 'authorization' ? '重新授权飞书' : '检查飞书来源'}</button>` : ''}</div>`;
+}
 function desktopDailyHTML(project) {
     const daily = project.desktop_daily;
     if (!worker.desktop || !daily) return '';
@@ -2776,12 +2811,15 @@ function desktopDailyHTML(project) {
     const checkLabel = check?.reason === 'awaiting_review' ? '已分析日报' :
         check?.reason === 'no_update' ? '无可分析的日报更新' : jobStatus(check);
     const delayed = check?.started_at && Date.parse(check.started_at) - Date.parse(check.at) >= 60000;
-    const checkTime = check ? (delayed ? `补检于 ${dateTime(check.started_at)} · 原计划 ${dateTime(check.at)}` : dateTime(check.at)) : '';
-    const previous = check ? `上次自动检查 ${checkTime} · ${checkLabel}` :
-        project.automation.daily_enabled ? '尚无自动检查记录' : '';
+    const today = check && beijingDate(check.at) === beijingDate();
+    const when = today ? beijingTime : dateTime;
+    const checkTime = check ? (delayed ? `补检于 ${when(check.started_at)} · 原计划 ${when(check.at)}` : when(check.at)) : '';
+    const previous = check ? `${today ? '今日自动检查' : '上次自动检查'} ${checkTime} · ${checkLabel}` :
+        project.automation.daily_enabled && !daily.wait ? '尚无自动检查记录' : '';
     const recommendation = daily.recommendation ? `推荐与深读 · ${jobStatus(daily.recommendation)}` : '';
     const mail = daily.email;
-    const older = check && mail && mail.at !== check.at;
+    const older = mail && (!today || mail.at !== check.at);
+    const lateMail = mail?.sent_at && beijingDate(mail.at) !== beijingDate(mail.sent_at);
     const noReport = project.automation.email_enabled && check && !daily.recommendation &&
         (['no_update','no_new_or_updated_journals_in_window','updated_without_actionable_need'].includes(check.reason)
             || check.status === 'failed');
@@ -2792,10 +2830,12 @@ function desktopDailyHTML(project) {
     const mailStatus = ({pending:'尚未提交', sending:'正在发送', sent:'已提交至邮件服务', failed:'投递失败',
         unknown:'投递结果未知，请先检查收件箱', skipped:'本次未发送'})[mail?.status];
     return `<div class="field-note" aria-label="本机自动检测状态">
+        ${dailyAlertHTML(project)}
         <p>${escape([task,next].filter(Boolean).join(' · '))}</p>
         ${previous ? `<p>${escape([previous,recommendation,noReport ? '本次未生成邮件' : ''].filter(Boolean).join(' · '))}</p>` : ''}
-        ${mail ? `<p>${older ? '上次邮件记录' : '日报邮件'} ${escape(dateTime(mail.sent_at || mail.at))} · ${escape([mailStatus,deliveryReason].filter(Boolean).join(' · '))}
+        ${mail ? `<p>${older ? '上次邮件记录' : '日报邮件'} ${escape(dateTime(mail.sent_at || mail.at))}${lateMail ? `（${escape(beijingDate(mail.at))} 计划）` : ''} · ${escape([mailStatus,deliveryReason].filter(Boolean).join(' · '))}
             ${mail.can_retry ? `<button type="button" data-retry-daily-mail="${escape(mail.job_id)}">补发这份报告</button>` : ''}</p>` : ''}
+        ${daily.last_sent_at && daily.last_sent_at !== mail?.sent_at ? `<p>上次成功提交邮件 ${escape(dateTime(daily.last_sent_at))}</p>` : ''}
         ${report}
     </div>`;
 }
@@ -3770,6 +3810,8 @@ async function load({poll=false, checkWorker=false} = {}) {
                 pollTimer = setTimeout(() => load({poll:true}), 3000);
             } else if (worker.desktop && worker.model_configured && worker.status !== 'ready') {
                 pollTimer = setTimeout(() => load({poll:true, checkWorker:true}), 3000);
+            } else if (worker.desktop && researchProjects.some(p => p.desktop_daily?.wait?.retry_at)) {
+                pollTimer = setTimeout(() => load({poll:true}), 30000);
             }
         }
     }

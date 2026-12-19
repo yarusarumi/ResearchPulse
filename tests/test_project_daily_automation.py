@@ -31,7 +31,7 @@ STAMP = '2026-11-19T05:00:00+08:00'
 @pytest.fixture
 def workspace(tmp_path, monkeypatch):
     monkeypatch.setattr('neuroei.feishu_user_auth.current_grant_id', lambda *args: 'test-grant')
-    monkeypatch.setattr('neuroei.feishu_folders.freeze_folder', lambda *args: [{'token': 'journal'}])
+    monkeypatch.setattr('neuroei.feishu_folders.freeze_folder', lambda *args, **kwargs: [{'token': 'journal'}])
     with closing(Store(tmp_path)) as store:
         account = accounts.create(store, 'researcher', 'Researcher', 'test-password-123', email='qa@example.invalid')
         project = create_project(store, account, {'title': 'QA project', 'background': 'Example context'})
@@ -182,7 +182,8 @@ def test_scheduled_catchup_after_newer_background_keeps_original_date(workspace,
             'blocks': [{'document_id': 'journal', 'block_id': 'block', 'text': 'Synthetic journal', 'revision': '1'}]}],
             'source_runs': [{'source_id': 'feishu-folder:journal', 'status': 'read'}], 'warnings': []}
 
-    def select_day(records, previous, day, manifest, *, review):
+    def select_day(records, previous, day, manifest, *, review, catch_up):
+        assert not catch_up
         assert records
         days.append(day)
         return [], [], {}, []
@@ -771,3 +772,208 @@ def test_failed_listing_hint_and_last_delivery_are_separate(workspace, tmp_path,
     assert daily['recommendation'] is None
     assert 'records' not in jobs.member_job(row)['snapshot']['batch']
     assert 'records' in row['snapshot']['batch']
+
+
+
+def test_local_proxy_wait_survives_restart_and_delivers_one_check(workspace, monkeypatch):
+    from datetime import datetime, timedelta
+
+    store, _account, pid = workspace
+    current = datetime.fromisoformat(STAMP) + timedelta(hours=7)
+    online = False
+    monkeypatch.setattr(project_daily_schedule, '_proxy_ready', lambda: online)
+    assert schedule(store, desktop_now=current)['reason'] == 'pending'
+    assert not store.list('recommendation_job')
+    marker = store.get('project_daily_wait', pid)
+    assert marker['reason'] == 'network' and marker['attempts'] == 1
+    online = True
+    assert schedule(store, desktop_now=current + timedelta(seconds=30))['reason'] == 'pending'
+    with closing(Store(store.root)) as reopened:
+        queued = schedule(reopened, desktop_now=current + timedelta(minutes=1))
+        assert queued['status'] == 'queued'
+        assert schedule(reopened, desktop_now=current + timedelta(minutes=2))['reason'] == 'pending'
+        record = reopened.get('recommendation_job', queued['job_id'])
+        reopened.put('recommendation_job', queued['job_id'], dict(record, status='skipped'))
+        assert schedule(reopened, desktop_now=current + timedelta(minutes=3))['reason'] == 'already_recorded'
+    assert not store.list('project_daily_wait') and len(store.list('recommendation_job')) == 1
+
+
+@pytest.mark.parametrize('reason,automatic', [
+    ('network', True), ('service', True), ('rate_limited', True),
+    ('refresh_uncertain', False), ('permission', False), ('authorization', False)])
+def test_failed_daily_is_not_a_success_and_retries_only_transient_errors(workspace, monkeypatch, reason, automatic):
+    from datetime import datetime, timedelta
+
+    store, _account, pid = workspace
+    current = datetime.fromisoformat(STAMP) + timedelta(hours=4)
+    monkeypatch.setattr(project_daily_schedule, '_proxy_ready', lambda: True)
+    monkeypatch.setattr('neuroei.feishu_folders.freeze_folder', lambda *args, **kwargs: [])
+    key = schedule(store, desktop_now=current)['job_id']
+    job = store.get('recommendation_job', key)
+    job['snapshot']['feishu_folder_error_code'] = reason
+    store.put('recommendation_job', key, dict(job, status='failed', reason='source_failed'))
+    assert schedule(store, desktop_now=current)['reason'] == ('pending' if automatic else 'blocked')
+    wait = store.get('project_daily_wait', pid)
+    assert wait['reason'] == reason and bool(wait['retry_at']) == automatic
+    result = schedule(store, desktop_now=current + timedelta(minutes=2))
+    if automatic:
+        assert result['status'] == 'queued' and result['job_id'] != key
+    else:
+        assert result['reason'] == 'blocked' and len(store.list('recommendation_job')) == 1
+
+
+def test_backfill_uses_date_even_after_newer_state_and_never_duplicates_success(workspace, monkeypatch):
+    from datetime import datetime, timedelta
+
+    store, _account, _pid = workspace
+    current = datetime.fromisoformat('2026-11-23T12:53:00+08:00')
+    stamp = current.replace(hour=5, minute=0).isoformat()
+    monkeypatch.setattr(project_daily_schedule, '_proxy_ready', lambda: True)
+    monkeypatch.setattr('neuroei.feishu_folders.freeze_folder', lambda *args, **kwargs: [
+        {'token': 'journal', 'path': ['2026年'], 'modified_at': '2026-11-22T23:40:00+08:00'}])
+    monkeypatch.setattr(jobs, 'now', lambda: current.isoformat())
+    store.put('understanding_state', 'initialized', {
+        'version': 'initialized', 'as_of': '2026-11-22T08:26:23+08:00', 'items': [], 'sources': {}, 'superseded_ids': [],
+    })
+    for day in [19, 20, 21, 22, 23]:
+        key = schedule(store, STAMP.replace('-19T', f'-{day}T'))['job_id']
+        job = store.get('recommendation_job', key)
+        if day == 22:
+            job.update(status='completed', reason='awaiting_review')
+        else:
+            job.update(status='failed', reason='source_failed')
+            job['snapshot']['feishu_folder_error'] = '飞书文件夹读取失败，请检查你的授权或稍后重试。'
+        store.put('recommendation_job', key, job)
+    seen = []
+
+    def read_folder(store, account, project, binding, manifest, as_of, **kw):
+        seen.append(kw['image_day'].day)
+        assert as_of == current.isoformat()
+        return {'records': [], 'source_runs': [{'source_id': 'feishu-folder:journal', 'status': 'read'}],
+                'warnings': []}
+
+    monkeypatch.delenv('NEUROEI_FEISHU_IMAGE_OCR', raising=False)
+    monkeypatch.setattr('neuroei.feishu_folders.folder_batch', read_folder)
+    for index, day in enumerate([19, 20, 21, 23]):
+        clock = current + timedelta(minutes=2 * index)
+        result = schedule(store, stamp, desktop_now=clock, email=None)
+        if day == 23:
+            assert result['reason'] == 'pending'
+            result = schedule(store, stamp, desktop_now=clock + timedelta(minutes=1), email=None)
+        job = jobs.process_one(store, execute=lambda job, owner: execute_understanding(store, job, owner, max_calls=0))
+        assert job['job_id'] == result['job_id'] and job['status'] == 'skipped'
+        assert job['snapshot']['daily_catch_up']
+        assert store.get('recommendation_event', job['event_id'])['date'] == f'2026-11-{day}'
+    assert seen == [18, 19, 20, 22]
+    assert schedule(store, stamp, desktop_now=current + timedelta(minutes=10))['reason'] == 'already_recorded'
+    assert not store.list('auto_email_delivery')
+
+
+
+def test_proxy_check_only_connects_to_configured_local_endpoint(monkeypatch):
+    import socket
+    import urllib.request
+    from contextlib import nullcontext
+
+    connections = []
+    proxy = {'https': 'http://127.0.0.1:23456'}
+    monkeypatch.setattr(urllib.request, 'getproxies', lambda: proxy)
+    monkeypatch.setattr(urllib.request, 'proxy_bypass', lambda _: False)
+
+    def connect(address, timeout):
+        connections.append((address, timeout))
+        if len(connections) == 1:
+            raise ConnectionRefusedError
+        return nullcontext()
+
+    monkeypatch.setattr(socket, 'create_connection', connect)
+    assert not project_daily_schedule._proxy_ready()
+    assert project_daily_schedule._proxy_ready()
+    proxy['https'] = 'http://remote.invalid:1234'
+    assert project_daily_schedule._proxy_ready()
+    monkeypatch.setattr(urllib.request, 'proxy_bypass', lambda _: True)
+    proxy['https'] = 'http://127.0.0.1:23456'
+    assert project_daily_schedule._proxy_ready()
+    assert connections == [(('127.0.0.1', 23456), 1)] * 2
+
+
+def test_morning_observation_includes_edits_after_five_without_shifting_the_slot(workspace, monkeypatch):
+    from datetime import datetime
+
+    store, _, _ = workspace
+    actual = '2026-11-19T11:30:00+08:00'
+    seen = []
+    monkeypatch.setattr(project_daily_schedule, '_proxy_ready', lambda: True)
+    monkeypatch.setattr(jobs, 'now', lambda: actual)
+    monkeypatch.setattr('neuroei.feishu_folders.freeze_folder',
+                        lambda _s, _a, _f, as_of, mode: seen.append(as_of) or [])
+    result = schedule(store, desktop_now=datetime.fromisoformat(actual))
+    assert seen == [actual] and store.get('recommendation_job', result['job_id'])['created_at'] == STAMP
+
+
+@pytest.mark.parametrize('reason,code,expected', [
+    ('source_failed', 'feishu_folder_service', 'pending'),
+    ('source_failed', 'feishu_folder_network', 'pending'),
+    ('source_failed', 'feishu_authorization_required', 'blocked'),
+    ('extraction_partial', 'feishu_folder_network', 'already_recorded'),
+])
+def test_partial_directory_failure_without_extraction_remains_recoverable(workspace, monkeypatch, reason, code, expected):
+    from datetime import datetime
+
+    store, _, _ = workspace
+    monkeypatch.setattr(project_daily_schedule, '_proxy_ready', lambda: True)
+    key = schedule(store)['job_id']
+    job = store.get('recommendation_job', key)
+    job['snapshot']['batch']['source_runs'].append({'status': 'partial', 'error': code})
+    store.put('recommendation_job', key, dict(job, status='partial', reason=reason))
+    assert schedule(store, desktop_now=datetime.fromisoformat(STAMP))['reason'] == expected
+
+
+def test_denied_folder_does_not_block_subsequent_dates(workspace, monkeypatch):
+    from datetime import datetime
+
+    store, _, _ = workspace
+    monkeypatch.setattr(project_daily_schedule, '_proxy_ready', lambda: True)
+    key = schedule(store)['job_id']
+    job = store.get('recommendation_job', key)
+    job['snapshot']['feishu_folder_error_code'] = 'permission'
+    store.put('recommendation_job', key, dict(job, status='failed', reason='source_failed'))
+    assert schedule(store, desktop_now=datetime.fromisoformat(STAMP))['reason'] == 'blocked'
+    tomorrow = STAMP.replace('-19T', '-20T')
+    result = schedule(store, tomorrow, desktop_now=datetime.fromisoformat(tomorrow))
+    assert store.get('recommendation_job', result['job_id'])['created_at'] == tomorrow
+
+
+
+def test_replayed_daily_keeps_original_journal_date_and_sends_once(workspace, mailbox, monkeypatch):
+    from datetime import datetime
+
+    store, account, pid = workspace
+    observed = '2026-11-20T02:15:00+08:00'
+    monkeypatch.setattr(project_daily_schedule, '_proxy_ready', lambda: True)
+    clock = datetime.fromisoformat(observed)
+    queued = schedule(store, desktop_now=clock)
+    assert store.get('recommendation_job', queued['job_id'])['snapshot']['daily_catch_up']
+    payload = delivery(store, account, pid)
+    key = payload['request_id']
+    item = store.get('recommendation_delivery', key)
+    item['request']['as_of'] = observed
+    item['trigger_details'] = {'selection': 'dated_catch_up', 'window': {
+        'since': '2026-11-18T00:00:00+08:00', 'until': '2026-11-19T00:00:00+08:00'}}
+    store.put('recommendation_delivery', key, item)
+    jobs.process_one(store, execute=lambda job, owner: {
+        'event_id': None, 'user_id': owner['user_id'], 'status': 'completed', 'reason': 'awaiting_review',
+        '_auto_review_requests': [key]})
+
+    def run_report(job, owner):
+        return dispatch_reviewed(store, key, user_id=owner['user_id'], projects=[pid], discover=empty)
+
+    done = jobs.process_one(store, execute=run_report)
+    assert done['created_at'] == STAMP
+    event = store.get('recommendation_event', done['event_id'])
+    assert event['date'] == '2026-11-19' and event['created_at'] == observed
+    assert len(mailbox) == 1 and '补发日报' in mailbox[0][1] and '2026-11-19' in mailbox[0][1]
+    assert '日报日期 2026-11-18' in mailbox[0][2]
+    assert schedule(store, desktop_now=clock)['reason'] == 'already_recorded'
+    assert project_daily_email.send_daily_report(store, account, done)['status'] == 'sent'
+    assert len(mailbox) == 1

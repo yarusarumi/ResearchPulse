@@ -643,6 +643,10 @@ async def read(retrieval, questions, client, trace, checkpoint=None, *, followup
         '"supports":[{"evidence_id":"COPY_REAL_SOURCE_ID"}]},'
         '"evaluation":null,"comparator":null,"metric":null,"statistical_unit":null}}. '
         "Use numeric_literals=[] and comparator_literals=[]; numbers in prose/conditions are still checked independently. "
+        + ("These SOURCE blocks are unverified OCR transcripts of scanned pages. Only extract clearly legible "
+           "qualitative problems, methods and limitations. Leave findings empty. Do not assert experimental "
+           "results, numeric values, comparisons or formulas. Put items requiring inspection of the original "
+           "image in unanswered. " if any(r.get("label") == "ocr_text" for r in retrieval["records"]) else "")
         + (FOLLOWUP_PROMPT if followup_mode != "baseline" else "")
         + (JOURNAL_ADVICE_PROMPT + "Diary excerpts by question ID (project context only):\n"
            + json.dumps(journal_excerpts, ensure_ascii=False) + "\n" if journal_excerpts else "")

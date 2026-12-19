@@ -57,11 +57,11 @@ class _Digest:
     """Keep both MIME alternatives in the same reading order."""
     def __init__(self):
         self.text = []
-        self.html = ['<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
+        self.html = [('<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">'
                      '<meta name="viewport" content="width=device-width, initial-scale=1"></head>'
                      '<body style="margin:0;background:#f2f5f6">'
                      '<div style="max-width:640px;margin:auto;padding:22px 18px;background:white;'
-                     'font:16px/1.7 Arial,Microsoft YaHei,sans-serif;color:#203340;overflow-wrap:anywhere">']
+                     'font:16px/1.7 Arial,Microsoft YaHei,sans-serif;color:#203340;overflow-wrap:anywhere">')]
 
     def heading(self, text, *, main=False):
         self.text.extend(["", text])
@@ -167,7 +167,8 @@ def _body(project, event, job, origin):
                 if analysis.get("paper_version") == papers.get(analysis["paper_id"], {}).get("paper_version")}
     errors = {error["paper_id"]: error.get("reason") for error in event.get("errors", [])}
     report = _Digest()
-    report.line(f"ResearchPulse　·　{date} 运行（北京时间）", small=True)
+    label = "补跑" if trigger.get("selection") == "dated_catch_up" else "运行"
+    report.line(f"ResearchPulse　·　{date} {label}（北京时间）", small=True)
     report.heading(project.get("title") or "自动日报", main=True)
     if journal_day:
         report.line(f"日报日期 {datetime.fromisoformat(journal_day).astimezone(TZ).date().isoformat()}", small=True)
@@ -341,7 +342,9 @@ def _deliver(store, account, job, profile):
         recipient = mailer.sender if profile is not None else current["verified_email"]
         date = datetime.fromisoformat(job.get("created_at", now())).astimezone(TZ).date().isoformat()
         title = " ".join(project["title"].split())
-        subject = f"ResearchPulse 自动日报 · {title} · {date}"
+        replay = (job["snapshot"].get("trigger_details") or {}).get("selection") == "dated_catch_up"
+        label = "补发日报" if replay else "自动日报"
+        subject = f"ResearchPulse {label} · {title} · {date}"
         body, html = _body(project, event, job, mailer.origin)
         store.put("auto_email_delivery", key, {"job_id": key, "status": "sending", "updated_at": now()})
         mailer.send_daily_report(recipient, subject, body, html)
@@ -350,7 +353,7 @@ def _deliver(store, account, job, profile):
     except account_email.DeliveryUnconfirmed:
         result = {"job_id": key, "status": "unknown", "reason": "interrupted_delivery", "updated_at": now(),
                   "event_id": job.get("event_id")}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - record only the exception type at the mail transport boundary
         result = {"job_id": key, "status": "failed", "reason": type(exc).__name__, "updated_at": now(),
                   "event_id": job.get("event_id")}
     store.put("auto_email_delivery", key, result)
@@ -367,7 +370,7 @@ def retry_pending(store):
             account = accounts.find(store, job["user_id"])
             if account and job.get("event_id"):
                 results.append(send_daily_report(store, account, job))
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 - one broken delivery must not stop unrelated projects
             results.append({"job_id": row.get("job_id"), "status": "failed", "reason": type(exc).__name__})
     return results
 

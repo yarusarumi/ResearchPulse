@@ -5,6 +5,7 @@ import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
 from datetime import datetime, timedelta
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote
 
 import httpx
@@ -21,6 +22,32 @@ from .sources import (
 
 PROVIDER_ERRORS = (httpx.HTTPError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, ET.ParseError)
 INDEX_HOSTS = {'api.crossref.org', 'api.openalex.org', 'www.ebi.ac.uk'}
+
+
+class IndexCooldown(RuntimeError):
+    """No HTTP request was made because this index is cooling down."""
+
+
+def _index_error(exc):
+    return f'HTTP {exc.status_code}' if isinstance(exc, PublicSourceUnavailable) else type(exc).__name__
+
+
+def _index_delay(exc):
+    """Honor seconds or HTTP-date without blocking other metadata providers."""
+    if isinstance(exc, PublicSourceUnavailable):
+        value = (exc.retry_after or '').strip()
+        if re.fullmatch(r'[0-9]{1,10}', value):
+            return max(1, int(value))
+        if value:
+            try:
+                deadline = parsedate_to_datetime(value)
+                if deadline.tzinfo is not None:
+                    return max(1, deadline.timestamp() - time.time())
+            except (ValueError, OverflowError, OSError):
+                pass
+        if exc.status_code == 429:
+            return 300
+    return 30
 
 
 class DiscoverySources(Sources):
@@ -185,8 +212,7 @@ class DiscoverySources(Sources):
                 if venue or provider != 'Crossref':
                     result.status = 'partial' if result.truncated else 'ok' if result.papers else 'empty'
             except PROVIDER_ERRORS as exc:
-                self.source_errors.append(f'HTTP {exc.status_code}' if isinstance(exc, PublicSourceUnavailable)
-                                          else type(exc).__name__)
+                self.source_errors.append(_index_error(exc))
             if self.source_errors:
                 result.error = ';'.join(self.source_errors)
                 result.status = 'partial' if result.papers else 'failed'
@@ -293,6 +319,8 @@ class DiscoverySources(Sources):
         from urllib.parse import urlsplit
         host = urlsplit(url).hostname
         if time.monotonic() < self.rate_limited_until.get(host, 0):
+            if host in INDEX_HOSTS:
+                raise IndexCooldown
             raise RuntimeError('SourceRateLimitedCooldown')
         if hasattr(self, 'request_log'):
             self.request_log.append({'endpoint': url, 'params': kwargs.get('params', {})})
@@ -303,10 +331,10 @@ class DiscoverySources(Sources):
                 kwargs.setdefault('timeout', min(self.http.timeout.read or 10, 10))
             return super().get(url, **kwargs)
         except (PublicSourceUnavailable, httpx.TransportError) as exc:
-            if isinstance(exc, PublicSourceUnavailable) and exc.status_code == 429:
+            if host in INDEX_HOSTS:
+                self.rate_limited_until[host] = time.monotonic() + _index_delay(exc)
+            elif isinstance(exc, PublicSourceUnavailable) and exc.status_code == 429:
                 self.rate_limited_until[host] = time.monotonic()+300
-            elif host in INDEX_HOSTS:
-                self.rate_limited_until[host] = time.monotonic()+30
             raise
 
     def _arxiv_papers(self, expression, since, until, *, start_offset=0, sort_by=None, sort_order='descending'):
@@ -426,7 +454,7 @@ class DiscoverySources(Sources):
                         # A malformed deposited record must not discard its valid neighbours.
                         self.source_errors.append(f'{kind}:record:{index}:{type(exc).__name__}')
             except (httpx.HTTPError, ValueError, KeyError, RuntimeError) as exc:
-                self.source_errors.append(kind+':'+type(exc).__name__)
+                self.source_errors.append(kind+':'+_index_error(exc))
         return papers, truncated
 
 

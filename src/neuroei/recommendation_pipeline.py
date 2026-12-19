@@ -118,7 +118,7 @@ def saved_direction_configuration(store, account, direction_id):
 def progress(store, batch, *, extractor, sources, user_id, project_id, projects,
              as_of, ranker=None, analyze=None, source_names=('arxiv',), max_calls=12, require_review=True, bootstrap=False,
              imported_at=None, retry_of=None, on_progress=None, model_selection=None, manual_selection=None,
-             project_context=None, should_stop=None, delivery_window_end=None):
+             project_context=None, should_stop=None, delivery_window_end=None, catch_up=False):
     from .recommendation_handoff import receive_pending
 
     authorize({'user_id': user_id, 'project_id': project_id, 'direction_id': None}, user_id, projects, ())
@@ -129,7 +129,7 @@ def progress(store, batch, *, extractor, sources, user_id, project_id, projects,
                         as_of=as_of, max_calls=max_calls, bootstrap=bootstrap, imported_at=imported_at,
                         retry_of=retry_of, on_progress=on_progress, model_selection=model_selection,
                         manual_selection=manual_selection, project_context=project_context,
-                        should_stop=should_stop)
+                        should_stop=should_stop, journal_day=delivery_window_end - timedelta(days=1) if catch_up else None)
     if result['reason'] == 'background_context_saved':
         return {'understanding': result, 'event': None}
     deliveries = recovered + receive_pending(store, user_id=user_id, project_id=project_id, projects=projects)
@@ -173,7 +173,7 @@ def progress(store, batch, *, extractor, sources, user_id, project_id, projects,
             'allowed_calls': result.get('allowed_calls')}, sort_keys=True).encode()).hexdigest()
         snapshot = {**result, 'journal_input': batch.model_dump(mode='json'), 'journal_versions': versions}
         event = record_gate(store, user_id=user_id, projects=projects, project_id=project_id,
-                            date=datetime.fromisoformat(as_of).astimezone(TZ).date().isoformat(),
+                            date=(delivery_window_end or datetime.fromisoformat(as_of).astimezone(TZ).date()).isoformat(),
                             source_version=gate_version, status=status,
                             input_snapshot=snapshot, reason=reason, upstream_reason=result['reason'])
         return {'understanding': result, 'event': event}

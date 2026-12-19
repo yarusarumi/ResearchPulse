@@ -82,6 +82,39 @@ def test_failed_sources_do_not_poison_a_retry(tmp_path):
         assert search() == recovered
 
 
+def test_index_outage_and_web_timeout_keep_successful_source(tmp_path, monkeypatch):
+    from neuroei.discovery_codex import CodexSourceRecovery
+    from neuroei.llm import ModelFailure
+
+    attempts, searches, arxiv = [], [], []
+
+    def reply(req):
+        if req.url.host == 'export.arxiv.org':
+            arxiv.append(req.url.params['search_query'])
+            return feed(atom())
+        attempts.append(req.url.host)
+        return httpx.Response(503 if req.url.host == 'api.crossref.org' else 429)
+
+    def timeout(payload, *_):
+        searches.append(json.loads(payload))
+        raise ModelFailure('not for logs', reason='model_timeout')
+
+    with source(reply) as src, closing(Store(tmp_path)) as store, closing(
+        CodexSourceRecovery(store, 'offline', backend='sol-high', runner=None)
+    ) as recovery:
+        monkeypatch.setattr(recovery.client, 'structured', timeout)
+        result = discover(wire(queries=[QUERY, QUERY, 'ti:robot'], max_recommendations=0), src,
+                          source_names=('arxiv', 'crossref'), source_recovery=recovery)
+    assert result.status == 'partial' and [p.paper_id for p in result.candidates] == ['arxiv:2610.90001']
+    assert attempts == ['api.crossref.org', 'api.openalex.org']
+    assert arxiv == [QUERY, 'ti:robot']
+    first, second, web = result.source_runs[-3:]
+    assert 'journal-article:HTTP 503' in first['error'] and 'OpenAlex:HTTP 429' in first['error']
+    assert 'RuntimeError' not in second['error'] and not second['effective_requests']
+    assert len(searches) == len(searches[0]) == 1 and searches[0][0]['source'] == 'crossref'
+    assert web['status'] == 'failed' and web['error'] == 'model_timeout'
+
+
 @pytest.fixture
 def upstream(tmp_path, monkeypatch):
     # The real adapter builds the profile, calls the pinned package API and gates its output.

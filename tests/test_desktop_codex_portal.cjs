@@ -203,7 +203,8 @@ async function checkQuestionOverview(page) {
         {id:'unmatched', description:'多长的等待时间最合适？'}
     ]};
     const analysis = {paper_id:paper.paper_id, status:'partial', methods:['c1'], findings:['c3'], limitations:['c2'],
-        relevance_to_questions:{state:['c1','c2'],camera:['c3']}, reading_scope:{fulltext_acquisition:'available'},
+        relevance_to_questions:{state:['c1','c2'],camera:['c3']}, reading_scope:{fulltext_acquisition:'available',
+            scan_ocr_coverage:{pages:19,transcribed:19},scan_visual_coverage:{pages:19,reviewed:3},parser:{scan_fallback:true}},
         warnings:['semantic_review_unavailable'],
         rejected_claims:[{claim_id:'excluded'}],
         claims:[
@@ -229,7 +230,8 @@ async function checkQuestionOverview(page) {
                 evidence:[{quote:'We match the pre-action observation.',pages:[3]}]}]}]},
         analyses:[analysis,{...analysis,paper_id:abstractOnly.paper_id,status:'unavailable',claims:[],evidence:[],
             methods:[],findings:[],limitations:[],warnings:[],research_suggestions:[],rejected_claims:[],reading_scope:{fulltext_acquisition:'unsupported'}}]};
-    await page.route(workspacePath, route => route.fulfill({json:{projects:[project], feishu_folders_enabled:true}}));
+    await page.route(workspacePath, route => route.fulfill({json:{projects:[project], feishu_folders_enabled:true,
+        feishu_connection:{connected:project.desktop_daily?.wait?.reason !== 'authorization'}}}));
     const saved = [event];
     await page.route(eventsPath, route => route.fulfill({json:{events:saved}}));
     await page.route(readingPath, route => route.fulfill({json:{paper, recommendation, analysis, input, feedback:[],
@@ -336,6 +338,10 @@ async function checkQuestionOverview(page) {
         await reading.getByText('查看核对记录',{exact:true}).click();
         await excluded.waitFor();
         await captureLayouts(page, 'deep-reading', page.locator('.reading-identity .paper-recommendation'));
+        const coverage = reading.locator('.scan-coverage');
+        await coverage.waitFor();
+        assert.equal(await coverage.innerText(),'扫描件共 19 页，OCR 提取了 19 页文字，模型查看了 3 页原图。实验结果须核对原图。');
+        await captureLayouts(page, 'scan-coverage', coverage);
         await page.getByRole('button',{name:'← 返回来源页面'}).click();
         await overview.getByRole('heading',{name:'按研究问题看推荐'}).waitFor();
         await original.waitFor();
@@ -366,6 +372,29 @@ async function checkQuestionOverview(page) {
         const daily = page.locator('[aria-label="本机自动检测状态"]');
         await daily.getByText(/本次未生成邮件/).waitFor();
         await daily.getByText(/上次邮件记录.*09:15/).waitFor();
+        const dailyStatus = project.desktop_daily;
+        dailyStatus.wait = {day:today,reason:'network',attempts:2,retry_at:new Date(stamp.getTime()+300000).toISOString()};
+        dailyStatus.failed_days = 3;
+        dailyStatus.last_check = {at:today+'T05:00:00+08:00',started_at:today+'T10:14:00+08:00',
+            status:'failed',reason:'source_failed',folder_error:'无法连接飞书。'};
+        await page.reload();
+        const alert = daily.getByRole('status');
+        await alert.filter({hasText:/连续 3 天失败.*等待网络或代理就绪.*已尝试 2 次.*自动重试/}).waitFor();
+        await daily.getByText(/今日自动检查.*10:14.*原计划.*05:00/).waitFor();
+        assert.equal(await daily.getByText(/重新授权/).count(),0);
+        await captureLayouts(page, 'daily-network-retry', daily);
+        await page.locator('#project').selectOption('');
+        await page.locator('#project-work').getByText(/连续 3 天失败.*等待网络或代理就绪/).waitFor();
+        dailyStatus.wait = {day:today,reason:'authorization',attempts:1,retry_at:null};
+        dailyStatus.last_check = null;
+        dailyStatus.failed_days = 0;
+        dailyStatus.email.sent_at = '2026-11-01T01:15:00Z';
+        await page.reload();
+        await page.locator('#project').selectOption(project.project_id);
+        await daily.getByRole('button',{name:'重新授权飞书'}).waitFor();
+        await daily.getByText(/暂停重试/).waitFor();
+        await daily.getByText(/上次邮件记录.*11-01 09:15.*10-30 计划/).waitFor();
+        await captureLayouts(page, 'daily-authorization', daily);
         await daily.getByRole('link',{name:'查看上次报告'}).click();
         await page.locator('[data-event-key^="overview-event:"] h2:focus').waitFor();
         const archive = page.locator('[data-event-key^="recent-6:"]');

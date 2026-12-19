@@ -194,7 +194,9 @@ def test_scheduler_recovers_after_busy_store_and_observes_beijing_cutoff(tmp_pat
     monkeypatch.setattr(project_daily_schedule, 'run', schedule)
     app.scheduler(SimpleNamespace(is_set=Mock(side_effect=[False] * 5 + [True]), wait=lambda _: None))
     assert [call.kwargs for call in schedule.call_args_list] == [
-        {'as_of': '2026-12-' + day + 'T05:00:00+08:00', 'email': None} for day in ('09', '09', '10')]
+        {'as_of': '2026-12-' + day + 'T05:00:00+08:00', 'email': None, 'retry_mail': True,
+         'desktop_now': datetime.fromisoformat('2026-12-10T' + local + '+08:00')}
+        for day, local in [('09', '04:59'), ('09', '04:59'), ('10', '05:00')]]
 
 
 def test_worker_enables_retrieval_only_with_complete_local_artifacts(tmp_path, monkeypatch):

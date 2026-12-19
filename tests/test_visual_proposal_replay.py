@@ -78,6 +78,12 @@ def test_explicit_pdf_reference_wins_even_at_the_end_of_a_long_paper(question, c
     assert len(chosen) == 3 and chosen[0] == target and chosen.count(target) == 1
 
 
+def test_scan_without_ocr_samples_across_the_document():
+    pages = [region(i, '', 'scan_page') for i in range(1, 20)]
+    selected = visual.choose_pdf_regions(pages, [{'description': '方法和结论'}])
+    assert [r['page_no'] for r in selected] == [1, 10, 19]
+
+
 def test_missing_crop_never_shifts_subsequent_image_evidence_or_accepts_unknown_question():
     rows = [region(i, f'Table {i}') for i in (1, 2, 3)]
     questions = [{'id': 'q1', 'description': '检查表格'}]

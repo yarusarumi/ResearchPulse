@@ -29,6 +29,10 @@ FEISHU_TIMEOUT = httpx.Timeout(25, connect=10)
 class FeishuOAuthError(ValueError):
     """A safe OAuth failure without provider response bodies or credentials."""
 
+    def __init__(self, message, *, code='authorization'):
+        super().__init__(message)
+        self.code = code
+
 
 class FeishuAuthorizationRequired(FeishuOAuthError):
     """The current ResearchPulse account must authorize (or reauthorize) Feishu."""
@@ -172,14 +176,26 @@ def _token_response(http, payload):
         # Refresh holds the SQLite write lease while rotating the token.
         response = http.post('/authen/v2/oauth/token', json=payload,
                              timeout=10 if refreshing else FEISHU_TIMEOUT)
+    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError) as exc:
+        raise FeishuOAuthError('飞书授权服务连接失败，请检查网络或代理。', code='network') from exc
+    except httpx.HTTPError as exc:
+        # A lost response can mean the provider already rotated the refresh token.
+        raise FeishuOAuthError('无法确认飞书授权请求结果，请检查授权状态。', code='refresh_uncertain') from exc
+    if response.status_code == 429:
+        raise FeishuOAuthError('飞书授权请求过于频繁，请稍后重试。', code='rate_limited')
+    if response.status_code == 403:
+        raise FeishuOAuthError('飞书拒绝授权请求，请检查应用和账号权限。', code='permission')
+    if response.status_code == 408 or response.status_code >= 500:
+        raise FeishuOAuthError('飞书授权服务暂时不可用，请稍后重试。', code='service')
+    try:
         body = response.json()
-    except (httpx.HTTPError, ValueError) as exc:
-        raise FeishuOAuthError('暂时无法连接飞书授权服务，请稍后重试。') from exc
-    provider_code = body.get('code') if isinstance(body, dict) else None
-    if (response.status_code in (408, 429) or response.status_code >= 500
-            or type(provider_code) is not int):
-        # A temporary outage or a malformed response does not revoke the existing grant.
-        raise FeishuOAuthError('飞书授权服务暂时不可用，请稍后重试。')
+        provider_code = body.get('code') if isinstance(body, dict) else None
+        if type(provider_code) is not int:
+            raise ValueError
+    except ValueError as exc:
+        raise FeishuOAuthError('无法确认飞书授权请求结果，请检查授权状态。', code='refresh_uncertain') from exc
+    if provider_code == 99991672:
+        raise FeishuOAuthError('飞书应用缺少必要授权范围，请检查应用权限。', code='permission')
     if response.status_code != 200 or provider_code != 0:
         if refreshing:
             raise TokenRejected('飞书授权已失效，请重新授权。')
@@ -196,7 +212,7 @@ def _valid_tokens(body):
             or any(type(t) not in (int, float) or not 0 < t < math.inf for t in lifetimes)):
         raise FeishuOAuthError('飞书未返回完整的用户授权，请重新授权。')
     if not isinstance(body.get('scope'), str) or not set(SCOPES).issubset(body['scope'].split()):
-        raise FeishuOAuthError('飞书授权范围不完整，请重新授权并确认只读权限。')
+        raise FeishuOAuthError('飞书授权范围不完整，请重新授权并确认只读权限。', code='permission')
     return body
 
 

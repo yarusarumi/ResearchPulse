@@ -382,9 +382,11 @@ def discover(request, sources, *, ranker=None, source_names=('arxiv', 'crossref'
         warnings.append('query_limit_truncated')
     since = bounds[0].date().isoformat() if bounds else '1900-01-01'
     until = bounds[1].date().isoformat() if bounds else req.as_of.astimezone(TZ).date().isoformat()
+    # Deduplicate within each original budget; never send a later query to an extra provider.
     queries = req.queries[:max_queries]
     custom_venues = getattr(sources, 'custom_venues', {})
-    custom_queries = queries[:4]
+    custom_queries = list(dict.fromkeys(queries[:4]))
+    queries = list(dict.fromkeys(queries))
     total_searches = sum(len(custom_queries if name in custom_venues else queries) for name in source_names)
     searches_done = 0
     stopped = should_stop or (lambda: False)

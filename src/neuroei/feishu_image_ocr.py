@@ -56,7 +56,7 @@ def _engine():
     return _thread.engine
 
 
-def transcribe(data):
+def transcribe(data, *, max_chars=MAX_TRANSCRIPT_CHARS):
     import numpy as np
     from PIL import Image
 
@@ -73,7 +73,7 @@ def transcribe(data):
         if not line or not 0.65 <= score <= 1:
             continue
         size += len(line) + 1
-        if size > MAX_TRANSCRIPT_CHARS:
+        if max_chars is not None and size > max_chars:
             break
         lines.append(line)
     return '\n'.join(lines) if sum(map(len, lines)) >= 2 else ''

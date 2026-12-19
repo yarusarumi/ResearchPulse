@@ -193,3 +193,30 @@ def test_offline_host_is_not_retried_for_every_keyword_and_recovers_after_cooldo
         clock += 31
         assert adapter.collect('crossref', 'control', *WINDOW).papers
         assert attempts == ['/works', '/works']
+
+
+@pytest.mark.parametrize(('code', 'retry_after', 'seconds'), [
+    (429, '3', 3), (429, '600', 600), (503, 'Thu, 01 Jan 1970 00:17:20 GMT', 40),
+    (429, 'not a date', 300), (503, '-1', 30),
+])
+def test_metadata_respects_retry_after_without_sleep(monkeypatch, code, retry_after, seconds):
+    clock, attempts = 100, []
+
+    def reply(req):
+        if req.url.host == 'api.crossref.org':
+            raise httpx.ConnectTimeout('offline')
+        attempts.append(req.url.params['search'])
+        return index(WORK) if len(attempts) > 1 else httpx.Response(code, headers={'Retry-After': retry_after})
+
+    with closing(DiscoverySources(transport=httpx.MockTransport(reply))) as adapter:
+        monkeypatch.setattr('neuroei.discovery_sources.time.monotonic', lambda: clock)
+        monkeypatch.setattr('neuroei.discovery_sources.time.time', lambda: 1000)
+        failure = adapter.collect('crossref', 'robot', *WINDOW)
+        assert f'OpenAlex:HTTP {code}' in failure.error
+        clock += seconds-1
+        blocked = adapter.collect('crossref', 'policy', *WINDOW)
+        assert blocked.status == 'failed' and 'OpenAlex:IndexCooldown' in blocked.error
+        assert attempts == ['robot']
+        clock += 1
+        assert adapter.collect('crossref', 'control', *WINDOW).papers[0].doi == '10.1234/example'
+        assert attempts == ['robot', 'control']

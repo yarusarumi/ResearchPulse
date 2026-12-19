@@ -1,6 +1,7 @@
 import json
 
 import pytest
+from recommendation_samples import empty, reader_input, request, sample_analysis, sample_candidate
 
 from neuroei.contracts import RecommendationRequest
 from neuroei.recommendation_events import (
@@ -11,7 +12,6 @@ from neuroei.recommendation_events import (
     visible_events,
 )
 from neuroei.store import Store
-from recommendation_samples import empty, reader_input, request, sample_analysis, sample_candidate
 
 
 def test_reading_recovery_keeps_a_short_cache_path_and_separate_attempt(tmp_path):
@@ -475,6 +475,8 @@ def test_member_view_preserves_referenced_evidence_without_parser_cache():
     blocks[2].update(text='We did not measure variability.', section='Limitations')
     analysis = {'paper_id': 'paper', 'claims': [{'claim_id': 'c1', 'supports': [{'evidence_id': 'claim'}]}],
                 'evidence': blocks, 'reading_scope': {'paperqa_reading': {'provider_output': 'internal'},
+                    'scan_ocr_coverage': {'pages': 19, 'transcribed': 19, 'file': 'private/path'},
+                    'scan_visual_coverage': {'pages': 19, 'reviewed': 3, 'image': 'private/path'},
                     'paperqa_checkpoint': {'condition_validation_rejections': ['discarded']},
                     'targeted_evidence': {'queries': [{'evidence_ids': ['target']}]}}}
     event = {'status': 'completed', 'analyses': [analysis]}
@@ -483,6 +485,8 @@ def test_member_view_preserves_referenced_evidence_without_parser_cache():
         result = entry['analyses'][0]
         assert [row['evidence_id'] for row in result['evidence']] == ['claim', 'target', 'limit']
         assert result['reading_scope']['evidence_gaps'][0]['evidence_id'] == 'limit'
+        assert result['reading_scope']['scan_ocr_coverage'] == {'pages': 19, 'transcribed': 19}
+        assert result['reading_scope']['scan_visual_coverage'] == {'pages': 19, 'reviewed': 3}
         assert result['reading_scope']['paperqa_checkpoint']['condition_validation_rejections'] == [None]
         assert 'paperqa_reading' not in result['reading_scope']
         assert 'private/path' not in str(result)

@@ -476,7 +476,7 @@ def reading_prompt(paper, questions, records, notes=None):
 _OCR_WARNING = "OCR transcript requires verification against the page image; figures, formulas and tables not verified"
 
 
-def scan_pdf_records(path, paper, document_id):
+def scan_pdf_records(path, paper, document_id, should_stop=None):
     """Return page-located OCR transcripts when the PDF has no native text."""
     from pypdfium2 import PdfDocument
 
@@ -485,12 +485,19 @@ def scan_pdf_records(path, paper, document_id):
     records = []
     with closing(PdfDocument(path)) as document:
         for index in range(len(document)):
-            with closing(document[index]) as page:
-                scale = min(2.5, 3600 / max(page.get_size()))
-                with closing(page.render(scale=scale)) as bitmap:
-                    image = io.BytesIO()
-                    bitmap.to_pil().save(image, format="PNG")
-                    text = transcribe(image.getvalue())
+            if should_stop and should_stop():
+                raise RuntimeError("Scan canceled")
+            try:
+                with closing(document[index]) as page:
+                    scale = min(2.5, 3600 / max(page.get_size()))
+                    with closing(page.render(scale=scale)) as bitmap:
+                        image = io.BytesIO()
+                        bitmap.to_pil().save(image, format="PNG")
+                        # The reader budgets complete source blocks after retrieval.
+                        text = transcribe(image.getvalue(), max_chars=None)
+            except (OSError, ValueError, RuntimeError):
+                # One damaged page must not discard readable pages on either side.
+                continue
             if not text:
                 continue
             page_no = index + 1
@@ -654,7 +661,8 @@ def check_reading(reading, records, question_ids):
             reasons.append("empty_suggestion")
         if not set(suggestion.claim_ids).issubset(valid):
             reasons.append("invalid_supporting_claim")
-        spans = [s["quote"] for cid in suggestion.claim_ids if cid in by_id for s in by_id[cid]["supports"]]
+        sources = [s for cid in suggestion.claim_ids if cid in by_id for s in by_id[cid]["supports"]]
+        spans = [s["quote"] for s in sources]
         quotes = " ".join(spans)
         # Unknown hyperparameters stay variables. Even matching numbers remain semantic-review pending.
         # A symbolic parameter domain (e.g. δ > 0) does not claim a measured value.
@@ -664,7 +672,10 @@ def check_reading(reading, records, question_ids):
         prose = " ".join([plan, suggestion.why, *parameters])
         # Adjacent time indices in a proposed metric are notation, not measured quantities.
         prose = re.sub(r"[A-Za-z]_\{t\s*[-−+]\s*1\}", "", prose)
-        if numeric_values(prose) - numeric_values(quotes):
+        numbers = numeric_values(prose)
+        if numbers and any(evidence[s["evidence_id"]].get("label") == "ocr_text" for s in sources):
+            reasons.append("ocr_requires_visual_verification_for_results")
+        elif numbers - numeric_values(quotes):
             reasons.append("suggestion_numbers_not_in_supporting_quotes")
         if seed_exception_conflict(prose, spans):
             reasons.append("seed_count_scope_conflict")
@@ -726,7 +737,7 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
 
         config.update(reading_followup=followup_mode, reading_followup_policy=READING_FOLLOWUP_POLICY)
     if is_pdf:
-        config["scan_fallback"] = "rapidocr-page-transcript-v1"
+        config["scan_fallback"] = "ocr-before-visual-v2" if visual_policy else "rapidocr-page-transcript-v1"
     if visual_policy:
         config["visual_review"] = visual_policy
     elif visual_reviewer is not None:
@@ -765,6 +776,7 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
     paperqa_trace = []
     paperqa_checkpoint = {}
     parsed, retrieved = None, []
+    stop = getattr(client, "should_stop", None)
     try:
         if not paper.get("paper_version"):
             result["status"] = "unavailable"
@@ -776,23 +788,21 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
         else:
             options = {"defer_scan_fallback": True} if visual_policy else {}
             parsed = parse_docling(path, paper, artifacts_path=artifacts_path, **options)
-            if visual_policy and (scan_pages := parsed.get("scan_pages")):
-                regions = [{"evidence_id": "e-" + digest([parsed["document_id"], "scan", page_no])[:20],
-                            "paper_id": paper["paper_id"], "paper_version": paper["paper_version"],
-                            "document_id": parsed["document_id"], "block_id": f"scan/page/{page_no}",
-                            "label": "scan_page", "page_no": page_no} for page_no in range(1, scan_pages + 1)]
-                reports = review_pdf_regions(path, regions, request["research_questions"], client)
-                result["reading_scope"]["visual_review"] = reports
-                completed = sum(row["status"] == "needs_human_verification" for row in reports)
-                if completed:
-                    result["reading_scope"]["scan_visual_coverage"] = {"pages": scan_pages, "reviewed": completed}
-                    parsed["warnings"].append("scan_visual_review_only; page transcriptions require original image verification")
-                else:
-                    parsed["evidence"] = scan_pdf_records(path, paper, parsed["document_id"])
-                    parsed["parser"]["scan_fallback"] = "rapidocr-page-transcript-v1"
-                    parsed["warnings"].append(_OCR_WARNING)
-                    if not parsed["evidence"]:
-                        parsed["warnings"].append("scan_no_readable_text")
+            if scan_pages := parsed.get("scan_pages"):
+                if visual_policy:
+                    try:
+                        parsed["evidence"] = scan_pdf_records(path, paper, parsed["document_id"], stop)
+                    except ImportError:
+                        parsed["warnings"].append("scan_ocr_unavailable")
+                    if parsed["evidence"]:
+                        parsed["parser"]["scan_fallback"] = "rapidocr-page-transcript-v1"
+                        parsed["warnings"].append(_OCR_WARNING)
+                count = len(parsed["evidence"])
+                result["reading_scope"]["scan_ocr_coverage"] = {"pages": scan_pages, "transcribed": count}
+                if count < scan_pages:
+                    parsed["warnings"].append(f"扫描版共 {scan_pages} 页，OCR 取得 {count} 页文字，请核查缺失页。")
+                if not count:
+                    parsed["warnings"].append("scan_no_readable_text")
             result["evidence"] = parsed["evidence"]
             result["warnings"] += parsed["warnings"]
             result["reading_scope"].update(documents=[parsed["document_id"]],
@@ -922,13 +932,25 @@ def analyze(paper, request, *, path=None, cache_dir, client=None, artifacts_path
         if str(exc) == "Structured JSON validation failed":
             result["warnings"].append("model_output_schema_invalid")
     text_usage = client.last_usage if model_success else None
-    stop = getattr(client, "should_stop", None)
-    if (visual_policy and parsed and not parsed.get("scan_pages") and parsed.get("visual_regions")
-            and (stop is None or not stop())):
-        reports = review_pdf_regions(path, parsed["visual_regions"], request["research_questions"], client,
-                                     selected=retrieved)
+    if visual_policy and parsed and (stop is None or not stop()):
+        scan_pages = parsed.get("scan_pages")
+        regions = parsed.get("visual_regions", [])
+        if scan_pages:
+            regions = [{"evidence_id": "e-" + digest([parsed["document_id"], "scan", page_no])[:20],
+                        "paper_id": paper["paper_id"], "paper_version": paper["paper_version"],
+                        "document_id": parsed["document_id"], "block_id": f"scan/page/{page_no}",
+                        "label": "scan_page", "page_no": page_no} for page_no in range(1, scan_pages + 1)]
+            cited = set(result["reading_scope"]["model_read_blocks"])
+            retrieved = [r for r in parsed["evidence"] if r["evidence_id"] in cited] or retrieved
+        reports = review_pdf_regions(path, regions, request["research_questions"], client,
+                                     selected=retrieved) if regions else []
         if reports:
             result["reading_scope"]["visual_review"] = reports
+        if scan_pages:
+            completed = sum(row["status"] == "needs_human_verification" for row in reports)
+            result["reading_scope"]["scan_visual_coverage"] = {"pages": scan_pages, "reviewed": completed}
+            if completed and not parsed["evidence"]:
+                result["warnings"].append("scan_visual_review_only; page transcriptions require original image verification")
     result["reading_scope"]["paperqa_call_trace"] = paperqa_trace
     result["reading_scope"]["paperqa_checkpoint"] = paperqa_checkpoint
     result["reading_scope"]["paperqa_submitted_blocks"] = sorted({source for event in paperqa_trace

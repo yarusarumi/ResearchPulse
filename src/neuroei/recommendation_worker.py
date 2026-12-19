@@ -387,6 +387,8 @@ def execute_understanding(store, job, account, *, max_calls, should_stop=None):
         raise PermissionError('Project input owner mismatch')
     analysis_as_of = snapshot.get('analysis_as_of', job['created_at'])
     daily_feishu = snapshot.get('analysis_mode') == 'daily' and snapshot.get('feishu')
+    catch_up = bool(daily_feishu and snapshot.get('daily_catch_up'))
+    scheduled_date = datetime.fromisoformat(snapshot.get('daily_slot', job['created_at'])).astimezone(TZ).date()
     manual_selection = snapshot.get('manual_selection') if snapshot.get('analysis_mode') == 'manual' else None
     head = identity([account['user_id'], snapshot['project_id']])
     pointer = dict(store.items('understanding_head')).get(head)
@@ -397,11 +399,13 @@ def execute_understanding(store, job, account, *, max_calls, should_stop=None):
         observed = datetime.fromisoformat(job['started_at'])
         if pointer:
             baseline = datetime.fromisoformat(store.get('understanding_state', pointer['key'])['as_of'])
-            if baseline >= day_end:
+            if baseline >= day_end and not catch_up:
                 return {'user_id': account['user_id'], 'event_id': None,
                         'status': 'skipped', 'reason': 'scheduled_window_superseded'}
             observed = max(observed, baseline)
-        analysis_as_of = max(slot, min(observed, day_end - timedelta(microseconds=1))).astimezone(TZ).isoformat()
+        if not catch_up:
+            observed = min(observed, day_end - timedelta(microseconds=1))
+        analysis_as_of = max(slot, observed).astimezone(TZ).isoformat()
         snapshot['analysis_as_of'] = analysis_as_of
     background_record = snapshot['background']
     background_changed = False
@@ -442,12 +446,12 @@ def execute_understanding(store, job, account, *, max_calls, should_stop=None):
             image_options['on_image_progress'] = lambda done, total, reused, document: save_job_progress(
                 store, job, 'reading_journal_images', None, done=done, total=total, reused=reused, document=document)
         if snapshot.get('analysis_mode') == 'daily':
-            image_options['image_day'] = datetime.fromisoformat(analysis_as_of).astimezone(TZ).date() - timedelta(days=1)
+            image_options['image_day'] = scheduled_date - timedelta(days=1)
         try:
             batch = folder_batch(store, account, snapshot['project_id'], snapshot['feishu'], snapshot['feishu_manifest'],
                                  analysis_as_of, grant_id=snapshot.get('feishu_grant_id', ''),
                                  include_attachments=manual_selection is None,
-                                 completed_attachments=completed_attachments, attachments_only=attachments_only,
+                                 completed_attachments={} if catch_up else completed_attachments, attachments_only=attachments_only,
                                  only_image_ids=(manual_selection or {}).get('image_block_ids'),
                                  **({'should_stop': should_stop} if should_stop else {}), **image_options)
         finally:
@@ -475,7 +479,7 @@ def execute_understanding(store, job, account, *, max_calls, should_stop=None):
                     'reason': 'feishu_attachments_pending', 'understanding_phase': 'incremental'}
         reason = 'no_update' if snapshot.get('analysis_mode') == 'daily' else 'no_imported_update'
         event = record_gate(store, user_id=account['user_id'], projects=[project['project_id']],
-                            project_id=project['project_id'], date=datetime.fromisoformat(analysis_as_of).astimezone(TZ).date().isoformat(),
+                            project_id=project['project_id'], date=scheduled_date.isoformat(),
                             source_version=job['job_id'], status='skipped', reason=reason,
                             input_snapshot={'as_of': analysis_as_of, 'journal_input': snapshot['batch']})
         return {'user_id': account['user_id'], 'event_id': event['event_id'], 'status': 'skipped', 'reason': reason}
@@ -554,17 +558,21 @@ def execute_understanding(store, job, account, *, max_calls, should_stop=None):
                     save_job_progress(store, job, 'analyzing_journals', None)
                     return kept, pending
 
-                material, unverified, deferred, skipped = daily_model_records(records, sources, day, manifest, review=review)
+                material, unverified, deferred, skipped = daily_model_records(
+                    records, sources, day, manifest, review=review, catch_up=catch_up)
                 source_ids = {'feishu:' + row['token'] for row in manifest}
                 snapshot['daily_text_blocks'] = sum(len(r.blocks) for r in material if r.source_id in source_ids)
                 snapshot['daily_scope_unverified'] = len(unverified)
                 snapshot['daily_scope_skipped'] = len(skipped)
                 return material, unverified, deferred
 
-            selection = (DAILY_SCOPE_POLICY, select_material)
+            policy = f'{DAILY_SCOPE_POLICY}:catch-up:{scheduled_date}' if catch_up else DAILY_SCOPE_POLICY
+            selection = (policy, select_material)
         context = background_record['blocks'][0]['text'] if background_record else snapshot.get('project_context')
         if snapshot.get('auto_dispatch') and snapshot['analysis_mode'] == 'daily':
-            common['delivery_window_end'] = datetime.fromisoformat(analysis_as_of).astimezone(TZ).date()
+            common['delivery_window_end'] = scheduled_date
+            if catch_up:
+                common['catch_up'] = True
         outcome = progress(store, batch, max_calls=client.remaining if client else 0,
                            imported_at=imported_at, retry_of=retry, on_progress=report_journals,
                            model_selection=selection, manual_selection=manual_selection,

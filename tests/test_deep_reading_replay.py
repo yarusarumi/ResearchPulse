@@ -380,6 +380,56 @@ def test_reading_limitations_retain_diagnostics_and_never_invent_an_answer(paper
     assert bool(result['evidence']) == (mode != 'unknown_version')
 
 
+@pytest.mark.parametrize('budget', [2, 3])
+def test_scan_reads_all_pages_before_optional_visual_checks(paperqa, tmp_path, monkeypatch, budget):
+    from neuroei import visual_review
+
+    data = reader_input()
+    path = tmp_path / 'scan.pdf'
+    path.write_bytes(b'%PDF-1.7\nfixture\n%%EOF')
+    data['request']['research_questions'][0]['description'] = '请核查第 18 页并说明控制器的训练方法。'
+    monkeypatch.setattr(paper_analysis, 'parse_docling', lambda *a, **kw: {
+        'scan_pages': 19, 'document_id': 'scan', 'warnings': [], 'parser': {}, 'evidence': []})
+    pages = [{'evidence_id': f'e{n}', 'text': 'We tested the controller.' if n == 14 else f'Page {n}',
+              'document_id': 'scan', 'block_id': f'ocr/page/{n}', 'label': 'ocr_text',
+              'provenance': [{'page_no': n}]} for n in range(1, 20)]
+    monkeypatch.setattr(paper_analysis, 'scan_pdf_records', lambda *args, **kw: pages)
+    monkeypatch.setattr(visual_review, '_render_pdf_region', lambda path, page, box: bytes([page]))
+
+    def respond(system, prompt):
+        if 'Original source contexts:' in prompt:
+            assert 'OCR' in prompt and 'SOURCE e14\nWe tested' in prompt and 'SOURCE e19\nPage 19' in prompt
+            return {'claims': [claim(eid='e14'), claim('c2', 'e16', text='结果为 16。', sections=['findings'])],
+                    'research_suggestions': []}
+        assert 'Check this new reading' in prompt
+        return review('c1', 'c2')
+
+    with closing(Store(tmp_path)) as store, closing(replay(store, respond, budget)) as client:
+        client.backend = 'sol-high'
+        structured = client.structured
+
+        def review_images(prompt, schema, role, *, images=()):
+            if not images:
+                return structured(prompt, schema, role)
+            assert client.calls == 2 and len(images) == 3
+            assert images[:2] == (bytes([18]), bytes([14]))
+            client.calls += 1
+            return schema(regions=[{'region': i, 'cells': [], 'legend': ['controller'], 'gaps': []}
+                                   for i in range(1, 4)])
+
+        monkeypatch.setattr(client, 'structured', review_images)
+        options = {'path': path, 'cache_dir': tmp_path, 'client': client}
+        result = paper_analysis.analyze(data['paper'], data['request'], **options)
+        scope = result['reading_scope']
+        assert scope['scan_ocr_coverage'] == {'pages': 19, 'transcribed': 19}
+        assert scope['scan_visual_coverage'] == {'pages': 19, 'reviewed': 3 if budget == 3 else 0}
+        assert len(scope['model_submitted_blocks']) == 19 and scope['model_read_blocks'] == ['e14']
+        assert result['methods'] == ['c1'] and not result['findings']
+        assert 'ocr_requires_visual_verification_for_results' in result['rejected_claims'][0]['reasons']
+        assert paper_analysis.analyze(data['paper'], data['request'], **options)['cache']['reused']
+        assert client.calls == budget
+
+
 @pytest.mark.parametrize('scan', ['partial', 'failed'])
 def test_scan_review_exposes_only_verified_page_count_and_reports_missing_text(paperqa, tmp_path, monkeypatch, scan):
     from neuroei import visual_review
@@ -391,7 +441,7 @@ def test_scan_review_exposes_only_verified_page_count_and_reports_missing_text(p
     monkeypatch.setattr(paper_analysis, 'parse_docling', lambda *a, **kw: {
         'scan_pages': 3, 'document_id': 'scan', 'warnings': [], 'parser': {}, 'evidence': []})
     monkeypatch.setattr(paper_analysis, 'scan_pdf_records', lambda *_: [])
-    def review(path, regions, questions, client):
+    def review(path, regions, questions, client, *, selected):
         assert [r['page_no'] for r in regions] == [1, 2, 3]
         return [{'status': 'needs_human_verification' if scan == 'partial' else 'failed'}]
 

@@ -175,17 +175,22 @@ class Desktop:
         from .recommendation_jobs import worker_status
 
         store = Store(self.store_path)
-        checked_day = None
+        checked_day = mail_day = None
         try:
             while not shutdown.is_set():
-                timestamp = (datetime.now(BEIJING) - timedelta(hours=5)).replace(hour=5, minute=0, second=0, microsecond=0)
+                observed = datetime.now(BEIJING)
+                timestamp = (observed - timedelta(hours=5)).replace(hour=5, minute=0, second=0, microsecond=0)
                 if timestamp.date() != checked_day:
                     try:
                         worker = worker_status(store)
                         if (self.model_configured() and worker['status'] == 'ready'
                                 and worker.get('recommendations_enabled', True)):
-                            run(store, as_of=timestamp.isoformat(), email=None)
-                            checked_day = timestamp.date()
+                            result = run(store, as_of=timestamp.isoformat(), email=None, desktop_now=observed,
+                                         retry_mail=mail_day != timestamp.date())
+                            mail_day = timestamp.date()
+                            if not any(row.get('reason') in ('pending', 'blocked') or row.get('status') in
+                                       ('queued', 'processing') for row in result.get('projects', [])):
+                                checked_day = timestamp.date()
                     except (sqlite3.OperationalError, OSError) as exc:
                         store.close()
                         logging.getLogger(__name__).warning('每日调度暂时失败，将在下次检查时重试 (%s)', type(exc).__name__)

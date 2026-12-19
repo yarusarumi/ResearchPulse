@@ -94,6 +94,8 @@ def choose_pdf_regions(regions, questions, selected=()):
     words = _terms(descriptions)
     selected_ids = {item['evidence_id'] for item in selected}
     selected_pages = {loc.get('page_no') for item in selected for loc in item.get('provenance', ())}
+    valid = [row for row in regions if type(row.get('page_no')) is int and row['page_no'] > 0]
+    last_scan = max((row['page_no'] for row in valid if row['label'] == 'scan_page'), default=0)
 
     def rank(row):
         caption = row.get('caption') or ''
@@ -103,9 +105,9 @@ def choose_pdf_regions(regions, questions, selected=()):
         return (bool(requested & refs) or row['page_no'] in requested_pages,
                 row['evidence_id'] in selected_ids,
                 len(words & _terms(caption)), row['page_no'] in selected_pages,
+                row['label'] == 'scan_page' and row['page_no'] in (1, (last_scan + 1) // 2, last_scan),
                 row['label'] == 'table', -row['page_no'])
 
-    valid = [row for row in regions if type(row.get('page_no')) is int and row['page_no'] > 0]
     ordered = sorted(valid, key=rank, reverse=True)
     # Avoid sending several nearly identical crops for a repeated Docling marker.
     unique = {}

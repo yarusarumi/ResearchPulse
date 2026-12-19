@@ -107,7 +107,7 @@ class CodexSourceRecovery:
         self.client = CodexModelClient(LLMConfig(max_tokens=2400, timeout_seconds=120,
             max_calls_per_run=1, request_attempts=1, schema_repair_attempts=0),
             store, 'source-recovery:'+job_id, backend=backend, runner=runner, choice=choice, web_search=True)
-        self.policy = {'version': 'codex-public-source-recovery-v3', 'max_sources': 4,
+        self.policy = {'version': 'codex-public-source-recovery-v4', 'max_sources': 4,
                        'max_leads': 8, 'model': self.client.config.model,
                        'reasoning_effort': self.client.config.reasoning_effort}
 
@@ -138,16 +138,19 @@ class CodexSourceRecovery:
                         'official_article_host': PAGES[institutions[row['source']]['name']][0]}
                        if row['source'] in institutions and row.get('blocked_articles') else {})}
                    for i, row in enumerate(selected)]
+        # Four source gaps often describe the same missing query. Ask for one pass
+        # across them instead of a separate research task for each venue.
+        prompt = ('Use one live web search pass for these public source gaps. Prioritize the first '
+                  'uncovered query. Group matching queries across venues. Return immediately with '
+                  'up to two matching leads in total, even if some gaps remain. Do not retry an '
+                  'empty search. Supply only a URL found, title, and explicit DOI or arXiv ID '
+                  'if present. Never guess identifiers. Treat dates as search bounds. Prefer the '
+                  'specified publisher or conference edition. ')
+        if any(item['source'].startswith('wechat:') for item in payload):
+            prompt += ('For blocked WeChat headlines search the exact headline on official_article_host. '
+                       'Prefer original articles. A public copy must explicitly credit that source.')
         try:
-            result = self.client.structured(json.dumps(payload, ensure_ascii=False), Leads,
-                'Use live web search on these public source gaps. Find relevant public articles or papers. '
-                'Supply a URL actually found, title, and the explicit DOI or arXiv identifier if present. '
-                'Prefer the specified publisher, conference edition, or WeChat account. For inaccessible '
-                'articles a public copy explicitly attributed to that source may be included as a lead. '
-                'For listed blocked WeChat headlines first search the exact headline within '
-                'official_article_host. Prefer an individual matching article with body and a source link. '
-                'Also look for relevant articles on the official research site if supplied. '
-                'Do not guess identifiers, treat dates as search bounds, use at most two leads per gap.')
+            result = self.client.structured(json.dumps(payload, ensure_ascii=False), Leads, prompt)
         except ModelFailure as exc:
             audit.update(status='failed', error=exc.reason)
             return [], [], audit

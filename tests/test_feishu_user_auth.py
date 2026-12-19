@@ -330,7 +330,7 @@ def test_portal_starts_oauth_and_callback_cleans_browser_url(monkeypatch, tmp_pa
         thread.join(timeout=5)
 
 
-@pytest.mark.parametrize("failure, expected", [("timeout", 2), (503, 2), (403, 1), (429, 1)])
+@pytest.mark.parametrize("failure, expected", [("timeout", None), (503, None), (403, 'permission'), (429, 'rate_limited')])
 def test_folder_listing_retries_only_transient_get(monkeypatch, failure, expected):
     from neuroei import feishu_folders as folders
 
@@ -349,20 +349,23 @@ def test_folder_listing_retries_only_transient_get(monkeypatch, failure, expecte
     monkeypatch.setattr(client, "_authenticate", dict)
     monkeypatch.setattr(folders.time, "sleep", lambda _: None)
     try:
-        if expected == 2:
+        if expected is None:
             assert list(client.catalog()) == ["abc"]
         else:
-            with pytest.raises(folders.FolderUnavailable, match="拒绝读取文件夹|请求过于频繁"):
+            with pytest.raises(folders.FolderUnavailable, match="拒绝读取文件夹|请求过于频繁") as error:
                 client.catalog()
-        assert calls == ["GET"] * expected
+            assert error.value.code == expected
+            assert error.value.retryable == (failure == 429)
+        assert calls == ["GET"] * (2 if expected is None else 1)
     finally:
         client.close()
 
 
-@pytest.mark.parametrize('status,body', [
-    (429, {'code': 123}), (503, {'code': 456}), (200, []),
+@pytest.mark.parametrize('status,body,code', [
+    (429, {'code': 123}, 'rate_limited'), (503, {'code': 456}, 'service'),
+    (200, [], 'refresh_uncertain'), (403, {'code': 99991672}, 'permission'),
 ])
-def test_interrupted_refresh_preserves_current_grant_for_retry(tmp_path, status, body):
+def test_interrupted_refresh_preserves_current_grant_for_retry(tmp_path, status, body, code):
     replies = iter([httpx.Response(status, json=body), httpx.Response(200, json={'code': 0, **tokens('renewed')})])
 
     def respond(request):
@@ -373,10 +376,52 @@ def test_interrupted_refresh_preserves_current_grant_for_retry(tmp_path, status,
         account = member(store)
         grant = save_grant(store, account, tokens(expires=1), identity(), app=PERSONAL_APP)
         args = {'expected_grant_id': grant, 'transport': httpx.MockTransport(respond)}
-        with pytest.raises(FeishuOAuthError):
+        with pytest.raises(FeishuOAuthError) as error:
             authorization(store, account, **args)
+        assert error.value.code == code
         assert connection_state(store, account)['connected']
         assert authorization(store, account, **args) == {'Authorization': 'Bearer renewed-access-secret'}
+
+
+@pytest.mark.parametrize('failure,code', [
+    (httpx.ConnectError, 'network'), (httpx.ProxyError, 'network'),
+    (httpx.ConnectTimeout, 'network'), (httpx.ReadTimeout, 'refresh_uncertain'),
+])
+def test_daily_listing_waits_for_proxy_without_blind_refresh(tmp_path, monkeypatch, failure, code):
+    from neuroei import feishu_folders as folders
+
+    calls = []
+
+    def respond(request):
+        calls.append(request.method)
+        if request.method == 'POST':
+            assert json.loads(request.content)['refresh_token'] == tokens()['refresh_token']
+            if len(calls) == 1:
+                raise failure('private-diagnostic')
+            return httpx.Response(200, json={'code': 0, **tokens('renewed')})
+        assert request.headers['authorization'] == 'Bearer renewed-access-secret'
+        return httpx.Response(200, json={'code': 0, 'data': {'files': [], 'has_more': False}})
+
+    class OfflineFolder(folders.SharedFolder):
+        def __init__(self, *args):
+            super().__init__(*args, transport=httpx.MockTransport(respond))
+
+    monkeypatch.setattr(folders, 'SharedFolder', OfflineFolder)
+    with closing(Store(tmp_path)) as store:
+        account = member(store)
+        save_grant(store, account, tokens(expires=1), identity(), app=PERSONAL_APP)
+        grant = store.get('feishu_user_grant', account['user_id'])
+        binding = {'url': 'https://example.feishu.cn/drive/folder/abc', 'selection': []}
+        args = (store, account, binding, '2026-12-19T05:00:00+08:00', 'daily')
+        with pytest.raises(folders.FolderUnavailable) as error:
+            folders.freeze_folder(*args)
+        assert calls == ['POST'] and store.get('feishu_user_grant', account['user_id']) == grant
+        assert error.value.code == code and error.value.retryable == (code == 'network')
+        assert 'private-diagnostic' not in str(error.value)
+        if error.value.retryable:
+            assert '网络或代理' in str(error.value)
+            assert folders.freeze_folder(*args) == []
+            assert calls == ['POST', 'POST', 'GET']
 
 
 @pytest.mark.parametrize('bad', [

@@ -144,7 +144,8 @@ def member_jobs(store, jobs, worker):
             if job['action'] == 'project_understanding' else member_job(job) for job in jobs]
 
 
-def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, scheduled_project_daily=False):
+def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, scheduled_project_daily=False,
+            catch_up=False):
     created_at = as_of or now()
     clock = datetime.fromisoformat(created_at)
     if clock.tzinfo is None or clock.utcoffset() is None:
@@ -180,6 +181,8 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
         snapshot = {**previous['snapshot'], 'retry_run_id': run_id, 'retry_job_id': previous['job_id'],
                     'retry_phase': previous['understanding_phase'],
                     'analysis_as_of': previous['snapshot'].get('analysis_as_of', previous['created_at'])}
+        if snapshot.get('daily_catch_up'):
+            snapshot['daily_slot'] = previous['created_at']
         identity = [action, account['user_id'], previous['job_id']]
         if (budget := retry_call_limit(store, previous, worker_status(store))) is not None:
             snapshot['retry_call_limit'] = budget
@@ -241,6 +244,7 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
                 manual_preview,
                 manual_row,
             )
+            from .feishu_user_auth import FeishuAuthorizationRequired
 
             try:
                 if analysis_mode == 'manual':
@@ -279,15 +283,29 @@ def enqueue(store, account, payload, *, as_of=None, resume_feishu_job=None, sche
                     snapshot['feishu_daily_policy'] = MANUAL_SELECTION_POLICY
                     identity.append(['manual', snapshot['manual_selection']])
                 else:
-                    manifest = freeze_folder(store, account, snapshot['feishu'], created_at, analysis_mode)
+                    if catch_up and scheduled_project_daily and analysis_mode == 'daily':
+                        snapshot['daily_catch_up'] = True
+                        identity.append('dated-catch-up-v1')
+                        manifest = freeze_folder(store, account, snapshot['feishu'], created_at, analysis_mode,
+                                                 catch_up=True)
+                    else:
+                        # A morning catch-up must see revisions made after the fixed 05:00 slot.
+                        observed = now() if scheduled_project_daily and analysis_mode == 'daily' else created_at
+                        if datetime.fromisoformat(observed).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat() != day:
+                            observed = created_at
+                        manifest = freeze_folder(store, account, snapshot['feishu'], observed, analysis_mode)
                     snapshot['feishu_manifest'] = manifest
                     identity.extend([snapshot['feishu'], snapshot['feishu_grant_id'], manifest])
                     if analysis_mode == 'daily':
                         snapshot['feishu_daily_policy'] = DAILY_SCOPE_POLICY
                         identity.append(DAILY_SCOPE_POLICY)
-            except FolderUnavailable as exc:
+            except (FolderUnavailable, FeishuAuthorizationRequired) as exc:
+                if isinstance(exc, FeishuAuthorizationRequired) and not scheduled_project_daily:
+                    raise
                 snapshot['feishu_manifest'] = None
                 snapshot['feishu_folder_error'] = str(exc)
+                snapshot['feishu_folder_error_code'] = ('authorization' if isinstance(exc, FeishuAuthorizationRequired)
+                                                        else getattr(exc, 'code', 'unknown'))
     elif action == 'progress':
         if not {'action', 'request_id'} <= set(payload) <= {'action', 'request_id', 'question_ids', 'auto_email'}:
             raise ValueError('Explicit request required')
@@ -631,7 +649,7 @@ def automatic_project_enabled(store, job):
     if scope_deleted(snapshot, deleted_scopes(store)):
         return False
     rows = store.select('research_project', ('automation',), key=snapshot['project_id'], decode=('automation',))
-    day = datetime.fromisoformat(job['created_at']).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
+    day = datetime.fromisoformat(snapshot.get('daily_slot', job['created_at'])).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
     return bool(rows and daily_enabled_on(rows[0]['automation'] or {}, day))
 
 
@@ -670,7 +688,7 @@ def _automatic_followup(store, job, account=None):
                 question_ids = [question['id'] for question in delivery['request'].get('research_questions', [])]
                 enqueue(store, account, {'action': 'progress', 'request_id': request_id,
                                          'question_ids': question_ids, 'auto_email': bool(job['snapshot'].get('auto_email'))},
-                        as_of=job['created_at'],
+                        as_of=job['snapshot'].get('daily_slot', job['created_at']),
                         scheduled_project_daily=job['snapshot'].get('scheduled_project_daily', False))
             except (ValueError, PermissionError):
                 store.audit(job['job_id'], {'event': 'automatic_progress_enqueue_failed',

@@ -605,7 +605,8 @@ def source_section_coverage(records, items):
 
 def understand(store, extractor, batch: JournalBatch, *, user_id, project_id, as_of,
                bootstrap=False, max_calls=12, chunk_chars=None, imported_at=None, retry_of=None, on_progress=None,
-               model_selection=None, manual_selection=None, project_context=None, should_stop=None):
+               model_selection=None, manual_selection=None, project_context=None, should_stop=None,
+               journal_day=None):
     """Caller passes an authenticated identity and already-authorized source batch.
 
     Nothing reads Feishu or dispatches recommendations here. A request is consumable only
@@ -619,7 +620,7 @@ def understand(store, extractor, batch: JournalBatch, *, user_id, project_id, as
     with project_lock(store.root, "understanding:" + scope):
         return _understand(store, extractor, batch, user_id, project_id, as_of, bootstrap,
                            max_calls, chunk_chars, scope, imported_at, retry_of, on_progress, model_selection,
-                           manual_selection, project_context, should_stop)
+                           manual_selection, project_context, should_stop, journal_day)
 
 
 def aware_datetime(value):
@@ -696,7 +697,8 @@ def _slice_manual_record(record, line_start, line_end):
 
 
 def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_calls, chunk_chars, scope,
-                 imported_at, retry_of, on_progress, model_selection, manual_selection, project_context, should_stop):
+                 imported_at, retry_of, on_progress, model_selection, manual_selection, project_context, should_stop,
+                 journal_day):
     project_context = project_context[:MAX_PROJECT_CONTEXT_CHARS] if project_context else None
     pointer = _get(store, "understanding_head", scope)
     state = store.get("understanding_state", pointer["key"]) if pointer else {
@@ -747,7 +749,11 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
     # An explicit import can establish the baseline directly from the journals.
     if not bootstrap and not pointer and imported_at is None:
         return {**base, "status": "failed", "reason": "bootstrap_required"}
-    yesterday = as_of.date() - timedelta(days=1)
+    # A replay observes today's revision, but the dated journal window stays fixed.
+    catch_up = journal_day is not None
+    if catch_up and (model_selection is None or journal_day >= as_of.date()):
+        raise ValueError("A past journal date and a dated source selector are required")
+    yesterday = journal_day or as_of.date() - timedelta(days=1)
     start = datetime.combine(yesterday, time.min, TZ)
     end = start + timedelta(days=1)
     manual_source = manual_selection.get("source_id") if isinstance(manual_selection, dict) else None
@@ -778,7 +784,7 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
         section_window = (model_selection is not None and record.source_id.startswith("feishu:")
                           and record.source_modified_at and record.source_modified_at >= end)
         manual_target = manual_source is not None and record.source_id == manual_source
-        if (manual_target or changed) and (bootstrap or in_window or imported_at is not None or
+        if (manual_target or changed or catch_up) and (bootstrap or in_window or imported_at is not None or
                                            section_window or manual_target):
             eligible.append(record)
     eligible.sort(key=lambda r: (r.record_date or date.min, r.source_id))
@@ -975,6 +981,9 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
             payload = {"instruction": INSTRUCTION, "bootstrap": bootstrap, "as_of": as_of.isoformat(),
                        "prior_items": prior_items,
                        "journals": [r.model_dump(mode="json") for r in records]}
+            if catch_up:
+                payload["input_event"] = {"selection": "dated_catch_up", "journal_day": yesterday.isoformat(),
+                    "note": "仅补读指定日期的历史记录，保留其日期。不要把历史结论当成当前进展，不得用它撤回后来记录的结论。"}
             if project_context:
                 payload["project_context"] = project_context
             if imported_at is not None:
@@ -1065,6 +1074,9 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
                 by_source = originals
                 for item in extraction.items:
                     obj = item.model_dump(mode="json")
+                    if catch_up and obj["relation"] == "corrects":
+                        obj["relation"] = "contradicts"
+                        base["warnings"].append("historical_correction_requires_review")
                     obj["id"] = mapped[item.id]
                     obj["temporal_status"] = "source_record_not_live_status"
                     obj["source_refs"] = []
@@ -1262,6 +1274,7 @@ def _understand(store, extractor, batch, user, project, as_of, bootstrap, max_ca
               "need_details": need_details,
               "trigger_details": {"window": None if imported_at is not None or manual_selection is not None else
                   {"since": start.isoformat(), "until": end.isoformat()},
+                  **({"selection": "dated_catch_up"} if catch_up else {}),
                   **({"imported_at": imported_at.isoformat(), "selection": "explicit_import"}
                      if imported_at is not None else {}),
                   **({"selection": "explicit_manual", "manual_selection": manual_selection}

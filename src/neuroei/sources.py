@@ -33,8 +33,9 @@ def _retry_delay(attempt: int) -> float:
 
 
 class PublicSourceUnavailable(RuntimeError):
-    def __init__(self, status_code):
+    def __init__(self, status_code, retry_after=None):
         self.status_code = status_code
+        self.retry_after = retry_after
         super().__init__('Public metadata endpoint exhausted retries')
 
 
@@ -265,7 +266,7 @@ class Sources:
         self.http.close()
 
     def get(self, url, *, attempts=_RETRY_ATTEMPTS, **kwargs):
-        last_status = None
+        last_status = retry_after = None
         for attempt in range(attempts):
             if getattr(self, 'source_stop_requested', lambda: False)():
                 raise RuntimeError('Source collection stopped')
@@ -280,12 +281,13 @@ class Sources:
                 if response.status_code not in _RETRY_STATUS:
                     response.raise_for_status()
                     return response
+                retry_after = response.headers.get('Retry-After')
             except httpx.TransportError:
                 if attempt == attempts - 1:
                     raise
             if attempt < attempts - 1:
                 time.sleep(_retry_delay(attempt))
-        raise PublicSourceUnavailable(last_status)
+        raise PublicSourceUnavailable(last_status, retry_after)
 
     def collect(self, source: str, query: str, since: str, until: str) -> SourceResult:
         start, end = date.fromisoformat(since), date.fromisoformat(until)

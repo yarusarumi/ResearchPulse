@@ -179,7 +179,13 @@ def test_scans_keep_original_page_and_conversion_warning_after_ocr(tmp_path, pdf
             self.clear()
 
     monkeypatch.setitem(sys.modules, 'pypdfium2', SimpleNamespace(PdfDocument=lambda p: Document(pages)))
-    monkeypatch.setattr(feishu_image_ocr, 'transcribe', lambda data: {b'\x01': '', b'\x02': 'Trial results'}[data])
+    def ocr(data, *, max_chars):
+        assert max_chars is None
+        if data == b'\x01':
+            raise ValueError('damaged first page')
+        return 'Trial results'
+
+    monkeypatch.setattr(feishu_image_ocr, 'transcribe', ocr)
     parsed = paper_analysis.parse_docling(path, IDENTITY, artifacts_path=tmp_path)
     row, = parsed['evidence']
     assert row['text'] == 'Trial results' and row['label'] == 'ocr_text'
@@ -187,6 +193,8 @@ def test_scans_keep_original_page_and_conversion_warning_after_ocr(tmp_path, pdf
     assert row['document_id'] == deferred['document_id']
     assert any('OCR transcript' in note for note in parsed['warnings'])
     assert any('PARTIAL_SUCCESS' in note for note in parsed['warnings'])
+    with pytest.raises(RuntimeError, match='Scan canceled'):
+        paper_analysis.scan_pdf_records(path, IDENTITY, parsed['document_id'], lambda: True)
 
 
 def test_docling_html_uses_native_text_without_pdf_artifacts_or_ocr(tmp_path, docling):

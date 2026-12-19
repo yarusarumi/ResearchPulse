@@ -164,6 +164,9 @@ def run_event(store, payload, *, user_id, projects, directions=(), discover, ana
              "date": datetime.fromisoformat(request["as_of"]).astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat(),
              "status": "processing", "reason": "processing", "input": request,
              "discovery": None, "analyses": [], "errors": [], "basis": basis}
+    trigger = (basis or {}).get('trigger_details') or {}
+    if trigger.get('selection') == 'dated_catch_up':
+        event['date'] = datetime.fromisoformat(trigger['window']['until']).astimezone(ZoneInfo('Asia/Shanghai')).date().isoformat()
     with store.transaction() as db:
         inserted = db.execute("INSERT OR IGNORE INTO objects VALUES (?,?,?)",
                               ("recommendation_event", key, json.dumps(event))).rowcount
@@ -466,6 +469,11 @@ def _member_analysis(analysis, question_ids):
                        for block in analysis.get('evidence', []) if block['evidence_id'] in used]
     visible = {key: scope[key] for key in (
         'missing', 'fulltext_acquisition', 'targeted_evidence', 'visual_review') if key in scope}
+    for key, field in (('scan_ocr_coverage', 'transcribed'), ('scan_visual_coverage', 'reviewed')):
+        coverage = scope.get(key) or {}
+        pages, count = coverage.get('pages'), coverage.get(field)
+        if type(pages) is int and type(count) is int and pages > 0 and 0 <= count <= pages:
+            visible[key] = {'pages': pages, field: count}
     checkpoint = scope.get('paperqa_checkpoint') or {}
     visible.update(evidence_gaps=gaps, documents=[None] * len(scope.get('documents', [])),
                    parser={'scan_fallback': bool(scope.get('parser', {}).get('scan_fallback'))},
